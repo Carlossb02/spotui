@@ -1650,7 +1650,8 @@ object SongPlayer {
             }
             return playback.streamUrl
         }
-        fun matchTier() = "${quality.name}:audio-v5-uncensored:${explicitRegistry[song] ?: "unknown"}" +
+        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v6-recording"
+        fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
             matchCacheVersion(song)
         var expectedTier = matchTier()
 
@@ -1826,12 +1827,14 @@ object SongPlayer {
         }
         // Older stored SongsModel records defaulted every GQL track to false.
         // Verify those snapshots before reusing either URL or candidate caches.
-        if(networkAvailable && flacSpotifyId!=null) {
+        val diskStreamBeforeVerification = com.music.spotui.data.preferences.getCachedStream(appContext, song)
+        if (networkAvailable && flacSpotifyId != null &&
+            (streamCache.containsKey(song) || diskStreamBeforeVerification != null)) {
             if (!hasRecentVerifiedMetadata(song)) metadataLookup()
             else ensureMatchingContentRating(song, flacSpotifyId, appContext)
-            expectedTier=matchTier()
+            expectedTier = matchTier()
         }
-        expectedTier=matchTier()
+        // On a miss, the matcher can start its searches while it verifies the metadata.
         // A fast cache hit is useful only when the CDN signature is still valid.
         // Without this guard, the player could try a stale URL, hit 403 and spend
         // much longer recovering than a fresh resolution would take.
@@ -1878,8 +1881,10 @@ object SongPlayer {
         if (forPlayback) {
             updateResolveStatus(true)
         }
-        com.music.spotui.data.preferences.getCachedStream(appContext, song,
-            expectedTier = if (networkAvailable || song in editedMatchQueries) expectedTier else null)?.let { (url, source, cachedQuality) ->
+        diskStreamBeforeVerification?.let {
+            com.music.spotui.data.preferences.getCachedStream(appContext, song,
+                expectedTier = if (networkAvailable || song in editedMatchQueries) expectedTier else null)
+        }?.let { (url, source, cachedQuality) ->
             val cacheKey = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(flacSpotifyId, url)
             val hasDiskCache = runCatching {
                 mediaCache(appContext).getCachedBytes(cacheKey, 0, 100_000L) > 0
@@ -1940,6 +1945,7 @@ object SongPlayer {
             }
             return null
         }
+        expectedTier = matchTier()
         val codec = playback.format.mimeType
             .substringAfter("codecs=\"", "").substringBefore('"').substringBefore('.')
             .uppercase()
@@ -2674,6 +2680,7 @@ object SongPlayer {
     }
 
     private val featMarkerRegex = Regex("""\b(feat|ft|featuring|with)\b""")
+    private val officialMusicVideoRegex = Regex("""\bofficial music video\b""", RegexOption.IGNORE_CASE)
     private val officialUploadMarkerRegex = Regex(
         """\b(official\s+(audio|video)|official)\b""",
         RegexOption.IGNORE_CASE,
@@ -2685,7 +2692,10 @@ object SongPlayer {
     private const val OFFICIAL_SOURCE_BONUS = 8
     private const val OFFICIAL_TITLE_BONUS = 2
 
-    private class MatchCandidate(val item: SongItem, val stage: Int, val score: Int, val index: Int, val editionRank:Int)
+    private class MatchCandidate(
+        val item: SongItem, val stage: Int, val score: Int, val index: Int,
+        val evidence: RecordingSelectionPolicy.Evidence, val officialVideo: Boolean,
+    )
 
     private class VideoSearchPlan(
         val album: String?,
@@ -3055,7 +3065,7 @@ object SongPlayer {
     }
 
     private fun videoCandidateCacheKey(query:String,filter:YouTube.SearchFilter)=
-        "$query|${filter.value}|MATCH_V15:${explicitRegistry[query] ?: "unknown"}${matchCacheVersion(query)}"
+        "$query|${filter.value}|MATCH_V16:${explicitRegistry[query] ?: "unknown"}${matchCacheVersion(query)}"
 
     internal fun applyResolvedArtwork(query:String,url:String) {
         onPlayerThread {boundState?.updateResolvedArtwork(query,url)}
@@ -3224,8 +3234,22 @@ object SongPlayer {
         Log.w(TAG, "MATCH '$query': ${hits.size} raw hits; ${searchQueries.size} available queries (+${videoSearches.size} video-filter queries)")
         logResolution("MATCH '$query': ${hits.size} raw hits")
 
-        class Evaluation(val ids: List<String>, val loose: SongItem?, val exactFastPath: Boolean = false,
-            val editionRank:Int=ContentEditionPolicy.UNKNOWN)
+        val vocalVersions = RecordingSelectionPolicy.VocalVersions(targetTitle, targetAlbum)
+        val normalDurationTolerance = maxOf(8, (wantSec ?: 0) / 20)
+
+        class Evaluation(
+            val ids: List<String>, val loose: SongItem?, val exactFastPath: Boolean = false,
+            val winner: MatchCandidate? = null, val scored: List<MatchCandidate> = emptyList(),
+        ) {
+            val editionRank get() = winner?.evidence?.editionRank ?: ContentEditionPolicy.UNKNOWN
+        }
+
+        fun rankedStage(scored: List<MatchCandidate>): List<MatchCandidate> {
+            val editions = ContentEditionPolicy.preferred(scored) { it.evidence.editionRank }
+            val stage = editions.minOfOrNull { it.stage } ?: return emptyList()
+            return editions.filter { it.stage == stage }
+                .sortedWith(compareByDescending<MatchCandidate> { it.score }.thenBy { it.index })
+        }
 
         val expectedArtistsList = (targetArtist ?: "").split(artistSplitRegex)
             .map { artistKey(it) }
@@ -3256,8 +3280,24 @@ object SongPlayer {
         // Per-resolution facts only. Identity keys keep distinct responses with the same video ID separate.
         class CandidateFacts(item: SongItem) {
             val cleanTitle = cleanLyricsTitleForMatch(item.title)
-            val title = parseTitle(cleanTitle, targetArtistKeys)
-            val artists = item.artists.map { artistKey(it.name) }.filter { it.isNotEmpty() }
+            val ugc = item.musicVideoType == "MUSIC_VIDEO_TYPE_UGC"
+            val official = item.musicVideoType == "MUSIC_VIDEO_TYPE_OMV" || item.musicVideoType == "MUSIC_VIDEO_TYPE_ATV"
+            val officialVideo = !ugc && (item.musicVideoType == "MUSIC_VIDEO_TYPE_OMV" ||
+                officialMusicVideoRegex.containsMatchIn(item.title))
+            private val ordinalPrefix = cleanTitle.split(dashSplitRegex, limit = 2).takeIf { it.size == 2 }
+                ?.first()?.takeIf { RecordingSelectionPolicy.sameOrdinalArtist(it, targetArtist.orEmpty()) }
+            private fun isArtistAlias(name: String): Boolean =
+                !ugc && expectedArtistsList.size == 1 && (official || ordinalPrefix != null) &&
+                    RecordingSelectionPolicy.sameOrdinalArtist(name, targetArtist.orEmpty())
+
+            val hasPrimaryArtistPrefix = cleanTitle.split(dashSplitRegex, limit = 2).let {
+                it.size == 2 && sameArtist(artistKey(it.first()), primaryArtistKey)
+            }
+
+            val title = parseTitle(cleanTitle, if (ordinalPrefix != null &&
+                item.artists.any { isArtistAlias(it.name) }) targetArtistKeys + artistKey(ordinalPrefix) else targetArtistKeys)
+            val artists = item.artists.map { if (isArtistAlias(it.name)) primaryArtistKey else artistKey(it.name) }
+                .filter { it.isNotEmpty() }
             val artistTitle = artistKey(item.title)
             val fullTitle = Normalizer.normalize(item.title.lowercase(), Normalizer.Form.NFD)
                 .replace(diacriticsRegex, "").replace(nonAlnumRegex, "")
@@ -3269,9 +3309,8 @@ object SongPlayer {
             val albumFlags = if (isPlainSingleAlbum(albumName, title.baseKey)) emptySet() else albumFlags(albumName)
             val radioEdit = radioEditRegex.containsMatchIn(title.decorations)
             val albumKey = albumKey(albumName)
-            val ugc = item.musicVideoType == "MUSIC_VIDEO_TYPE_UGC"
-            val official = item.musicVideoType == "MUSIC_VIDEO_TYPE_OMV" || item.musicVideoType == "MUSIC_VIDEO_TYPE_ATV"
             val officialTitle = officialUploadMarkerRegex.containsMatchIn(item.title)
+            val rejectedVocals = vocalVersions.rejects(item.title, item.album?.name, item.artists.joinToString { it.name })
             val unknownDecoration = hasUnknownDecoration(title.decorations)
             val decoration = decorationKey(title.decorations)
         }
@@ -3284,7 +3323,7 @@ object SongPlayer {
         ): Evaluation {
             val isSongFilter = filter == YouTube.SearchFilter.FILTER_SONG
             val tightTol = if (isSongFilter) maxOf(5, (wantSec ?: 0) / 40) else maxOf(7, (wantSec ?: 0) / 35)
-            val wideTol = maxOf(8, (wantSec ?: 0) / 20)
+            val wideTol = normalDurationTolerance
 
             if (forPlayback && wantSec == null) logResolution("⚠ Spotify duration unavailable: matching by album/title only")
             if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "==================================================")
@@ -3305,7 +3344,10 @@ object SongPlayer {
                     return@forEachIndexed
                 }
                 val facts = candidateFacts.getOrPut(item) { CandidateFacts(item) }
-                val cleanCandidateTitleForMatch = facts.cleanTitle
+                if (facts.rejectedVocals) {
+                    if (forPlayback) logResolution("Skipping incompatible vocal version: '${item.title}'")
+                    return@forEachIndexed
+                }
                 val cand = facts.title
                 val candArtistKeys = facts.artists
                 val titleArtistKey = facts.artistTitle
@@ -3313,13 +3355,14 @@ object SongPlayer {
                 // e.g. "All Night (Alan Walker Remix)" by Lauren Jauregui, Steve Aoki, still counts as present.
                 val fullTitleKey = facts.fullTitle
                 // `artistKey` strips the "ft./feat. X" tail, so "PYNNO - Still Miss You ft. Kali J" (re-upload
-                // by a channel that is not either artist) never counted as crediting "Kali J". Only in the
-                // last-resort pass (relaxArtistRequirement), also accept artists credited in the full title,
-                // feat tail included. Normal passes are untouched.
+                // by a channel that is not either artist) never counted as crediting "Kali J". A video
+                // with official-source evidence and the primary artist prefix may credit all performers
+                // in the title even when its uploader is the label. Other uploads need the relaxed pass.
                 val artistsCreditedInTitle = expectedArtistsList.isNotEmpty() && (
                         expectedArtistsList.all { expected ->
                             expected.length >= 4 && titleArtistKey.contains(expected)
-                        } || (relaxArtistRequirement && expectedArtistsList.all { expected ->
+                        } || ((relaxArtistRequirement || facts.officialVideo && facts.hasPrimaryArtistPrefix) &&
+                            expectedArtistsList.all { expected ->
                             expected.length >= 4 && fullTitleKey.contains(expected)
                         }))
                 val allExpectedArtistsPresent = expectedArtistsList.size <= 1 || artistsCreditedInTitle ||
@@ -3493,7 +3536,13 @@ object SongPlayer {
                         score,stage,item.explicit,
                         "Title=$titleEq; artist=$artistOk; album=$albumEq; recording flags=$recordingFlagsEq; " +
                             "duration=${itemDur}s (target=${wantSec}s, difference=${durDiff}s); edition rank=$editionRank; Spotify explicit=$wantExplicit"))
-                    scored.add(MatchCandidate(item, stage, score, index,editionRank))
+                    val trustedRecording = artistOk && cand.baseKey == target.baseKey && recordingFlagsEq &&
+                        strongAlbumEq && officialLooseOk && (isOfficialMusicType || facts.officialVideo)
+                    val weakExplicit = !item.explicit && !isOfficialMusicType && !facts.officialVideo &&
+                        candAlbumName.isNullOrBlank() &&
+                        RecordingSelectionPolicy.weakExplicitLabel(item.title)
+                    val evidence = RecordingSelectionPolicy.Evidence(durDiff, editionRank, trustedRecording, weakExplicit)
+                    scored.add(MatchCandidate(item, stage, score, index, evidence, facts.officialVideo))
                     if (VERBOSE_MATCH_DIAGNOSTICS) logResolution("  -> '${item.title}' (${itemDur}s) -> stage $stage, score $score")
                 }
                 else if (artistExact && titleEq) looseMatches.add(item)
@@ -3501,17 +3550,20 @@ object SongPlayer {
 
             if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "--------------------------------------------------")
 
-            val editionCandidates=ContentEditionPolicy.preferred(scored) {it.editionRank}
-            val bestStage = editionCandidates.minOfOrNull { it.stage }
-            if (bestStage != null) {
-                val chosen = editionCandidates.filter { it.stage == bestStage }
-                    .sortedWith(compareByDescending<MatchCandidate> { it.score }.thenBy { it.index })
+            val ranked = rankedStage(scored)
+            val original = ranked.firstOrNull()
+            if (original != null) {
+                val chosen = if (original.evidence.weakExplicit) rankedStage(scored.filter {
+                    RecordingSelectionPolicy.canReplace(original.evidence, it.evidence, wideTol, it.officialVideo)
+                }).ifEmpty { ranked } else ranked
                 val best = chosen.first()
+                val bestStage = best.stage
                 if (forPlayback) logResolution("YouTube match: '${best.item.title}' | ${best.item.artists.joinToString { it.name }} | album='${best.item.album?.name ?: ""}' | ${best.item.duration}s vs ${wantSec}s | stage $bestStage")
                 Log.w(TAG, "✅ WINNER: '${best.item.title}' (stage $bestStage, score ${best.score}, ID: ${best.item.id})")
                 if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "==================================================")
 
-                return Evaluation(chosen.map { it.item.id }.distinct(), null, best.item.id in exactCandidates,best.editionRank)
+                val ids = if (best === original) chosen else chosen.take(2) + ranked
+                return Evaluation(ids.map { it.item.id }.distinct(), null, best.item.id in exactCandidates, best, scored)
             }
 
             if (forPlayback) logResolution("YouTube: no candidate matched (${hits.size} hits, want ${wantSec}s, album '${targetAlbum ?: ""}')")
@@ -3555,9 +3607,14 @@ object SongPlayer {
             remainingQueries.forEach { primarySearches.getValue(it).start() }
             hits = remainingQueries.flatMap { primarySearches.getValue(it).await() }.distinctBy { it.id }
             val primary = if (hits.isNotEmpty()) evaluate(hits, filter) else Evaluation(emptyList(), null)
-            val checkExplicitVideo=combined && wantExplicit==true && primary.editionRank==ContentEditionPolicy.UNKNOWN &&
-                appCtx?.let {com.music.spotui.data.preferences.isVideoFallbackEnabled(it)}!=false
-            if (primary.ids.isNotEmpty() && !checkExplicitVideo) return cacheAndReturn(primary.ids)
+            val videoFallbackEnabled = appCtx?.let { com.music.spotui.data.preferences.isVideoFallbackEnabled(it) } != false
+            val checkExplicitVideo = wantExplicit == true && primary.editionRank == ContentEditionPolicy.UNKNOWN
+            val checkRecordingVideo = primary.winner?.let {
+                RecordingSelectionPolicy.shouldCheckVideo(it.evidence, normalDurationTolerance)
+            } == true
+            if (primary.ids.isNotEmpty() && !(combined && videoFallbackEnabled && (checkExplicitVideo || checkRecordingVideo))) {
+                return cacheAndReturn(primary.ids)
+            }
 
             val videoHits = if (combined) {
                 // Search video alternatives after a miss or ambiguous explicit-edition metadata.
@@ -3568,7 +3625,20 @@ object SongPlayer {
             } else emptyList()
             Log.w(TAG, "MATCH '$query': no song-catalogue match, ${videoHits.size} video-filter hits")
             val video = if (videoHits.isNotEmpty()) evaluate(videoHits, YouTube.SearchFilter.FILTER_VIDEO) else Evaluation(emptyList(), null)
-            if(primary.ids.isNotEmpty() && (video.ids.isEmpty() || video.editionRank>=primary.editionRank))return cacheAndReturn(primary.ids)
+            if (checkRecordingVideo) primary.winner?.let { winner ->
+                val better = rankedStage(video.scored.filter {
+                    RecordingSelectionPolicy.canReplace(winner.evidence, it.evidence, normalDurationTolerance, it.officialVideo)
+                })
+                if (better.isNotEmpty()) {
+                    if (forPlayback) logResolution("YouTube: official recording corroborated by title, credits and duration")
+                    return cacheAndReturn((better.take(2).map { it.item.id } + primary.ids).distinct())
+                }
+            }
+            val weakVideoLabel = video.winner?.evidence?.weakExplicit == true &&
+                primary.winner?.evidence?.let { it.trustedRecording && it.durationDifference != null } == true
+            if (primary.ids.isNotEmpty() && (weakVideoLabel || video.editionRank >= primary.editionRank)) {
+                return cacheAndReturn(primary.ids)
+            }
             if (video.ids.isNotEmpty()) {
                 if (forPlayback) logResolution("YouTube: matched through video search (official upload)")
                 return cacheAndReturn(video.ids)
@@ -3586,7 +3656,8 @@ object SongPlayer {
 
             val last = video.loose ?: primary.loose
             ?: if (ALLOW_BLIND_LAST_RESORT) (hits+videoHits).firstOrNull {
-                ContentEditionPolicy.rank(wantExplicit,it.explicit,it.title,it.album?.name,targetTitle,targetAlbum)!=ContentEditionPolicy.REJECT_CLEAN
+                !candidateFacts.getOrPut(it) { CandidateFacts(it) }.rejectedVocals &&
+                    ContentEditionPolicy.rank(wantExplicit,it.explicit,it.title,it.album?.name,targetTitle,targetAlbum)!=ContentEditionPolicy.REJECT_CLEAN
             } else null
             if (last != null) {
                 if (forPlayback) logResolution("YouTube last-resort match: '${last.title}' | ${last.artists.joinToString { it.name }}")
