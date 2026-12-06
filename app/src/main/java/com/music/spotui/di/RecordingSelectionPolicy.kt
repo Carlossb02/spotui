@@ -8,6 +8,9 @@ internal object RecordingSelectionPolicy {
     private val noVocals = Regex("""\b(instrumental|backing track|no vocals?|without vocals?|minus one|off[ -]vocal|sin voz|sin voces|sin letra|pista de acompanamiento)\b""")
     private val vocalsOnly = Regex("""\b(a[ -]?cappella|acapella|vocals? only|solo voz|solo voces)\b""")
     private val plainExplicitSuffix = Regex("""(?:[\s(\[\-–—]+)explicit(?:\s+(?:version|audio|edition))?[\s)\]]*$""")
+    private val extendedEdition = Regex(
+        """\b(?:extended|extented|entended)\s+(?:club\s+)?(?:mix|remix|version|edit|cut)\b|\b(?:version\s+extendida|mezcla\s+extendida|mix\s+extendido)\b|(?:[(\[\-–—])\s*extended\s*(?:[)\]]|$)""",
+    )
     private val strongerEditionLabel = Regex("""\b(uncensored|uncut|dirty (version|edit)|sin censura|not censored)\b""")
     private val ordinal = Regex(
         """(?<![\p{L}\p{N}])(?:(10|[1-9])\.?\s*[ªºao]|(primer[oa]?|segund[oa]|tercer[oa]?|cuart[oa]|quint[oa]|sext[oa]|septim[oa]|octav[oa]|noven[oa]|decim[oa]))(?![\p{L}\p{N}])""",
@@ -39,10 +42,27 @@ internal object RecordingSelectionPolicy {
         return plainExplicitSuffix.containsMatchIn(normalized) && !strongerEditionLabel.containsMatchIn(normalized)
     }
 
+    class MixLength(title: String, album: String?) {
+        private val wantsExtended = hasExtendedEdition(title, album)
+
+        fun rejects(title: String, album: String?): Boolean =
+            !wantsExtended && hasExtendedEdition(title, album)
+    }
+
+    private fun hasExtendedEdition(title: String, album: String?): Boolean =
+        extendedEdition.containsMatchIn(normalize(title)) ||
+            album?.let { extendedEdition.containsMatchIn(normalize(it)) } == true
+
+    // In the last-resort pass, two exact performers can corroborate an official
+    // release even when one catalogue credits a different distributor or artist name.
+    fun corroboratedCredits(expected: Int, matched: Int, credited: Int): Boolean =
+        expected >= 3 && matched >= 2 && matched == expected - 1 && credited in matched..expected
+
     fun rejectsResolvedTitle(
         targetTitle: String, targetAlbum: String?, searchTitle: String, resolvedTitle: String, explicit: Boolean?,
     ): Boolean {
         return VocalVersions(targetTitle, targetAlbum).rejects(resolvedTitle, null, "") ||
+            MixLength(targetTitle, targetAlbum).rejects(resolvedTitle, null) ||
             (explicit == false && !weakExplicitLabel(targetTitle) && !weakExplicitLabel(searchTitle) &&
                 weakExplicitLabel(resolvedTitle))
     }

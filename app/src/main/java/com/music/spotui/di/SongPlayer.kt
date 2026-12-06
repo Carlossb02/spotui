@@ -1650,7 +1650,7 @@ object SongPlayer {
             }
             return playback.streamUrl
         }
-        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v7-recording"
+        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v8-recording"
         fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
             matchCacheVersion(song)
         var expectedTier = matchTier()
@@ -3042,7 +3042,7 @@ object SongPlayer {
     // An in-flight search may be shared by multiple callers (e.g. album / queue),
     // avoiding duplicate network requests and rate-limit contention.
     private val rawYtSearchCache = com.music.spotui.util.ExpiringLruCache<String, List<SongItem>>(128, 75_000L)
-    private val rawYtSearchSlots = Semaphore(3)
+    private val rawYtSearchSlots = Semaphore(4)
     private val rawYtSearchWork = com.music.spotui.util.SharedWork<String, List<SongItem>>(scope)
 
     private suspend fun sharedYouTubeSearch(q: String, filter: YouTube.SearchFilter): List<SongItem> {
@@ -3065,7 +3065,7 @@ object SongPlayer {
     }
 
     private fun videoCandidateCacheKey(query:String,filter:YouTube.SearchFilter)=
-        "$query|${filter.value}|MATCH_V17:${explicitRegistry[query] ?: "unknown"}${matchCacheVersion(query)}"
+        "$query|${filter.value}|MATCH_V18:${explicitRegistry[query] ?: "unknown"}${matchCacheVersion(query)}"
 
     internal fun applyResolvedArtwork(query:String,url:String) {
         onPlayerThread {boundState?.updateResolvedArtwork(query,url)}
@@ -3094,6 +3094,7 @@ object SongPlayer {
         bypassCache:Boolean=false,
         metadataLookup: (suspend () -> TrackMatchMetadata?)? = null,
         excludedVideos: Set<String> = emptySet(),
+        warmAudio: ((String) -> Unit)? = null,
     ): List<String> {
         var cacheKey = videoCandidateCacheKey(query,filter)
         val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
@@ -3236,6 +3237,7 @@ object SongPlayer {
         logResolution("MATCH '$query': ${hits.size} raw hits")
 
         val vocalVersions = RecordingSelectionPolicy.VocalVersions(targetTitle, targetAlbum)
+        val mixLength = RecordingSelectionPolicy.MixLength(targetTitle, targetAlbum)
         val normalDurationTolerance = maxOf(8, (wantSec ?: 0) / 20)
 
         class Evaluation(
@@ -3312,6 +3314,7 @@ object SongPlayer {
             val albumKey = albumKey(albumName)
             val officialTitle = officialUploadMarkerRegex.containsMatchIn(item.title)
             val rejectedVocals = vocalVersions.rejects(item.title, item.album?.name, item.artists.joinToString { it.name })
+            val rejectedMix = mixLength.rejects(item.title, item.album?.name)
             val unknownDecoration = hasUnknownDecoration(title.decorations)
             val decoration = decorationKey(title.decorations)
         }
@@ -3321,6 +3324,7 @@ object SongPlayer {
             hits: List<SongItem>,
             filter: YouTube.SearchFilter,
             relaxArtistRequirement: Boolean = false,
+            record: Boolean = true,
         ): Evaluation {
             val isSongFilter = filter == YouTube.SearchFilter.FILTER_SONG
             val tightTol = if (isSongFilter) maxOf(5, (wantSec ?: 0) / 40) else maxOf(7, (wantSec ?: 0) / 35)
@@ -3332,7 +3336,7 @@ object SongPlayer {
             if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "▶ TARGET: title='${target.baseKey}' flags=$expectedFlags | artist='$primaryArtistKey' | album='$targetAlbumKey'")
             if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "▶ TARGET: duration=${wantSec}s (tight ±${tightTol}s, wide ±${wideTol}s) | explicit=$wantExplicit")
             if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "--------------------------------------------------")
-            logResolution("▶ MATCHING target='${target.baseKey}' by '$primaryArtistKey' (want ${wantSec}s)")
+            if (record) logResolution("▶ MATCHING target='${target.baseKey}' by '$primaryArtistKey' (want ${wantSec}s)")
 
             val exactCandidates = HashSet<String>()
             val scored = ArrayList<MatchCandidate>()
@@ -3341,12 +3345,16 @@ object SongPlayer {
             hits.forEachIndexed { index, item ->
                 val editionRank=ContentEditionPolicy.rank(wantExplicit,item.explicit,item.title,item.album?.name,targetTitle,targetAlbum)
                 if(editionRank==ContentEditionPolicy.REJECT_CLEAN) {
-                    if(forPlayback)logResolution("Skipping clean/censored edition: '${item.title}'")
+                    if (record && forPlayback) logResolution("Skipping clean/censored edition: '${item.title}'")
                     return@forEachIndexed
                 }
                 val facts = candidateFacts.getOrPut(item) { CandidateFacts(item) }
                 if (facts.rejectedVocals) {
-                    if (forPlayback) logResolution("Skipping incompatible vocal version: '${item.title}'")
+                    if (record && forPlayback) logResolution("Skipping incompatible vocal version: '${item.title}'")
+                    return@forEachIndexed
+                }
+                if (facts.rejectedMix) {
+                    if (record && forPlayback) logResolution("Skipping unrequested extended mix: '${item.title}'")
                     return@forEachIndexed
                 }
                 val cand = facts.title
@@ -3462,6 +3470,16 @@ object SongPlayer {
                         candR == targetR - "remaster" && editSubtypeEq &&
                         artistOk && titleEq && strongAlbumEq && lastResortOk
 
+                val officialCoCredits = relaxArtistRequirement && isOfficialMusicType && !isUgcUpload &&
+                    cand.baseKey == target.baseKey && recordingFlagsEq && strongAlbumEq && explicitOk &&
+                    durDiff != null && durDiff <= 3 && run {
+                        val expected = expectedArtistsList.map(::artistComparisonKey).toSet()
+                        val credited = candArtistKeys.map(::artistComparisonKey).toSet()
+                        RecordingSelectionPolicy.corroboratedCredits(
+                            expected.size, expected.count { it in credited }, credited.size,
+                        )
+                    }
+
                 val stage = when {
                     albumAnchored -> 1
                     artistOk && titleEq && recordingFlagsEq && explicitOk && tightOk -> 1
@@ -3474,6 +3492,7 @@ object SongPlayer {
                     artistOk && titleEq && recordingFlagsEq && strongAlbumEq && explicitOk && lastResortOk -> 6
                     artistOk && titleEq && recordingFlagsEq && strongAlbumEq && lastResortOk -> 7
                     relaxArtistRequirement && remasterFallbackOk -> 8
+                    officialCoCredits -> 9
                     else -> 99
                 }
 
@@ -3533,7 +3552,7 @@ object SongPlayer {
                             candRecordingFlags == targetRecordingFlags && editSubtypeEq,
                             albumEq, strongAlbumEq, explicitMatch && wantExplicit != null, durDiff,
                             isOfficialMusicType, isUgcUpload)) exactCandidates.add(item.id)
-                    StreamSelections.candidate(query,StreamSelectionInfo(item.id,item.title,item.artists.joinToString {it.name},
+                    if (record) StreamSelections.candidate(query,StreamSelectionInfo(item.id,item.title,item.artists.joinToString {it.name},
                         score,stage,item.explicit,
                         "Title=$titleEq; artist=$artistOk; album=$albumEq; recording flags=$recordingFlagsEq; " +
                             "duration=${itemDur}s (target=${wantSec}s, difference=${durDiff}s); edition rank=$editionRank; Spotify explicit=$wantExplicit"))
@@ -3559,16 +3578,16 @@ object SongPlayer {
                 }).ifEmpty { ranked } else ranked
                 val best = chosen.first()
                 val bestStage = best.stage
-                if (forPlayback) logResolution("YouTube match: '${best.item.title}' | ${best.item.artists.joinToString { it.name }} | album='${best.item.album?.name ?: ""}' | ${best.item.duration}s vs ${wantSec}s | stage $bestStage")
-                Log.w(TAG, "✅ WINNER: '${best.item.title}' (stage $bestStage, score ${best.score}, ID: ${best.item.id})")
+                if (record && forPlayback) logResolution("YouTube match: '${best.item.title}' | ${best.item.artists.joinToString { it.name }} | album='${best.item.album?.name ?: ""}' | ${best.item.duration}s vs ${wantSec}s | stage $bestStage")
+                if (record) Log.w(TAG, "✅ WINNER: '${best.item.title}' (stage $bestStage, score ${best.score}, ID: ${best.item.id})")
                 if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "==================================================")
 
                 val ids = if (best === original) chosen else chosen.take(2) + ranked
                 return Evaluation(ids.map { it.item.id }.distinct(), null, best.item.id in exactCandidates, best, scored)
             }
 
-            if (forPlayback) logResolution("YouTube: no candidate matched (${hits.size} hits, want ${wantSec}s, album '${targetAlbum ?: ""}')")
-            Log.w(TAG, "❌ NO SUITABLE CANDIDATES for '$query' (see per-candidate lines above)")
+            if (record && forPlayback) logResolution("YouTube: no candidate matched (${hits.size} hits, want ${wantSec}s, album '${targetAlbum ?: ""}')")
+            if (record) Log.w(TAG, "❌ NO SUITABLE CANDIDATES for '$query' (see per-candidate lines above)")
             if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "==================================================")
             return Evaluation(emptyList(), looseMatches.firstOrNull())
         }
@@ -3584,56 +3603,70 @@ object SongPlayer {
             return ids
         }
 
-        var speculativeVideo: String? = null
-        var speculativeStream: Job? = null
+        fun needsVideo(match: Evaluation): Boolean =
+            match.ids.isEmpty() || wantExplicit == true && match.editionRank == ContentEditionPolicy.UNKNOWN ||
+                match.winner?.let { RecordingSelectionPolicy.shouldCheckVideo(it.evidence, normalDurationTolerance) } == true
+
+        fun closerVideo(primary: Evaluation, video: Evaluation): List<MatchCandidate> {
+            val winner = primary.winner ?: return emptyList()
+            return rankedStage(video.scored.filter {
+                RecordingSelectionPolicy.canReplace(winner.evidence, it.evidence, normalDurationTolerance, it.officialVideo)
+            })
+        }
+
         suspend fun decide(): List<String> {
             val first = if (hits.isNotEmpty()) evaluate(hits, filter) else Evaluation(emptyList(), null)
             if (first.exactFastPath) return cacheAndReturn(first.ids)
-            // Resolve just the leading eligible recording while the full matcher checks alternatives.
-            // Nothing is played here. Only the FINAL ranking may consume this exact-video result.
-            if (combined && forPlayback) first.ids.firstOrNull()?.let { videoId ->
-                speculativeVideo = videoId
-                speculativeStream = CoroutineScope(currentCoroutineContext()).launch {
-                    withTimeoutOrNull(20_000L) {
-                        val ctx = appCtx ?: return@withTimeoutOrNull
-                        val manager = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                        YTPlayerUtils.playerResponseForPlayback(videoId,
-                            audioQuality = com.music.spotui.data.preferences.currentStreamingQuality(ctx).audioQuality,
-                            connectivityManager = manager)
-                    }
-                }
+            val videoFallbackEnabled = appCtx?.let { com.music.spotui.data.preferences.isVideoFallbackEnabled(it) } != false
+            // Start the first two video searches during the catalogue sweep only
+            // when the first catalogue result already looks like a fallback case.
+            if (combined && warmAudio != null && videoFallbackEnabled && needsVideo(first)) {
+                plan.videoQueries.take(2).forEach { videoSearches.getValue(it).start() }
             }
+            if (warmAudio != null) first.ids.firstOrNull()?.let(warmAudio)
             // Ambiguous/missing first results still run the complete original plan and ranking.
             val remainingQueries = if (combined) plan.queries else plan.videoQueries
             remainingQueries.forEach { primarySearches.getValue(it).start() }
             hits = remainingQueries.flatMap { primarySearches.getValue(it).await() }.distinctBy { it.id }
             val primary = if (hits.isNotEmpty()) evaluate(hits, filter) else Evaluation(emptyList(), null)
-            val videoFallbackEnabled = appCtx?.let { com.music.spotui.data.preferences.isVideoFallbackEnabled(it) } != false
-            val checkExplicitVideo = wantExplicit == true && primary.editionRank == ContentEditionPolicy.UNKNOWN
-            val checkRecordingVideo = primary.winner?.let {
-                RecordingSelectionPolicy.shouldCheckVideo(it.evidence, normalDurationTolerance)
-            } == true
-            if (primary.ids.isNotEmpty() && !(combined && videoFallbackEnabled && (checkExplicitVideo || checkRecordingVideo))) {
+            if (primary.ids.isNotEmpty() && !(combined && videoFallbackEnabled && needsVideo(primary))) {
                 return cacheAndReturn(primary.ids)
             }
 
             val videoHits = if (combined) {
                 // Search video alternatives after a miss or ambiguous explicit-edition metadata.
                 plan.videoQueries.forEach { q -> videoSearches.getValue(q).start() }
-                plan.videoQueries
-                    .flatMap { q -> runCatching { videoSearches.getValue(q).await() }.getOrDefault(emptyList()) }
-                    .distinctBy { it.id }
+                val orderedHits = LinkedHashMap<String, SongItem>()
+                var warmedVideo = false
+                for (q in plan.videoQueries) {
+                    val response = try {
+                        videoSearches.getValue(q).await()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    response.forEach { orderedHits.putIfAbsent(it.id, it) }
+                    if (warmAudio != null && !warmedVideo && orderedHits.isNotEmpty()) {
+                        val prefix = evaluate(orderedHits.values.toList(), YouTube.SearchFilter.FILTER_VIDEO, record = false)
+                        val possible = closerVideo(primary, prefix).firstOrNull()?.item?.id
+                            ?: prefix.ids.firstOrNull()?.takeIf {
+                                primary.ids.isEmpty() || prefix.editionRank < primary.editionRank
+                            }
+                        if (possible != null) {
+                            warmAudio(possible)
+                            warmedVideo = true
+                        }
+                    }
+                }
+                orderedHits.values.toList()
             } else emptyList()
             Log.w(TAG, "MATCH '$query': no song-catalogue match, ${videoHits.size} video-filter hits")
             val video = if (videoHits.isNotEmpty()) evaluate(videoHits, YouTube.SearchFilter.FILTER_VIDEO) else Evaluation(emptyList(), null)
-            if (checkRecordingVideo) primary.winner?.let { winner ->
-                val better = rankedStage(video.scored.filter {
-                    RecordingSelectionPolicy.canReplace(winner.evidence, it.evidence, normalDurationTolerance, it.officialVideo)
-                })
-                if (better.isNotEmpty()) {
-                    if (forPlayback) logResolution("YouTube: official recording corroborated by title, credits and duration")
-                    return cacheAndReturn((better.take(2).map { it.item.id } + primary.ids).distinct())
-                }
+            val better = closerVideo(primary, video)
+            if (better.isNotEmpty()) {
+                if (forPlayback) logResolution("YouTube: official recording corroborated by title, credits and duration")
+                return cacheAndReturn((better.take(2).map { it.item.id } + primary.ids).distinct())
             }
             if (primary.ids.isNotEmpty() && video.editionRank >= primary.editionRank) {
                 return cacheAndReturn(primary.ids)
@@ -3655,7 +3688,8 @@ object SongPlayer {
 
             val last = video.loose ?: primary.loose
             ?: if (ALLOW_BLIND_LAST_RESORT) (hits+videoHits).firstOrNull {
-                !candidateFacts.getOrPut(it) { CandidateFacts(it) }.rejectedVocals &&
+                val facts = candidateFacts.getOrPut(it) { CandidateFacts(it) }
+                !facts.rejectedVocals && !facts.rejectedMix &&
                     ContentEditionPolicy.rank(wantExplicit,it.explicit,it.title,it.album?.name,targetTitle,targetAlbum)!=ContentEditionPolicy.REJECT_CLEAN
             } else null
             if (last != null) {
@@ -3668,13 +3702,9 @@ object SongPlayer {
 
         return try {
             decide().also { result ->
-                if (result.firstOrNull() != speculativeVideo) speculativeStream?.cancel()
                 Log.i("SpotidroidStartup", "ytCandidates total=${android.os.SystemClock.elapsedRealtime() - matchStartedAt}ms " +
                     "matches=${result.size} primaryHits=${hits.size} queries=${searchQueries.size}")
             }
-        } catch (failure: Throwable) {
-            speculativeStream?.cancel()
-            throw failure
         } finally {
             primarySearches.values.forEach { it.cancel() }
             videoSearches.values.forEach { it.cancel() }
@@ -3691,14 +3721,23 @@ object SongPlayer {
         lastYtFailureReason = null
         val connectivityManager =
             appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val cacheKey = videoCandidateCacheKey(query,YouTube.SearchFilter.FILTER_SONG)
-        val candidatesCached = videoCandidatesCache.containsKey(cacheKey)
+        val audioWarmup = PlaybackWarmup<String>(CoroutineScope(currentCoroutineContext())) { id ->
+            withTimeoutOrNull(20_000L) {
+                YTPlayerUtils.playerResponseForPlayback(id, audioQuality = audioQuality,
+                    connectivityManager = connectivityManager).getOrNull()
+            }
+        }
+        val warmAudio: ((String) -> Unit)? =
+            if (forPlayback || currentRequest == query && playbackResolving) audioWarmup::start else null
         val tried = mutableSetOf<String>()
         val rejectedRecordings = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         suspend fun tryIds(ids: List<String>, skipValidation: Boolean = false): YTPlayerUtils.PlaybackData? {
             val uniqueIds = ids.filter { it.isNotBlank() }.distinct().filter { tried.add(it) }
             if (uniqueIds.isEmpty()) return null
-            val resolved=orderedFirstNotNull(uniqueIds, parallelism = 2) { videoId, index ->
+            audioWarmup.retain(uniqueIds)
+            val slots = if (skipValidation || warmAudio == null) 2 else 3
+            val resolved = orderedFirstNotNull(uniqueIds, parallelism = slots) { videoId, index ->
+                        if (index == 2 && slots == 3) delay(250L)
                         if (forPlayback) {
                             updateResolveStatus(true, "Resolving YouTube stream ${index + 1}/${uniqueIds.size}...")
                         }
@@ -3779,26 +3818,32 @@ object SongPlayer {
         }
 
         val metadata = metadataLookup ?: { ensureSpotifyMatchMetadata(query, appContext) }
-        tryIds(resolveVideoCandidates(query, forPlayback = forPlayback, metadataLookup = metadata).take(3), skipValidation = isPodcast)?.let { return it }
-        if (!com.music.spotui.data.preferences.isVideoFallbackEnabled(appContext)) {
-            Log.w(TAG, "song candidates exhausted and video fallback disabled for: ${searchTextForPlayback(query)}")
-            return null
-        }
-        Log.w(TAG, "song candidates exhausted, trying video search for: ${searchTextForPlayback(query)}")
-        suspend fun tryVideoSearch(bypassCache: Boolean): YTPlayerUtils.PlaybackData? = tryIds(
-            resolveVideoCandidates(query, YouTube.SearchFilter.FILTER_VIDEO, forPlayback = forPlayback,
-                bypassCache = bypassCache, metadataLookup = metadata, excludedVideos = rejectedRecordings).take(3),
-        )
+        try {
+            tryIds(resolveVideoCandidates(query, forPlayback = forPlayback, metadataLookup = metadata,
+                warmAudio = warmAudio).take(3))?.let { return it }
+            if (!com.music.spotui.data.preferences.isVideoFallbackEnabled(appContext)) {
+                Log.w(TAG, "song candidates exhausted and video fallback disabled for: ${searchTextForPlayback(query)}")
+                return null
+            }
+            Log.w(TAG, "song candidates exhausted, trying video search for: ${searchTextForPlayback(query)}")
+            suspend fun tryVideoSearch(bypassCache: Boolean): YTPlayerUtils.PlaybackData? = tryIds(
+                resolveVideoCandidates(query, YouTube.SearchFilter.FILTER_VIDEO, forPlayback = forPlayback,
+                    bypassCache = bypassCache, metadataLookup = metadata, excludedVideos = rejectedRecordings,
+                    warmAudio = warmAudio).take(3),
+            )
 
-        val excludedBeforeVideoSearch = rejectedRecordings.size
-        tryVideoSearch(bypassCache = excludedBeforeVideoSearch > 0)?.let { return it }
-        if (rejectedRecordings.size > excludedBeforeVideoSearch) {
-            // Search responses can hide edition labels. Re-rank once with the
-            // rejected recordings removed to reveal the legitimate lower stages.
-            tryVideoSearch(bypassCache = true)?.let { return it }
+            val excludedBeforeVideoSearch = rejectedRecordings.size
+            tryVideoSearch(bypassCache = excludedBeforeVideoSearch > 0)?.let { return it }
+            if (rejectedRecordings.size > excludedBeforeVideoSearch) {
+                // Search responses can hide edition labels. Re-rank once with the
+                // rejected recordings removed to reveal the legitimate lower stages.
+                tryVideoSearch(bypassCache = true)?.let { return it }
+            }
+            Log.e(TAG, "All YouTube candidates failed for: ${searchTextForPlayback(query)}")
+            return null
+        } finally {
+            audioWarmup.close()
         }
-        Log.e(TAG, "All YouTube candidates failed for: ${searchTextForPlayback(query)}")
-        return null
     }
 
     private fun buildAudioAttributes() =
