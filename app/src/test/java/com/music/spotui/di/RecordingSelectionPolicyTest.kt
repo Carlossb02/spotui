@@ -48,8 +48,12 @@ class RecordingSelectionPolicyTest {
         assertTrue(RecordingSelectionPolicy.weakExplicitLabel("A Different Night Explicit"))
         assertTrue(RecordingSelectionPolicy.weakExplicitLabel("A Different Night (Explicit Version)"))
         assertFalse(RecordingSelectionPolicy.weakExplicitLabel("A Different Night (Uncensored) - Explicit"))
-        val label = Evidence(1, ContentEditionPolicy.LABEL_EXPLICIT, trustedRecording = false, weakExplicit = true)
-        val official = Evidence(2, ContentEditionPolicy.UNKNOWN, trustedRecording = true, weakExplicit = false)
+        val label = Evidence(1, ContentEditionPolicy.BADGE_EXPLICIT, trustedRecording = false, weakExplicit = true)
+        val official = Evidence(2, label.editionRank, trustedRecording = true, weakExplicit = false)
+        assertFalse(RecordingSelectionPolicy.canReplace(
+            label.copy(editionRank = ContentEditionPolicy.LABEL_EXPLICIT),
+            official.copy(editionRank = ContentEditionPolicy.UNKNOWN), 10, true,
+        ))
         assertTrue(RecordingSelectionPolicy.canReplace(label, official, 10, officialVideo = false))
         assertFalse(RecordingSelectionPolicy.canReplace(label, official.copy(trustedRecording = false), 10, true))
         assertFalse(RecordingSelectionPolicy.canReplace(label, official.copy(durationDifference = null), 10, true))

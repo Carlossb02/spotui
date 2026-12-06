@@ -64,9 +64,9 @@ internal object RecordingSelectionPolicy {
         winner.weakExplicit || (winner.durationDifference ?: 0) > normalTolerance
 
     fun canReplace(winner: Evidence, alternative: Evidence, normalTolerance: Int, officialVideo: Boolean): Boolean {
-        if (!alternative.trustedRecording) return false
+        if (!alternative.trustedRecording || alternative.editionRank > winner.editionRank) return false
         if (winner.weakExplicit && !alternative.weakExplicit && alternative.durationDifference != null) return true
         return officialVideo && (winner.durationDifference ?: 0) > normalTolerance &&
-            alternative.durationDifference?.let { it in 0..2 } == true && alternative.editionRank <= winner.editionRank
+            alternative.durationDifference?.let { it in 0..2 } == true
     }
 }

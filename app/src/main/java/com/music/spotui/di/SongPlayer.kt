@@ -3634,9 +3634,7 @@ object SongPlayer {
                     return cacheAndReturn((better.take(2).map { it.item.id } + primary.ids).distinct())
                 }
             }
-            val weakVideoLabel = video.winner?.evidence?.weakExplicit == true &&
-                primary.winner?.evidence?.let { it.trustedRecording && it.durationDifference != null } == true
-            if (primary.ids.isNotEmpty() && (weakVideoLabel || video.editionRank >= primary.editionRank)) {
+            if (primary.ids.isNotEmpty() && video.editionRank >= primary.editionRank) {
                 return cacheAndReturn(primary.ids)
             }
             if (video.ids.isNotEmpty()) {
