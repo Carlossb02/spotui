@@ -60,6 +60,7 @@ class RecordingSelectionPolicyTest {
         assertTrue(standard.rejects("A Different Night", "Midnight Lights (Versión extendida)"))
         assertTrue(standard.rejects("A Different Night (Extended)", null))
         assertFalse(standard.rejects("A Different Night (Official Music Video)", null))
+        assertFalse(standard.rejects("Unextended", null))
         assertTrue(RecordingSelectionPolicy.rejectsResolvedTitle(
             "A Different Night", null, "A Different Night", "A Different Night (Extended Mix)", true,
         ))

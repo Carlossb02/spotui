@@ -9,7 +9,7 @@ internal object RecordingSelectionPolicy {
     private val vocalsOnly = Regex("""\b(a[ -]?cappella|acapella|vocals? only|solo voz|solo voces)\b""")
     private val plainExplicitSuffix = Regex("""(?:[\s(\[\-–—]+)explicit(?:\s+(?:version|audio|edition))?[\s)\]]*$""")
     private val extendedEdition = Regex(
-        """\b(?:extended|extented|entended)\s+(?:club\s+)?(?:mix|remix|version|edit|cut)\b|\b(?:version\s+extendida|mezcla\s+extendida|mix\s+extendido)\b|(?:[(-–—\[])\s*extended\s*(?:[)\]]|$)""",
+        """\b(?:extended|extented|entended)\s+(?:club\s+)?(?:mix|remix|version|edit|cut)\b|\b(?:version\s+extendida|mezcla\s+extendida|mix\s+extendido)\b|(?:[(\[\-–—])\s*extended\s*(?:[)\]]|$)""",
     )
     private val strongerEditionLabel = Regex("""\b(uncensored|uncut|dirty (version|edit)|sin censura|not censored)\b""")
     private val ordinal = Regex(
