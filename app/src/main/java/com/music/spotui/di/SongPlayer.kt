@@ -1650,7 +1650,7 @@ object SongPlayer {
             }
             return playback.streamUrl
         }
-        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v7-recording"
+        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v8-recording"
         fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
             matchCacheVersion(song)
         var expectedTier = matchTier()
@@ -3065,7 +3065,7 @@ object SongPlayer {
     }
 
     private fun videoCandidateCacheKey(query:String,filter:YouTube.SearchFilter)=
-        "$query|${filter.value}|MATCH_V17:${explicitRegistry[query] ?: "unknown"}${matchCacheVersion(query)}"
+        "$query|${filter.value}|MATCH_V18:${explicitRegistry[query] ?: "unknown"}${matchCacheVersion(query)}"
 
     internal fun applyResolvedArtwork(query:String,url:String) {
         onPlayerThread {boundState?.updateResolvedArtwork(query,url)}
@@ -3237,6 +3237,7 @@ object SongPlayer {
         logResolution("MATCH '$query': ${hits.size} raw hits")
 
         val vocalVersions = RecordingSelectionPolicy.VocalVersions(targetTitle, targetAlbum)
+        val mixLength = RecordingSelectionPolicy.MixLength(targetTitle, targetAlbum)
         val normalDurationTolerance = maxOf(8, (wantSec ?: 0) / 20)
 
         class Evaluation(
@@ -3313,6 +3314,7 @@ object SongPlayer {
             val albumKey = albumKey(albumName)
             val officialTitle = officialUploadMarkerRegex.containsMatchIn(item.title)
             val rejectedVocals = vocalVersions.rejects(item.title, item.album?.name, item.artists.joinToString { it.name })
+            val rejectedMix = mixLength.rejects(item.title, item.album?.name)
             val unknownDecoration = hasUnknownDecoration(title.decorations)
             val decoration = decorationKey(title.decorations)
         }
@@ -3349,6 +3351,10 @@ object SongPlayer {
                 val facts = candidateFacts.getOrPut(item) { CandidateFacts(item) }
                 if (facts.rejectedVocals) {
                     if (record && forPlayback) logResolution("Skipping incompatible vocal version: '${item.title}'")
+                    return@forEachIndexed
+                }
+                if (facts.rejectedMix) {
+                    if (record && forPlayback) logResolution("Skipping unrequested extended mix: '${item.title}'")
                     return@forEachIndexed
                 }
                 val cand = facts.title
@@ -3464,6 +3470,16 @@ object SongPlayer {
                         candR == targetR - "remaster" && editSubtypeEq &&
                         artistOk && titleEq && strongAlbumEq && lastResortOk
 
+                val officialCoCredits = relaxArtistRequirement && isOfficialMusicType && !isUgcUpload &&
+                    cand.baseKey == target.baseKey && recordingFlagsEq && strongAlbumEq && explicitOk &&
+                    durDiff != null && durDiff <= 3 && run {
+                        val expected = expectedArtistsList.map(::artistComparisonKey).toSet()
+                        val credited = candArtistKeys.map(::artistComparisonKey).toSet()
+                        RecordingSelectionPolicy.corroboratedCredits(
+                            expected.size, expected.count { it in credited }, credited.size,
+                        )
+                    }
+
                 val stage = when {
                     albumAnchored -> 1
                     artistOk && titleEq && recordingFlagsEq && explicitOk && tightOk -> 1
@@ -3476,6 +3492,7 @@ object SongPlayer {
                     artistOk && titleEq && recordingFlagsEq && strongAlbumEq && explicitOk && lastResortOk -> 6
                     artistOk && titleEq && recordingFlagsEq && strongAlbumEq && lastResortOk -> 7
                     relaxArtistRequirement && remasterFallbackOk -> 8
+                    officialCoCredits -> 9
                     else -> 99
                 }
 
@@ -3671,7 +3688,8 @@ object SongPlayer {
 
             val last = video.loose ?: primary.loose
             ?: if (ALLOW_BLIND_LAST_RESORT) (hits+videoHits).firstOrNull {
-                !candidateFacts.getOrPut(it) { CandidateFacts(it) }.rejectedVocals &&
+                val facts = candidateFacts.getOrPut(it) { CandidateFacts(it) }
+                !facts.rejectedVocals && !facts.rejectedMix &&
                     ContentEditionPolicy.rank(wantExplicit,it.explicit,it.title,it.album?.name,targetTitle,targetAlbum)!=ContentEditionPolicy.REJECT_CLEAN
             } else null
             if (last != null) {
