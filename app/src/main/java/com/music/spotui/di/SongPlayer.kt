@@ -1650,7 +1650,7 @@ object SongPlayer {
             }
             return playback.streamUrl
         }
-        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v6-recording"
+        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v7-recording"
         fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
             matchCacheVersion(song)
         var expectedTier = matchTier()
@@ -3065,7 +3065,7 @@ object SongPlayer {
     }
 
     private fun videoCandidateCacheKey(query:String,filter:YouTube.SearchFilter)=
-        "$query|${filter.value}|MATCH_V16:${explicitRegistry[query] ?: "unknown"}${matchCacheVersion(query)}"
+        "$query|${filter.value}|MATCH_V17:${explicitRegistry[query] ?: "unknown"}${matchCacheVersion(query)}"
 
     internal fun applyResolvedArtwork(query:String,url:String) {
         onPlayerThread {boundState?.updateResolvedArtwork(query,url)}
@@ -3093,6 +3093,7 @@ object SongPlayer {
         forPlayback: Boolean = false,
         bypassCache:Boolean=false,
         metadataLookup: (suspend () -> TrackMatchMetadata?)? = null,
+        excludedVideos: Set<String> = emptySet(),
     ): List<String> {
         var cacheKey = videoCandidateCacheKey(query,filter)
         val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
@@ -3169,7 +3170,7 @@ object SongPlayer {
         val primarySearches = HashMap<String, kotlinx.coroutines.Deferred<List<SongItem>>>()
 
         suspend fun searchHits(q: String, f: YouTube.SearchFilter): List<SongItem> =
-            sharedYouTubeSearch(q, f)
+            sharedYouTubeSearch(q, f).filterNot { it.id in excludedVideos }
 
         val (_, plan, initialHits) = try { kotlinx.coroutines.supervisorScope {
             val searches = primarySearches
@@ -3693,6 +3694,7 @@ object SongPlayer {
         val cacheKey = videoCandidateCacheKey(query,YouTube.SearchFilter.FILTER_SONG)
         val candidatesCached = videoCandidatesCache.containsKey(cacheKey)
         val tried = mutableSetOf<String>()
+        val rejectedRecordings = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         suspend fun tryIds(ids: List<String>, skipValidation: Boolean = false): YTPlayerUtils.PlaybackData? {
             val uniqueIds = ids.filter { it.isNotBlank() }.distinct().filter { tried.add(it) }
             if (uniqueIds.isEmpty()) return null
@@ -3709,7 +3711,19 @@ object SongPlayer {
                             ).onFailure { error ->
                                 lastYtFailureReason = error.message ?: "Stream failed"
                                 Log.w(TAG, "stream failed for $videoId (${error.message}) — trying next candidate for: ${searchTextForPlayback(query)}")
-                            }.getOrNull()?.let {videoId to it}
+                            }.getOrNull()?.let { playback ->
+                                val resolvedTitle = playback.videoDetails?.title.orEmpty()
+                                val target = metadataRegistry[query]
+                                val recordedTitle = StreamSelections.candidateInfo(query, videoId)?.title.orEmpty()
+                                if (!skipValidation && target != null && resolvedTitle.isNotBlank() &&
+                                    RecordingSelectionPolicy.rejectsResolvedTitle(
+                                        target.title, target.album, recordedTitle, resolvedTitle, explicitRegistry[query],
+                                    )) {
+                                    rejectedRecordings.add(videoId)
+                                    if (forPlayback) logResolution("Rejected $videoId: YouTube returned a different recording label: $resolvedTitle")
+                                    null
+                                } else videoId to playback
+                            }
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (error: Exception) {
@@ -3771,8 +3785,18 @@ object SongPlayer {
             return null
         }
         Log.w(TAG, "song candidates exhausted, trying video search for: ${searchTextForPlayback(query)}")
-        tryIds(resolveVideoCandidates(query, YouTube.SearchFilter.FILTER_VIDEO, forPlayback = forPlayback,
-            metadataLookup = metadata).take(3), skipValidation = isPodcast)?.let { return it }
+        suspend fun tryVideoSearch(bypassCache: Boolean): YTPlayerUtils.PlaybackData? = tryIds(
+            resolveVideoCandidates(query, YouTube.SearchFilter.FILTER_VIDEO, forPlayback = forPlayback,
+                bypassCache = bypassCache, metadataLookup = metadata, excludedVideos = rejectedRecordings).take(3),
+        )
+
+        val excludedBeforeVideoSearch = rejectedRecordings.size
+        tryVideoSearch(bypassCache = excludedBeforeVideoSearch > 0)?.let { return it }
+        if (rejectedRecordings.size > excludedBeforeVideoSearch) {
+            // Search responses can hide edition labels. Re-rank once with the
+            // rejected recordings removed to reveal the legitimate lower stages.
+            tryVideoSearch(bypassCache = true)?.let { return it }
+        }
         Log.e(TAG, "All YouTube candidates failed for: ${searchTextForPlayback(query)}")
         return null
     }

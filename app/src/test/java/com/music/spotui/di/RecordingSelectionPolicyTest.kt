@@ -44,6 +44,15 @@ class RecordingSelectionPolicyTest {
         assertFalse(RecordingSelectionPolicy.canReplace(closeCatalog, officialVideo, 9, true))
     }
 
+    @Test fun checksEditionLabelsHiddenBySearchBeforePlaying() {
+        val title = "A Different Night"
+        assertTrue(RecordingSelectionPolicy.rejectsResolvedTitle(title, "Album", title, "$title (Explicit)", false))
+        assertTrue(RecordingSelectionPolicy.rejectsResolvedTitle(title, "Album", title, "$title (Instrumental)", true))
+        assertFalse(RecordingSelectionPolicy.rejectsResolvedTitle(title, "Album", title, "$title (Explicit)", true))
+        assertFalse(RecordingSelectionPolicy.rejectsResolvedTitle(title, "Album", title, "$title (Explicit)", null))
+        assertFalse(RecordingSelectionPolicy.rejectsResolvedTitle(title, "Album", title, "$title (Official Video)", false))
+    }
+
     @Test fun distrustsBareExplicitLabelWithoutDemotingABadgeOrUncensoredClaim() {
         assertTrue(RecordingSelectionPolicy.weakExplicitLabel("A Different Night Explicit"))
         assertTrue(RecordingSelectionPolicy.weakExplicitLabel("A Different Night (Explicit Version)"))

@@ -39,6 +39,14 @@ internal object RecordingSelectionPolicy {
         return plainExplicitSuffix.containsMatchIn(normalized) && !strongerEditionLabel.containsMatchIn(normalized)
     }
 
+    fun rejectsResolvedTitle(
+        targetTitle: String, targetAlbum: String?, searchTitle: String, resolvedTitle: String, explicit: Boolean?,
+    ): Boolean {
+        return VocalVersions(targetTitle, targetAlbum).rejects(resolvedTitle, null, "") ||
+            (explicit == false && !weakExplicitLabel(targetTitle) && !weakExplicitLabel(searchTitle) &&
+                weakExplicitLabel(resolvedTitle))
+    }
+
     private fun ordinalArtistKey(text: String): String? {
         val name = normalize(text.trim()).replace(topicSuffix, "")
         if (!ordinal.containsMatchIn(name)) return null
