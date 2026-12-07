@@ -13,6 +13,17 @@ class OrderedPlaybackResolutionTest {
         }
         assertEquals("preferred", result)
     }
+    @Test fun lowerRankedWorkCanFinishBeforePreferredWithoutChangingWinner() = runBlocking {
+        val lowerRankedFinished = CompletableDeferred<Unit>()
+        val result = withTimeout(5_000L) {
+            orderedFirstNotNull(listOf("preferred", "fallback"), 2) { candidate, index ->
+                if (index == 0) lowerRankedFinished.await()
+                else lowerRankedFinished.complete(Unit)
+                candidate
+            }
+        }
+        assertEquals("preferred", result)
+    }
     @Test fun failedHigherRankedCandidateFallsBackInOriginalOrder() = runBlocking {
         val result = orderedFirstNotNull(listOf(0, 1, 2), 2) { value, _ ->
             delay(if (value == 1) 30 else 1)
