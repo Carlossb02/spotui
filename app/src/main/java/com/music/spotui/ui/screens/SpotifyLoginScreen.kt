@@ -16,6 +16,10 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -78,8 +82,74 @@ import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.util.concurrent.atomic.AtomicBoolean
 
-private const val USER_AGENT_DESKTOP =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+private const val SPOTIFY_ACCOUNTS_ORIGIN = "https://accounts.spotify.com"
+
+// Keep Spotify's own form and challenges. Only normalize same-origin AJAX
+// requests from the account page, where older WebViews add the app package.
+private val spotifyAccountRequestHeaders = """
+    (() => {
+      if (location.origin !== '$SPOTIFY_ACCOUNTS_ORIGIN' || window.__spotidroidAccountHeaders) return;
+      window.__spotidroidAccountHeaders = true;
+      const header = 'X-Requested-With';
+      const value = 'XMLHttpRequest';
+      function sameOrigin(url) {
+        try { return new URL(url, location.href).origin === location.origin; }
+        catch (_) { return false; }
+      }
+      const fetch = window.fetch;
+      window.fetch = function(input, init) {
+        const url = input instanceof Request ? input.url : input;
+        if (!sameOrigin(url)) return fetch.call(this, input, init);
+        const options = Object.assign({}, init);
+        const headers = new Headers(options.headers ?? (input instanceof Request ? input.headers : undefined));
+        if (!headers.has(header)) headers.set(header, value);
+        options.headers = headers;
+        return fetch.call(this, input, options);
+      };
+      const open = XMLHttpRequest.prototype.open;
+      const send = XMLHttpRequest.prototype.send;
+      const setHeader = XMLHttpRequest.prototype.setRequestHeader;
+      const localRequests = new WeakSet();
+      const headerAlreadySet = new WeakSet();
+      XMLHttpRequest.prototype.open = function(method, url) {
+        headerAlreadySet.delete(this);
+        if (sameOrigin(url)) localRequests.add(this); else localRequests.delete(this);
+        return open.apply(this, arguments);
+      };
+      XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+        const result = setHeader.apply(this, arguments);
+        if (String(name).toLowerCase() === header.toLowerCase()) headerAlreadySet.add(this);
+        return result;
+      };
+      XMLHttpRequest.prototype.send = function() {
+        if (localRequests.has(this) && !headerAlreadySet.has(this)) setHeader.call(this, header, value);
+        return send.apply(this, arguments);
+      };
+    })();
+""".trimIndent()
+
+private fun WebView.configureSpotifyAccountBrowser(): Boolean {
+    settings.userAgentString = settings.userAgentString
+        .replace("; wv", "")
+        .replace(Regex("""Version/[\d.]+\s+"""), "")
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+        WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+    }
+    val version = Regex("""Chrome/([\d.]+)""").find(settings.userAgentString)?.groupValues?.get(1)
+    if (version != null && WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
+        val brands = listOf("Chromium", "Google Chrome").map { name ->
+            UserAgentMetadata.BrandVersion.Builder()
+                .setBrand(name).setMajorVersion(version.substringBefore('.')).setFullVersion(version).build()
+        }
+        WebSettingsCompat.setUserAgentMetadata(settings, UserAgentMetadata.Builder()
+            .setBrandVersionList(brands).setFullVersion(version).setPlatform("Android")
+            .setPlatformVersion(android.os.Build.VERSION.RELEASE)
+            .setMobile(settings.userAgentString.contains(" Mobile ")).build())
+    }
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return false
+    WebViewCompat.addDocumentStartJavaScript(this, spotifyAccountRequestHeaders, setOf(SPOTIFY_ACCOUNTS_ORIGIN))
+    return true
+}
 
 private const val SPOTIFY_GREEN = 0xFF1ED760
 
@@ -188,9 +258,9 @@ fun SpotifyLoginScreen(navController: NavController) {
                         javaScriptCanOpenWindowsAutomatically = true
                         @Suppress("DEPRECATION")
                         setSupportMultipleWindows(false)
-                        cacheMode = WebSettings.LOAD_DEFAULT
-                        userAgentString = USER_AGENT_DESKTOP
+                        cacheMode = WebSettings.LOAD_NO_CACHE
                     }
+                    val headersAtDocumentStart = configureSpotifyAccountBrowser()
 
                     webChromeClient = object : WebChromeClient() {
                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -215,6 +285,13 @@ fun SpotifyLoginScreen(navController: NavController) {
 
                         override fun onPageFinished(view: WebView?, url: String?) {
                             if(!active)return
+                            if (!headersAtDocumentStart) {
+                                val accountPage = url?.let(android.net.Uri::parse)
+                                if (accountPage?.scheme == "https" && accountPage.host == "accounts.spotify.com" &&
+                                    accountPage.port in setOf(-1, 443)) {
+                                    view?.evaluateJavascript(spotifyAccountRequestHeaders, null)
+                                }
+                            }
                             if(!hasPageError)pageReady.set(true)
                             isLoadingPage = false
                         }
