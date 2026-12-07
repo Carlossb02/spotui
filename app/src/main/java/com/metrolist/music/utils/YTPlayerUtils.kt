@@ -44,6 +44,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import timber.log.Timber
 import java.util.concurrent.TimeUnit
@@ -51,6 +52,8 @@ import java.util.concurrent.TimeUnit
 object YTPlayerUtils {
     private const val logTag = "YTPlayerUtils"
     private const val TAG = "YTPlayerUtils"
+    private const val PLAYBACK_USER_AGENT =
+        "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
 
     /**
      * Verbose audio-track diagnostics. Use Log.e so Android Studio Logcat shows
@@ -537,6 +540,7 @@ object YTPlayerUtils {
         // behavior when a request fails.
         val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val prefetchedResponses = java.util.HashMap<Int, Deferred<PlayerResponse?>>()
+        val checkedMediaUrls = HashMap<String, Boolean>()
         fun queueFallback(index: Int) {
             if (index !in STREAM_FALLBACK_CLIENTS.indices || index in prefetchedResponses) return
             val nextClient = STREAM_FALLBACK_CLIENTS[index]
@@ -742,7 +746,6 @@ object YTPlayerUtils {
                 // Check if this is a privately owned track
                 val isPrivatelyOwnedTrack = streamPlayerResponse.videoDetails?.musicVideoType == "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK"
                 val musicVideoType = streamPlayerResponse.videoDetails?.musicVideoType
-
                 Timber.tag(TAG).d("=== N-TRANSFORM DECISION ===")
                 Timber.tag(TAG).d("Content type analysis:")
                 Timber.tag(TAG).d("  musicVideoType: $musicVideoType")
@@ -801,6 +804,22 @@ object YTPlayerUtils {
                 } else {
                     Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
                 }
+                val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
+                if (checkMusicMedia && !directVerified &&
+                    !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
+                    // This URL cannot play. Give the same client's exact
+                    // format a chance before advancing to another client.
+                    val replacement = if (directEligible) withTimeoutOrNull(900L) {
+                        resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect)
+                    } else null
+                    if (replacement == null) {
+                        streamUrl = null
+                        continue
+                    }
+                    activeUrl = replacement
+                    format = targetFormat.copy(url = replacement)
+                    Log.i("SpotidroidStartup", "ytDirectAudio recovered a denied URL for the same recording")
+                }
                 streamUrl = activeUrl
                 // Keep an internally consistent fallback tuple, never a pre-transform
                 // or language-rejected URL.
@@ -834,7 +853,7 @@ object YTPlayerUtils {
                     break
                 }
 
-                if (skipValidation || directVerified || validateStatus(activeUrl)) {
+                if (skipValidation || directVerified || checkMusicMedia || validateStatus(activeUrl)) {
                     // working stream found
                     Timber.tag(logTag).d("Stream validated successfully with client: ${currentClient.clientName}")
                     // Log for release builds
@@ -1086,28 +1105,33 @@ object YTPlayerUtils {
     /** Only real HTTP success can bypass extraction. Failure retains the complete old route. */
     private fun probeDirectAudio(url: String): Boolean = try {
         val request = okhttp3.Request.Builder().get().addHeader("Range", "bytes=0-0")
-            .addHeader("User-Agent", "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)")
+            .addHeader("User-Agent", PLAYBACK_USER_AGENT)
             .url(url).build()
         val response = directProbeClient.newCall(request).execute()
         try { response.code == 200 || response.code == 206 } finally { response.close() }
     } catch (_: Exception) { false }
 
-    internal fun validateStatus(url: String): Boolean {
+    internal fun validateStatus(url: String, rejectDenied: Boolean = false): Boolean {
         Timber.tag(logTag).d("Validating stream URL status via GET Range bytes=0-0")
         try {
             val requestBuilder = okhttp3.Request.Builder()
                 .get()
                 .addHeader("Range", "bytes=0-0")
                 .url(url)
+            if (rejectDenied) {
+                requestBuilder.addHeader("User-Agent", PLAYBACK_USER_AGENT)
+            }
 
             YouTube.cookie?.let { cookie ->
                 requestBuilder.addHeader("Cookie", cookie)
             }
 
-            val response = quickProbeClient.newCall(requestBuilder.build()).execute()
+            val client = if (rejectDenied) directProbeClient else quickProbeClient
+            val response = client.newCall(requestBuilder.build()).execute()
             response.close()
             val code = response.code
-            val accepted = (response.isSuccessful || code == 206 || code == 403 || code == 410 || code == 405 || code == 400) && code != 404
+            val accepted = response.isSuccessful || code == 405 || code == 400 ||
+                !rejectDenied && (code == 403 || code == 410)
             Timber.tag(logTag).d("Stream URL validation: code=$code accepted=$accepted")
             return accepted
         } catch (e: java.io.IOException) {
