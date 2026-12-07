@@ -1019,13 +1019,13 @@ object SongPlayer {
                 currentQuality = immediateDownloadedPath.substringAfterLast('.', "").uppercase()
                 val localUri = android.net.Uri.fromFile(java.io.File(immediateDownloadedPath))
                 prepareNormalization(currentPlayerNormalizer, song, localUri.toString())
-                player?.setMediaItem(buildMediaItem(localUri.toString(), streamMimeType(localUri.toString()), song))
-                player?.prepare()
-                // Downloads must honor the saved resume position too; otherwise
-                // a restored local track always restarts from 0:00.
+                // Supply the resume position before preparation, avoiding a second seek.
                 val startAt = if (pendingSeekQuery == song) pendingSeekMs
                     else if (song == restoreQuery) restorePositionMs else 0L
-                if (startAt > 0L) player?.seekTo(startAt)
+                val item = buildMediaItem(localUri.toString(), streamMimeType(localUri.toString()), song)
+                if (startAt > 0L) player?.setMediaItem(item, startAt)
+                else player?.setMediaItem(item)
+                player?.prepare()
                 if (pendingSeekQuery == song) pendingSeekQuery = null
                 if (song == restoreQuery) {
                     restoreQuery = null
@@ -1085,7 +1085,7 @@ object SongPlayer {
 
         if (webPlayerEnabled &&
             // Manual source overrides must win over Spotify Web Playback too.
-            alternativeStreamForPlayback(song, appContext) == null &&
+            manualOverride == null &&
             com.music.spotui.data.preferences.isWebPlaybackEnabled(appContext) &&
             SpotifyWebPlayer.canPlay
         ) {
@@ -1278,6 +1278,9 @@ object SongPlayer {
     private val preloadPipeline = PlaybackPreloadPipeline()
     private val prefetchInFlight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
     @Volatile private var prefetchTargets: Set<String> = emptySet()
+    // One additional visible-row request while the queue is active. It uses
+    // the same matcher, resolution semaphore, readiness and network policy.
+    private var visiblePreloadTarget: String? = null
     internal data class PreloadStatus(val bytes:Long=0,val target:Long=0,val state:String="Waiting")
     private val preloadStates=kotlinx.coroutines.flow.MutableStateFlow<Map<String,PreloadStatus>>(emptyMap())
     internal val preloadStatus=preloadStates.asStateFlow()
@@ -1423,8 +1426,22 @@ object SongPlayer {
 
     /** Browsing a list must not replace the active queue's preload window. */
     fun prefetchVisible(songs: List<String>, context: Context) {
-        if (currentRequest.isNotBlank() && boundState?.queue?.value?.isNotEmpty() == true) {
-            refreshQueuePreload(context)
+        val activeQueue = currentRequest.isNotBlank() && boundState?.queue?.value?.isNotEmpty() == true
+        if (activeQueue) refreshQueuePreload(context)
+        val nextVisible = if (activeQueue &&
+            com.music.spotui.data.preferences.getPreloadSongCount(context) > 0) {
+            songs.firstOrNull { it.isNotBlank() && it != currentRequest && it !in prefetchTargets }
+        } else null
+        val oldVisible = visiblePreloadTarget
+        visiblePreloadTarget = nextVisible
+        if (oldVisible != null && oldVisible != nextVisible &&
+            oldVisible != currentRequest && oldVisible !in prefetchTargets) {
+            prefetchJobs[oldVisible]?.cancel()
+        }
+        // Keep queue jobs and prefetch only one additional row. A subsequent tap
+        // joins the same SharedWork or reuses the already validated stream.
+        if (activeQueue) {
+            nextVisible?.let { prefetchInternal(it, context, listed = false) }
         } else prefetchList(songs, context, count = 3)
     }
 
@@ -3863,11 +3880,16 @@ object SongPlayer {
             if (uniqueIds.isEmpty()) return null
             audioWarmup.retain(uniqueIds)
             val slots = if (skipValidation || warmAudio == null) 2 else 3
-            val primaryFinished = if (prioritizeMusic && !skipValidation) kotlinx.coroutines.CompletableDeferred<Unit>() else null
+            // Foreground candidates may start together within the existing slot limit.
+            // orderedFirstNotNull still awaits in rank order, never completion order.
+            // Keep the conservative stagger for speculative background resolutions.
+            val foreground = forPlayback || currentRequest == query && playbackResolving
+            val primaryFinished = if (!foreground && prioritizeMusic && !skipValidation)
+                kotlinx.coroutines.CompletableDeferred<Unit>() else null
             val resolved = orderedFirstNotNull(uniqueIds, parallelism = slots) { videoId, index ->
                         if (index > 0 && primaryFinished != null) {
                             withTimeoutOrNull(1_200L) { primaryFinished.await() }
-                        } else if (index == 2 && slots == 3) delay(250L)
+                        } else if (!foreground && index == 2 && slots == 3) delay(250L)
                         if (forPlayback) {
                             updateResolveStatus(true, "Resolving YouTube stream ${index + 1}/${uniqueIds.size}...")
                         }
@@ -4040,7 +4062,7 @@ object SongPlayer {
             .setBufferDurationsMs(
                 20_000,
                 600_000,
-                400,
+                100, // Initial startup only; preserve the rebuffer threshold below.
                 2_500
             )
             .build()
