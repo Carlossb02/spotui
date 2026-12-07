@@ -302,6 +302,13 @@ object YTPlayerUtils {
     private data class ReadyPlayback(val data: PlaybackData, val expiresAt: Long)
     private val playbackCache = com.music.spotui.util.ExpiringLruCache<PlaybackKey, ReadyPlayback>(16, 60_000L)
     private val playbackWork = com.music.spotui.util.SharedWork<Pair<Long, PlaybackKey>, Result<PlaybackData>>(extractionScope)
+    private val rejectedMediaUrls = com.music.spotui.util.ExpiringLruCache<String, Unit>(32, 90_000L)
+
+    internal fun rejectPlaybackUrl(url: String) {
+        rejectedMediaUrls.put(url, Unit)
+    }
+
+    private fun wasRejected(url: String): Boolean = rejectedMediaUrls.get(url) != null
 
     suspend fun playerResponseForPlayback(
         videoId: String, playlistId: String? = null, audioQuality: AudioQuality,
@@ -312,7 +319,7 @@ object YTPlayerUtils {
         val key = PlaybackKey(videoId, playlistId, audioQuality, connectivityManager.isActiveNetworkMetered,
             YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation, prioritizeMusicStartup)
         fun cached(): PlaybackData? = playbackCache.get(key)?.takeIf {
-            android.os.SystemClock.elapsedRealtime() < it.expiresAt
+            android.os.SystemClock.elapsedRealtime() < it.expiresAt && !wasRejected(it.data.streamUrl)
         }?.data
         cached()?.let { return Result.success(it) }
         return playbackWork.await(epoch to key) {
@@ -548,8 +555,9 @@ object YTPlayerUtils {
             val clientPoToken = if (nextClient.useWebPoTokens) poToken?.playerRequestPoToken else null
             prefetchedResponses[index] = fallbackScope.async {
                 val early = if (index == 0 && requestSession() == earlySession) earlyResponse?.await() else null
-                if (early?.playabilityStatus?.status == "OK" && early.videoDetails?.videoId == videoId &&
-                    requestSession() == earlySession) early
+                val confirmed = early?.playabilityStatus?.status == "OK" && early.videoDetails?.videoId == videoId
+                val requiresLogin = prioritizeMusicStartup && early?.playabilityStatus?.status == "LOGIN_REQUIRED"
+                if ((confirmed || requiresLogin) && requestSession() == earlySession) early
                 else {
                     val timestamp = if (nextClient.useSignatureTimestamp && !wasOriginallyAgeRestricted) signature.value else null
                     YouTube.player(videoId, playlistId, nextClient, timestamp, clientPoToken).getOrNull()
@@ -559,6 +567,7 @@ object YTPlayerUtils {
         if (startIndex >= 0) {
             queueFallback(startIndex)
             queueFallback(startIndex + 1)
+            if (fastAnonymousMusic) queueFallback(startIndex + 2)
         }
         try {
         for (clientIndex in (startIndex until STREAM_FALLBACK_CLIENTS.size)) {
@@ -651,7 +660,13 @@ object YTPlayerUtils {
                     (targetFormat.url?.startsWith("https://") == true ||
                         !(targetFormat.signatureCipher ?: targetFormat.cipher).isNullOrBlank()) &&
                     languageMatchesUrl(targetFormat, trackLang(targetFormat))
-                val selectedDirectUrl = if (directEligible && !warmStreams.isCompleted) {
+                val selectedDirectUrl = if (directEligible && fastAnonymousMusic) {
+                    // A completed extraction is not necessarily a playable URL.
+                    // Give the exact audio format a bounded, independent check.
+                    withTimeoutOrNull(700L) {
+                        resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect)
+                    }
+                } else if (directEligible && !warmStreams.isCompleted) {
                     val probe = extractionScope.async { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
                     try {
                         kotlinx.coroutines.selects.select<String?> {
@@ -805,20 +820,10 @@ object YTPlayerUtils {
                     Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
                 }
                 val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
-                if (checkMusicMedia && !directVerified &&
+                if (prioritizeMusicStartup && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
                     !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
-                    // This URL cannot play. Give the same client's exact
-                    // format a chance before advancing to another client.
-                    val replacement = if (directEligible) withTimeoutOrNull(900L) {
-                        resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect)
-                    } else null
-                    if (replacement == null) {
-                        streamUrl = null
-                        continue
-                    }
-                    activeUrl = replacement
-                    format = targetFormat.copy(url = replacement)
-                    Log.i("SpotidroidStartup", "ytDirectAudio recovered a denied URL for the same recording")
+                    streamUrl = null
+                    continue
                 }
                 streamUrl = activeUrl
                 // Keep an internally consistent fallback tuple, never a pre-transform
@@ -1103,13 +1108,15 @@ object YTPlayerUtils {
             .readTimeout(500, TimeUnit.MILLISECONDS).callTimeout(650, TimeUnit.MILLISECONDS).build()
     }
     /** Only real HTTP success can bypass extraction. Failure retains the complete old route. */
-    private fun probeDirectAudio(url: String): Boolean = try {
-        val request = okhttp3.Request.Builder().get().addHeader("Range", "bytes=0-0")
-            .addHeader("User-Agent", PLAYBACK_USER_AGENT)
-            .url(url).build()
-        val response = directProbeClient.newCall(request).execute()
-        try { response.code == 200 || response.code == 206 } finally { response.close() }
-    } catch (_: Exception) { false }
+    private fun probeDirectAudio(url: String): Boolean {
+        if (wasRejected(url)) return false
+        return try {
+            val request = okhttp3.Request.Builder().get().addHeader("Range", "bytes=0-0")
+                .addHeader("User-Agent", PLAYBACK_USER_AGENT)
+                .url(url).build()
+            directProbeClient.newCall(request).execute().use { it.code == 200 || it.code == 206 }
+        } catch (_: Exception) { false }
+    }
 
     internal fun validateStatus(url: String, rejectDenied: Boolean = false): Boolean {
         Timber.tag(logTag).d("Validating stream URL status via GET Range bytes=0-0")

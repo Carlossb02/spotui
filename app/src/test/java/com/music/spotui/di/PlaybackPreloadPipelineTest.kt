@@ -6,6 +6,26 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
+    @Test fun signalsResolutionBeforeDownloadingAudio() = runBlocking {
+        val pipeline = PlaybackPreloadPipeline()
+        val resolved = CompletableDeferred<Unit>()
+        val writing = CompletableDeferred<Unit>()
+        val work = launch {
+            pipeline.prepare(resolve = { "first" }, onResolved = { resolved.complete(Unit) }) {
+                writing.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        try {
+            withTimeout(1_000) {
+                writing.await()
+                resolved.await()
+            }
+        } finally {
+            work.cancelAndJoin()
+        }
+    }
+
     @Test fun waitingForFullDownloadHeadroomDoesNotBlockTheNextPlayablePrefix() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
         val waiting = CompletableDeferred<Unit>()
