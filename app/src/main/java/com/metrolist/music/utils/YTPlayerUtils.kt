@@ -336,49 +336,231 @@ object YTPlayerUtils {
         }
     }
 
-    /**
-     * Custom player response intended to use for playback.
-     * Metadata like audioConfig and videoDetails are from [MAIN_CLIENT].
-     * Format & stream can be from [MAIN_CLIENT] or [STREAM_FALLBACK_CLIENTS].
-     */
-    private suspend fun playerResponseForPlaybackUnshared(
+    private data class ResolvedClientAudio(
+        val format: PlayerResponse.StreamingData.Format,
+        val url: String,
+        val directVerified: Boolean,
+        val checkMusicMedia: Boolean,
+    )
+
+    // Keep this suspend state machine separate from client traversal. Very large
+    // generated DEX methods can hit ART's exception-PC handling on Android 16.
+    // The client/format/track priority and validation rules remain in the same order.
+    private suspend fun resolveClientAudio(
         videoId: String,
-        playlistId: String? = null,
+        client: YouTubeClient,
+        currentClient: YouTubeClient,
+        streamPlayerResponse: PlayerResponse,
         audioQuality: AudioQuality,
         connectivityManager: ConnectivityManager,
-        skipValidation: Boolean = false,
-        prioritizeMusicStartup: Boolean = false,
-    ): Result<PlaybackData> = runCatching {
-        val streamStartedAt = android.os.SystemClock.elapsedRealtime()
-        // Same NewPipe extraction as before, now overlapping authentication and client metadata.
-        // Results are used only where the old path used NewPipe; language/format guards stay intact.
-        val warmStreams = extractionScope.async { extractedStreams(videoId) }
-        // The first anonymous client sends neither signatureTimestamp nor PoToken in InnerTube.
-        // Fetch its identical request during authentication; consume it only at its original turn.
-        val earlyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        fun requestSession() = listOf(YouTube.cookie, YouTube.visitorData, YouTube.dataSyncId,
-            YouTube.locale.toString(), YouTube.proxy.toString(), YouTube.proxyAuth)
-        val earlySession = requestSession()
-        val firstClient = STREAM_FALLBACK_CLIENTS.first()
-        val earlyResponse = if (!firstClient.useSignatureTimestamp && !firstClient.useWebPoTokens &&
-            !firstClient.loginRequired && !firstClient.loginSupported) earlyScope.async {
-            YouTube.player(videoId, playlistId, firstClient, null, null).getOrNull()
+        wasOriginallyAgeRestricted: Boolean,
+        fastAnonymousMusic: Boolean,
+        warmStreams: Deferred<List<Pair<Int, String>>>,
+        isUploadedTrack: Boolean,
+        poToken: PoTokenResult?,
+        skipValidation: Boolean,
+        prioritizeMusicStartup: Boolean,
+        checkedMediaUrls: HashMap<String, Boolean>,
+    ): ResolvedClientAudio? {
+        // 1. Find target format and itag using InnerTube response (which has audioTrack metadata for language selection)
+        val targetFormat = findFormat(
+            streamPlayerResponse,
+            audioQuality,
+            connectivityManager,
+        )
+
+        if (targetFormat == null) {
+            Timber.tag(logTag).d("No suitable format found for client")
+            return null
+        }
+
+        val targetItag = targetFormat.itag
+        Timber.tag(logTag).d("Selected target itag from metadata: $targetItag (audioTrack: ${targetFormat.audioTrack})")
+        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("SELECTED client=${client.clientName} targetItag=$targetItag trackId=${targetFormat.audioTrack?.id} trackName=${targetFormat.audioTrack?.displayName} trackLang=${trackLang(targetFormat)} isOriginal=${targetFormat.isOriginal} dubbed=${isDubbedTrack(targetFormat)} mime=${targetFormat.mimeType} bitrate=${targetFormat.bitrate}")
+
+        // 2. Get decrypted stream URLs via NewPipe method (skip NewPipe for multi-language videos
+        // as NewPipe's single-itag stream mapping overwrites distinct audio tracks)
+        val isMultiLangVideo = hasMultipleAudioTracks(streamPlayerResponse)
+
+        val responseForDirect = streamPlayerResponse
+        val directEligible = !wasOriginallyAgeRestricted && !isMultiLangVideo && !client.useWebPoTokens &&
+            streamPlayerResponse.videoDetails?.musicVideoType != "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK" &&
+            (targetFormat.url?.startsWith("https://") == true ||
+                !(targetFormat.signatureCipher ?: targetFormat.cipher).isNullOrBlank()) &&
+            languageMatchesUrl(targetFormat, trackLang(targetFormat))
+        val selectedDirectUrl = if (directEligible && fastAnonymousMusic) {
+            // A completed extraction is not necessarily a playable URL.
+            // Give the exact audio format a bounded, independent check.
+            withTimeoutOrNull(700L) {
+                resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect)
+            }
+        } else if (directEligible && !warmStreams.isCompleted) {
+            val probe = extractionScope.async { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
+            try {
+                kotlinx.coroutines.selects.select<String?> {
+                    warmStreams.onAwait { null }
+                    probe.onAwait { it }
+                }
+            } finally { probe.cancel() }
         } else null
-        try {
-        Timber.tag(TAG).d("=== PLAYER RESPONSE FOR PLAYBACK ===")
-        Timber.tag(TAG).d("videoId: $videoId")
-        Timber.tag(TAG).d("playlistId: $playlistId")
-        Timber.tag(TAG).d("audioQuality: $audioQuality")
-        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("REQUEST videoId=$videoId playlistId=$playlistId audioQuality=$audioQuality deviceLocale=${java.util.Locale.getDefault()} isMetered=${connectivityManager.isActiveNetworkMetered}")
+        val directVerified = selectedDirectUrl != null
+        val newPipeResponse = if (wasOriginallyAgeRestricted || isMultiLangVideo || directVerified) null
+            else YouTube.newPipePlayer(videoId, streamPlayerResponse, preloadedStreams = warmStreams.await())
+        if (directVerified) Log.i("SpotidroidStartup", "ytDirectAudio verified; extraction wait avoided")
+        val responseToUse = newPipeResponse ?: streamPlayerResponse
 
-        // Check if this is an uploaded/privately owned track
-        val isUploadedTrack = playlistId == "MLPT" || playlistId?.contains("MLPT") == true
-        Timber.tag(TAG).d("Content type detection (preliminary):")
+        // 3. Match targetItag in responseToUse to get NewPipe's playable URL for that exact Spanish track
+        // IMPORTANT: in multi-language videos EVERY audio track shares the same itag
+        // (e.g. 251), so matching by itag alone returns the first track in the list
+        // (often the auto-dubbed Arabic one). Match the audio track too.
+        val targetTrackId = targetFormat.audioTrack?.id
+        val responseAudio = responseToUse.streamingData?.adaptiveFormats.orEmpty().filter { it.isAudio }
+        var format = if (targetTrackId != null) {
+            responseAudio.find { it.itag == targetItag && it.audioTrack?.id == targetTrackId }
+            // Different InnerTube clients sometimes encode the same track ID
+            // differently. Match the base language before considering the
+            // original selected format; never choose an arbitrary same-itag
+            // stream, since Arabic and Spanish may share an itag.
+                ?: responseAudio.find {
+                    it.itag == targetItag &&
+                            trackLang(it) == trackLang(targetFormat) &&
+                            (it.isOriginal || !isDubbedTrack(it))
+                }
+                ?: targetFormat
+        } else {
+            responseAudio.find { it.itag == targetItag }
+                ?: responseToUse.streamingData?.adaptiveFormats?.find { it.itag == targetItag }
+                ?: targetFormat
+        }
+
+        Timber.tag(logTag).d("Format found after resolution: ${format.mimeType}, bitrate: ${format.bitrate}, url present: ${!format.url.isNullOrEmpty()}")
+        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("RESOLVED itag=${format.itag} trackId=${format.audioTrack?.id} trackName=${format.audioTrack?.displayName} trackLang=${trackLang(format)} isOriginal=${format.isOriginal} dubbed=${isDubbedTrack(format)} mime=${format.mimeType} bitrate=${format.bitrate} urlPresent=${!format.url.isNullOrEmpty()}")
+
+        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("URL_SOURCE_RESPONSE newPipeResponse=${newPipeResponse != null} responseAudioCount=${responseToUse.streamingData?.adaptiveFormats.orEmpty().count { it.isAudio }} selectedItag=${format.itag} selectedTrackId=${format.audioTrack?.id} selectedTrackName=${format.audioTrack?.displayName} selectedLang=${trackLang(format)}")
+        if (VERBOSE_AUDIO_DIAGNOSTICS) responseToUse.streamingData?.adaptiveFormats.orEmpty()
+            .filter { it.isAudio && it.itag == format.itag }
+            .forEachIndexed { index, candidate ->
+                audioDebug("URL_MATCH_CANDIDATE[$index] itag=${candidate.itag} trackId=${candidate.audioTrack?.id} trackName=${candidate.audioTrack?.displayName} lang=${trackLang(candidate)} original=${candidate.isOriginal} mime=${candidate.mimeType} bitrate=${candidate.bitrate} ${safeAudioUrlInfo(candidate.url)}")
+            }
+        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("TARGET_FORMAT_URL ${safeAudioUrlInfo(targetFormat.url)}")
+        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("URL_FORMAT_BEFORE_RESOLVE ${safeAudioUrlInfo(format.url)}")
+
+        // For multilingual videos, duplicate itags are NOT interchangeable.
+        // Preserve the chosen audio-track identity throughout URL resolution.
+        val wantedLang = trackLang(targetFormat).ifBlank {
+            audioUrlLanguageHint(targetFormat.url).orEmpty()
+        }
+        val matchingFormats = responseAudio.filter { candidate ->
+            candidate.itag == targetItag &&
+                    (targetTrackId == null || candidate.audioTrack?.id == targetTrackId ||
+                            trackLang(candidate) == wantedLang) &&
+                    (wantedLang.isEmpty() || languageMatchesUrl(candidate, wantedLang))
+        }
+        val urlFormat = if (isMultiLangVideo) {
+            matchingFormats.firstOrNull { !it.url.isNullOrBlank() }
+                ?: matchingFormats.firstOrNull()
+                ?: format
+        } else format
+
+        format = if (selectedDirectUrl != null) urlFormat.copy(url = selectedDirectUrl) else urlFormat
+        val streamUrl = selectedDirectUrl ?: findUrlOrNull(
+            urlFormat, videoId, responseToUse,
+            skipNewPipe = wasOriginallyAgeRestricted || isMultiLangVideo,
+        ) ?: findUrlOrNull(
+            targetFormat, videoId, responseToUse,
+            skipNewPipe = wasOriginallyAgeRestricted,
+        )
+
+        if (streamUrl.isNullOrBlank()) {
+            audioDebug("NO_TRACK_SAFE_URL videoId=$videoId itag=$targetItag")
+            return null
+        }
+        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("RESOLVED_URL_INFO ${safeAudioUrlInfo(streamUrl)} wantedLang=$wantedLang")
+
+        var activeUrl: String = streamUrl
+
+        // Apply n-transform for throttle parameter handling
+
+        // Check if this is a privately owned track
+        val isPrivatelyOwnedTrack = streamPlayerResponse.videoDetails?.musicVideoType == "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK"
+        val musicVideoType = streamPlayerResponse.videoDetails?.musicVideoType
+        Timber.tag(TAG).d("=== N-TRANSFORM DECISION ===")
+        Timber.tag(TAG).d("Content type analysis:")
+        Timber.tag(TAG).d("  musicVideoType: $musicVideoType")
+        Timber.tag(TAG).d("  isPrivatelyOwnedTrack: $isPrivatelyOwnedTrack")
         Timber.tag(TAG).d("  isUploadedTrack (from playlistId): $isUploadedTrack")
+        Timber.tag(TAG).d("  wasOriginallyAgeRestricted: $wasOriginallyAgeRestricted")
+        Timber.tag(TAG).d("Client analysis:")
+        Timber.tag(TAG).d("  currentClient: ${currentClient.clientName}")
+        Timber.tag(TAG).d("  useWebPoTokens: ${currentClient.useWebPoTokens}")
 
-        val isLoggedIn = YouTube.cookie != null
-        Timber.tag(TAG).d("Authentication status: ${if (isLoggedIn) "LOGGED_IN" else "ANONYMOUS"}")
+        // Apply n-transform and PoToken for web clients OR for private tracks (including TVHTML5)
+        val hasNParam = activeUrl.contains(Regex("[?&]n="))
+        val needsNTransform = !directVerified && (hasNParam || currentClient.useWebPoTokens ||
+                currentClient.clientName in listOf("WEB", "WEB_REMIX", "WEB_CREATOR", "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER") ||
+                isPrivatelyOwnedTrack)
 
+        Timber.tag(TAG).d("N-transform decision:")
+        Timber.tag(TAG).d("  needsNTransform: $needsNTransform")
+        Timber.tag(TAG).d("  Reason: hasNParam=$hasNParam, useWebPoTokens=${currentClient.useWebPoTokens}, " +
+                "isPrivatelyOwnedTrack=$isPrivatelyOwnedTrack")
+
+        if (needsNTransform) {
+            try {
+                Timber.tag(TAG).d("Applying n-transform to stream URL...")
+                Timber.tag(TAG).d("  Original URL length: ${activeUrl.length}")
+                Timber.tag(TAG).d("  Original URL details: ${safeAudioUrlInfo(activeUrl)}")
+
+                val originalUrl = activeUrl
+                // Use CipherDeobfuscator for n-transform
+                activeUrl = CipherDeobfuscator.transformNParamInUrl(activeUrl)
+                if (hasNParam && activeUrl == originalUrl) {
+                    Timber.tag(TAG).d("CipherDeobfuscator left n-param unchanged, trying EjsNTransformSolver fallback...")
+                    activeUrl = EjsNTransformSolver.transformNParamInUrl(originalUrl)
+                }
+
+                Timber.tag(TAG).d("  Transformed URL length: ${activeUrl.length}")
+                Timber.tag(TAG).d("  URL changed: ${originalUrl != activeUrl}")
+
+                // Append pot= parameter with streaming data poToken
+                val needsPoToken = (currentClient.useWebPoTokens || isPrivatelyOwnedTrack) && poToken?.streamingDataPoToken != null
+                Timber.tag(TAG).d("PoToken decision:")
+                Timber.tag(TAG).d("  needsPoToken: $needsPoToken")
+                Timber.tag(TAG).d("  hasStreamingDataPoToken: ${poToken?.streamingDataPoToken != null}")
+
+                if (needsPoToken) {
+                    Timber.tag(TAG).d("Appending pot= parameter to stream URL")
+                    val separator = if ("?" in activeUrl) "&" else "?"
+                    activeUrl = "${activeUrl}${separator}pot=${Uri.encode(poToken.streamingDataPoToken)}"
+                    Timber.tag(TAG).d("  Final URL length (with pot): ${activeUrl.length}")
+                }
+            } catch (e: Exception) {
+                Timber.tag(TAG).e(e, "N-transform or pot append failed: ${e.message}")
+                Timber.tag(TAG).e("Stack trace: ${e.stackTraceToString().take(500)}")
+                // Continue with original URL
+            }
+        } else {
+            Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
+        }
+        val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
+        if (prioritizeMusicStartup && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
+            !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
+            return null
+        }
+        return ResolvedClientAudio(format, activeUrl, directVerified, checkMusicMedia)
+    }
+
+    private data class PlaybackAuth(
+        val signature: Lazy<Int?>,
+        val poToken: PoTokenResult?,
+        val fastAnonymousMusic: Boolean,
+    )
+
+    private fun preparePlaybackAuth(
+        videoId: String,
+        isLoggedIn: Boolean,
+        prioritizeMusicStartup: Boolean,
+    ): PlaybackAuth {
         // Run signature-timestamp and PoToken generation in parallel — they are
         // independent and each takes 1-3s, so overlapping them nearly halves the
         // cold-start latency. Both are blocking calls, so we use Java futures on
@@ -442,6 +624,58 @@ object YTPlayerUtils {
             Timber.tag(logTag).w("PoToken timed out or failed: ${e.message}")
             null
         }
+
+        return PlaybackAuth(signature, poToken, fastAnonymousMusic)
+    }
+
+    /**
+     * Custom player response intended to use for playback.
+     * Metadata like audioConfig and videoDetails are from [MAIN_CLIENT].
+     * Format & stream can be from [MAIN_CLIENT] or [STREAM_FALLBACK_CLIENTS].
+     */
+    private suspend fun playerResponseForPlaybackUnshared(
+        videoId: String,
+        playlistId: String? = null,
+        audioQuality: AudioQuality,
+        connectivityManager: ConnectivityManager,
+        skipValidation: Boolean = false,
+        prioritizeMusicStartup: Boolean = false,
+    ): Result<PlaybackData> = runCatching {
+        val streamStartedAt = android.os.SystemClock.elapsedRealtime()
+        // Same NewPipe extraction as before, now overlapping authentication and client metadata.
+        // Results are used only where the old path used NewPipe; language/format guards stay intact.
+        val warmStreams = extractionScope.async { extractedStreams(videoId) }
+        // The first anonymous client sends neither signatureTimestamp nor PoToken in InnerTube.
+        // Fetch its identical request during authentication; consume it only at its original turn.
+        val earlyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        fun requestSession() = listOf(YouTube.cookie, YouTube.visitorData, YouTube.dataSyncId,
+            YouTube.locale.toString(), YouTube.proxy.toString(), YouTube.proxyAuth)
+        val earlySession = requestSession()
+        val firstClient = STREAM_FALLBACK_CLIENTS.first()
+        val earlyResponse = if (!firstClient.useSignatureTimestamp && !firstClient.useWebPoTokens &&
+            !firstClient.loginRequired && !firstClient.loginSupported) earlyScope.async {
+            YouTube.player(videoId, playlistId, firstClient, null, null).getOrNull()
+        } else null
+        try {
+        Timber.tag(TAG).d("=== PLAYER RESPONSE FOR PLAYBACK ===")
+        Timber.tag(TAG).d("videoId: $videoId")
+        Timber.tag(TAG).d("playlistId: $playlistId")
+        Timber.tag(TAG).d("audioQuality: $audioQuality")
+        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("REQUEST videoId=$videoId playlistId=$playlistId audioQuality=$audioQuality deviceLocale=${java.util.Locale.getDefault()} isMetered=${connectivityManager.isActiveNetworkMetered}")
+
+        // Check if this is an uploaded/privately owned track
+        val isUploadedTrack = playlistId == "MLPT" || playlistId?.contains("MLPT") == true
+        Timber.tag(TAG).d("Content type detection (preliminary):")
+        Timber.tag(TAG).d("  isUploadedTrack (from playlistId): $isUploadedTrack")
+
+        val isLoggedIn = YouTube.cookie != null
+        Timber.tag(TAG).d("Authentication status: ${if (isLoggedIn) "LOGGED_IN" else "ANONYMOUS"}")
+
+        val auth = preparePlaybackAuth(videoId, isLoggedIn, prioritizeMusicStartup)
+        val signature = auth.signature
+        val poToken = auth.poToken
+        val fastAnonymousMusic = auth.fastAnonymousMusic
+        val mainClientNeedsPoToken = MAIN_CLIENT.useWebPoTokens
 
         Log.i("SpotidroidStartup", "ytAuth cost=${android.os.SystemClock.elapsedRealtime() - streamStartedAt}ms " +
             "signature=${signature.isInitialized() && signature.value != null} token=${poToken != null}")
@@ -634,198 +868,22 @@ object YTPlayerUtils {
             if (streamPlayerResponse?.playabilityStatus?.status == "OK") {
                 Timber.tag(logTag).d("Player response status OK for client: ${if (clientIndex == -1) MAIN_CLIENT.clientName else STREAM_FALLBACK_CLIENTS[clientIndex].clientName}")
 
-                // 1. Find target format and itag using InnerTube response (which has audioTrack metadata for language selection)
-                val targetFormat = findFormat(
-                    streamPlayerResponse,
-                    audioQuality,
-                    connectivityManager,
-                )
-
-                if (targetFormat == null) {
-                    Timber.tag(logTag).d("No suitable format found for client")
-                    continue
-                }
-
-                val targetItag = targetFormat.itag
-                Timber.tag(logTag).d("Selected target itag from metadata: $targetItag (audioTrack: ${targetFormat.audioTrack})")
-                if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("SELECTED client=${client.clientName} targetItag=$targetItag trackId=${targetFormat.audioTrack?.id} trackName=${targetFormat.audioTrack?.displayName} trackLang=${trackLang(targetFormat)} isOriginal=${targetFormat.isOriginal} dubbed=${isDubbedTrack(targetFormat)} mime=${targetFormat.mimeType} bitrate=${targetFormat.bitrate}")
-
-                // 2. Get decrypted stream URLs via NewPipe method (skip NewPipe for multi-language videos
-                // as NewPipe's single-itag stream mapping overwrites distinct audio tracks)
-                val isMultiLangVideo = hasMultipleAudioTracks(streamPlayerResponse)
-
-                val responseForDirect = streamPlayerResponse
-                val directEligible = !wasOriginallyAgeRestricted && !isMultiLangVideo && !client.useWebPoTokens &&
-                    streamPlayerResponse.videoDetails?.musicVideoType != "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK" &&
-                    (targetFormat.url?.startsWith("https://") == true ||
-                        !(targetFormat.signatureCipher ?: targetFormat.cipher).isNullOrBlank()) &&
-                    languageMatchesUrl(targetFormat, trackLang(targetFormat))
-                val selectedDirectUrl = if (directEligible && fastAnonymousMusic) {
-                    // A completed extraction is not necessarily a playable URL.
-                    // Give the exact audio format a bounded, independent check.
-                    withTimeoutOrNull(700L) {
-                        resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect)
-                    }
-                } else if (directEligible && !warmStreams.isCompleted) {
-                    val probe = extractionScope.async { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
-                    try {
-                        kotlinx.coroutines.selects.select<String?> {
-                            warmStreams.onAwait { null }
-                            probe.onAwait { it }
-                        }
-                    } finally { probe.cancel() }
-                } else null
-                val directVerified = selectedDirectUrl != null
-                val newPipeResponse = if (wasOriginallyAgeRestricted || isMultiLangVideo || directVerified) null
-                    else YouTube.newPipePlayer(videoId, streamPlayerResponse, preloadedStreams = warmStreams.await())
-                if (directVerified) Log.i("SpotidroidStartup", "ytDirectAudio verified; extraction wait avoided")
-                val responseToUse = newPipeResponse ?: streamPlayerResponse
-
-                // 3. Match targetItag in responseToUse to get NewPipe's playable URL for that exact Spanish track
-                // IMPORTANT: in multi-language videos EVERY audio track shares the same itag
-                // (e.g. 251), so matching by itag alone returns the first track in the list
-                // (often the auto-dubbed Arabic one). Match the audio track too.
-                val targetTrackId = targetFormat.audioTrack?.id
-                val responseAudio = responseToUse.streamingData?.adaptiveFormats.orEmpty().filter { it.isAudio }
-                format = if (targetTrackId != null) {
-                    responseAudio.find { it.itag == targetItag && it.audioTrack?.id == targetTrackId }
-                    // Different InnerTube clients sometimes encode the same track ID
-                    // differently. Match the base language before considering the
-                    // original selected format; never choose an arbitrary same-itag
-                    // stream, since Arabic and Spanish may share an itag.
-                        ?: responseAudio.find {
-                            it.itag == targetItag &&
-                                    trackLang(it) == trackLang(targetFormat) &&
-                                    (it.isOriginal || !isDubbedTrack(it))
-                        }
-                        ?: targetFormat
-                } else {
-                    responseAudio.find { it.itag == targetItag }
-                        ?: responseToUse.streamingData?.adaptiveFormats?.find { it.itag == targetItag }
-                        ?: targetFormat
-                }
-
-                Timber.tag(logTag).d("Format found after resolution: ${format.mimeType}, bitrate: ${format.bitrate}, url present: ${!format.url.isNullOrEmpty()}")
-                if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("RESOLVED itag=${format.itag} trackId=${format.audioTrack?.id} trackName=${format.audioTrack?.displayName} trackLang=${trackLang(format)} isOriginal=${format.isOriginal} dubbed=${isDubbedTrack(format)} mime=${format.mimeType} bitrate=${format.bitrate} urlPresent=${!format.url.isNullOrEmpty()}")
-
-                if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("URL_SOURCE_RESPONSE newPipeResponse=${newPipeResponse != null} responseAudioCount=${responseToUse.streamingData?.adaptiveFormats.orEmpty().count { it.isAudio }} selectedItag=${format.itag} selectedTrackId=${format.audioTrack?.id} selectedTrackName=${format.audioTrack?.displayName} selectedLang=${trackLang(format)}")
-                responseToUse.streamingData?.adaptiveFormats.orEmpty()
-                    .filter { it.isAudio && it.itag == format.itag }
-                    .forEachIndexed { index, candidate ->
-                        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("URL_MATCH_CANDIDATE[$index] itag=${candidate.itag} trackId=${candidate.audioTrack?.id} trackName=${candidate.audioTrack?.displayName} lang=${trackLang(candidate)} original=${candidate.isOriginal} mime=${candidate.mimeType} bitrate=${candidate.bitrate} ${safeAudioUrlInfo(candidate.url)}")
-                    }
-                if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("TARGET_FORMAT_URL ${safeAudioUrlInfo(targetFormat.url)}")
-                if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("URL_FORMAT_BEFORE_RESOLVE ${safeAudioUrlInfo(format.url)}")
-
-                // For multilingual videos, duplicate itags are NOT interchangeable.
-                // Preserve the chosen audio-track identity throughout URL resolution.
-                val wantedLang = trackLang(targetFormat).ifBlank {
-                    audioUrlLanguageHint(targetFormat.url).orEmpty()
-                }
-                val matchingFormats = responseAudio.filter { candidate ->
-                    candidate.itag == targetItag &&
-                            (targetTrackId == null || candidate.audioTrack?.id == targetTrackId ||
-                                    trackLang(candidate) == wantedLang) &&
-                            (wantedLang.isEmpty() || languageMatchesUrl(candidate, wantedLang))
-                }
-                val urlFormat = if (isMultiLangVideo) {
-                    matchingFormats.firstOrNull { !it.url.isNullOrBlank() }
-                        ?: matchingFormats.firstOrNull()
-                        ?: format
-                } else format
-
-                format = if (selectedDirectUrl != null) urlFormat.copy(url = selectedDirectUrl) else urlFormat
-                streamUrl = selectedDirectUrl ?: findUrlOrNull(
-                    urlFormat, videoId, responseToUse,
-                    skipNewPipe = wasOriginallyAgeRestricted || isMultiLangVideo,
-                ) ?: findUrlOrNull(
-                    targetFormat, videoId, responseToUse,
-                    skipNewPipe = wasOriginallyAgeRestricted,
-                )
-
-                if (streamUrl.isNullOrBlank()) {
-                    audioDebug("NO_TRACK_SAFE_URL videoId=$videoId itag=$targetItag")
-                    continue
-                }
-                if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("RESOLVED_URL_INFO ${safeAudioUrlInfo(streamUrl)} wantedLang=$wantedLang")
-
-                var activeUrl: String = streamUrl
-
-                // Apply n-transform for throttle parameter handling
                 val currentClient = if (clientIndex == -1) {
                     usedAgeRestrictedClient ?: MAIN_CLIENT
                 } else {
                     STREAM_FALLBACK_CLIENTS[clientIndex]
                 }
-
-                // Check if this is a privately owned track
-                val isPrivatelyOwnedTrack = streamPlayerResponse.videoDetails?.musicVideoType == "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK"
-                val musicVideoType = streamPlayerResponse.videoDetails?.musicVideoType
-                Timber.tag(TAG).d("=== N-TRANSFORM DECISION ===")
-                Timber.tag(TAG).d("Content type analysis:")
-                Timber.tag(TAG).d("  musicVideoType: $musicVideoType")
-                Timber.tag(TAG).d("  isPrivatelyOwnedTrack: $isPrivatelyOwnedTrack")
-                Timber.tag(TAG).d("  isUploadedTrack (from playlistId): $isUploadedTrack")
-                Timber.tag(TAG).d("  wasOriginallyAgeRestricted: $wasOriginallyAgeRestricted")
-                Timber.tag(TAG).d("Client analysis:")
-                Timber.tag(TAG).d("  currentClient: ${currentClient.clientName}")
-                Timber.tag(TAG).d("  useWebPoTokens: ${currentClient.useWebPoTokens}")
-
-                // Apply n-transform and PoToken for web clients OR for private tracks (including TVHTML5)
-                val hasNParam = activeUrl.contains(Regex("[?&]n="))
-                val needsNTransform = !directVerified && (hasNParam || currentClient.useWebPoTokens ||
-                        currentClient.clientName in listOf("WEB", "WEB_REMIX", "WEB_CREATOR", "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER") ||
-                        isPrivatelyOwnedTrack)
-
-                Timber.tag(TAG).d("N-transform decision:")
-                Timber.tag(TAG).d("  needsNTransform: $needsNTransform")
-                Timber.tag(TAG).d("  Reason: hasNParam=$hasNParam, useWebPoTokens=${currentClient.useWebPoTokens}, " +
-                        "isPrivatelyOwnedTrack=$isPrivatelyOwnedTrack")
-
-                if (needsNTransform) {
-                    try {
-                        Timber.tag(TAG).d("Applying n-transform to stream URL...")
-                        Timber.tag(TAG).d("  Original URL length: ${activeUrl.length}")
-                        Timber.tag(TAG).d("  Original URL details: ${safeAudioUrlInfo(activeUrl)}")
-
-                        val originalUrl = activeUrl
-                        // Use CipherDeobfuscator for n-transform
-                        activeUrl = CipherDeobfuscator.transformNParamInUrl(activeUrl)
-                        if (hasNParam && activeUrl == originalUrl) {
-                            Timber.tag(TAG).d("CipherDeobfuscator left n-param unchanged, trying EjsNTransformSolver fallback...")
-                            activeUrl = EjsNTransformSolver.transformNParamInUrl(originalUrl)
-                        }
-
-                        Timber.tag(TAG).d("  Transformed URL length: ${activeUrl.length}")
-                        Timber.tag(TAG).d("  URL changed: ${originalUrl != activeUrl}")
-
-                        // Append pot= parameter with streaming data poToken
-                        val needsPoToken = (currentClient.useWebPoTokens || isPrivatelyOwnedTrack) && poToken?.streamingDataPoToken != null
-                        Timber.tag(TAG).d("PoToken decision:")
-                        Timber.tag(TAG).d("  needsPoToken: $needsPoToken")
-                        Timber.tag(TAG).d("  hasStreamingDataPoToken: ${poToken?.streamingDataPoToken != null}")
-
-                        if (needsPoToken) {
-                            Timber.tag(TAG).d("Appending pot= parameter to stream URL")
-                            val separator = if ("?" in activeUrl) "&" else "?"
-                            activeUrl = "${activeUrl}${separator}pot=${Uri.encode(poToken.streamingDataPoToken)}"
-                            Timber.tag(TAG).d("  Final URL length (with pot): ${activeUrl.length}")
-                        }
-                    } catch (e: Exception) {
-                        Timber.tag(TAG).e(e, "N-transform or pot append failed: ${e.message}")
-                        Timber.tag(TAG).e("Stack trace: ${e.stackTraceToString().take(500)}")
-                        // Continue with original URL
-                    }
-                } else {
-                    Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
-                }
-                val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
-                if (prioritizeMusicStartup && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
-                    !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
-                    streamUrl = null
-                    continue
-                }
+                val selected = resolveClientAudio(
+                    videoId, client, currentClient, streamPlayerResponse, audioQuality,
+                    connectivityManager, wasOriginallyAgeRestricted, fastAnonymousMusic,
+                    warmStreams, isUploadedTrack, poToken, skipValidation,
+                    prioritizeMusicStartup, checkedMediaUrls,
+                ) ?: continue
+                format = selected.format
+                val activeUrl = selected.url
                 streamUrl = activeUrl
+                val directVerified = selected.directVerified
+                val checkMusicMedia = selected.checkMusicMedia
                 // Keep an internally consistent fallback tuple, never a pre-transform
                 // or language-rejected URL.
                 if (fallbackStreamUrl == null) {
