@@ -42,6 +42,17 @@ internal fun AdvancedOptionsContent() {
     val context=LocalContext.current
     val player:PlayerViewModel=hiltViewModel()
     val scope=rememberCoroutineScope()
+    var selector by remember { mutableStateOf(recordingSelectorMode(context)) }
+    SettingsChoiceRow(
+        Icons.Default.ManageSearch, uiLocalized("Music recording selector"), uiLocalized(selector.label),
+        selector, RecordingSelectorMode.entries, label = { uiLocalized(it.label) },
+        description = { uiLocalized("Choose how Spotidroid matches music recordings.") },
+    ) {
+        selector = it
+        setRecordingSelectorMode(context, it)
+        SongPlayer.refreshQueuePreload(context)
+    }
+    SettingsDivider()
     var enabled by remember {mutableStateOf(isPreloadEnabled(context))}
     var wifiOnly by remember {mutableStateOf(isPreloadWifiOnly(context))}
     var count by remember {mutableStateOf(getPreloadSongCount(context))}
