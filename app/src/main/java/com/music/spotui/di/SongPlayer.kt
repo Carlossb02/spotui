@@ -16,6 +16,8 @@ import com.metrolist.innertube.utils.YouTubeUrlParser
 import com.metrolist.music.constants.AudioQuality
 import com.metrolist.music.utils.YTPlayerUtils
 import com.music.spotui.data.api.LyricsApi
+import com.music.spotui.data.preferences.RecordingSelectorMode
+import com.music.spotui.data.preferences.recordingSelectorMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
@@ -727,7 +729,8 @@ object SongPlayer {
 
         val activeEdit=!reloadIfPlaying && ((songId!=null && songId!=0 && songId!=-1 && songId==boundState?.songId?.value) || boundState?.songUrl?.value==songUrl)
         invalidateResolvedStream(songUrl,preserveMedia=activeEdit)
-        streamResolutions.cancel(songUrl)
+        streamResolutions.cancel(songUrl to null)
+        RecordingSelectorMode.entries.forEach { streamResolutions.cancel(songUrl to it) }
         // The exact query can be a Spotify synthetic search URI rather than a
         // Spotify ID. Map that URI to the same key the UI used to save the override.
         if (songId != null && songId != 0) {
@@ -1519,7 +1522,7 @@ object SongPlayer {
 
     @Volatile private var startupTapAtMs = 0L
     private var measuredStartupGeneration = -1L
-    private val streamResolutions = com.music.spotui.util.SharedWork<String, String?>(scope)
+    private val streamResolutions = com.music.spotui.util.SharedWork<Pair<String, RecordingSelectorMode?>, String?>(scope)
 
     internal suspend fun resolveStreamUrl(song: String, appContext: Context, forPlayback: Boolean = false): String? {
         while (clearingPlaybackCache) delay(25L)
@@ -1545,6 +1548,8 @@ object SongPlayer {
             return song
         }
         val startedAtMs = android.os.SystemClock.elapsedRealtime()
+        val selector = if (song.startsWith("yt_ep:")) null else recordingSelectorMode(appContext)
+        val resolutionKey = song to selector
         suspend fun resolve(): String? = withResolutionPreparation(
             prepare = { ensureSpotifyMatchMetadata(song, appContext) },
             warmup = {
@@ -1568,7 +1573,7 @@ object SongPlayer {
                 if (retry) acquireWakeLock(appContext, "spotui:retry_resolve", 15_000L)
                 val value = try {
                     if (retry) delay(1000L * attempt)
-                    doResolveStreamUrl(song, appContext, forPlayback, metadata)
+                    doResolveStreamUrl(song, appContext, forPlayback, metadata, selector)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -1581,9 +1586,9 @@ object SongPlayer {
             null
         }
         try {
-            val shared = streamResolutions.result(song) { resolve() }
+            val shared = streamResolutions.result(resolutionKey) { resolve() }
             // A foreground request may inherit a one-attempt speculative miss.
-            val value = shared.value ?: if (forPlayback && shared.reused) streamResolutions.await(song) { resolve() } else null
+            val value = shared.value ?: if (forPlayback && shared.reused) streamResolutions.await(resolutionKey) { resolve() } else null
             if (value != null && forPlayback && currentRequest == song) {
                 sourceCache[song]?.let { source ->
                     currentSource = source
@@ -1633,7 +1638,7 @@ object SongPlayer {
     }
 
     private suspend fun doResolveStreamUrl(song: String, appContext: Context, forPlayback: Boolean,
-        metadataLookup: suspend () -> TrackMatchMetadata?): String? {
+        metadataLookup: suspend () -> TrackMatchMetadata?, selector: RecordingSelectorMode?): String? {
 
         val quality = com.music.spotui.data.preferences.currentStreamingQuality(appContext)
         if (song.startsWith("yt_local:")) {
@@ -1650,7 +1655,11 @@ object SongPlayer {
             }
             return playback.streamUrl
         }
-        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v8-recording"
+        val matcherVersion = when (selector) {
+            null -> "audio-v5-uncensored"
+            RecordingSelectorMode.CLASSIC -> "audio-v8-recording"
+            RecordingSelectorMode.NEW -> "audio-v1-identity"
+        }
         fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
             matchCacheVersion(song)
         var expectedTier = matchTier()
@@ -1828,8 +1837,11 @@ object SongPlayer {
         // Older stored SongsModel records defaulted every GQL track to false.
         // Verify those snapshots before reusing either URL or candidate caches.
         val diskStreamBeforeVerification = com.music.spotui.data.preferences.getCachedStream(appContext, song)
-        if (networkAvailable && flacSpotifyId != null &&
-            (streamCache.containsKey(song) || diskStreamBeforeVerification != null)) {
+        val reusableStream = if (selector == RecordingSelectorMode.NEW) {
+            qualityTierCache[song] == expectedTier ||
+                com.music.spotui.data.preferences.getCachedStream(appContext, song, expectedTier) != null
+        } else streamCache.containsKey(song) || diskStreamBeforeVerification != null
+        if (networkAvailable && flacSpotifyId != null && reusableStream) {
             if (!hasRecentVerifiedMetadata(song)) metadataLookup()
             else ensureMatchingContentRating(song, flacSpotifyId, appContext)
             expectedTier = matchTier()
@@ -1852,7 +1864,7 @@ object SongPlayer {
             val hasDiskCache = runCatching {
                 mediaCache(appContext).getCachedBytes(cacheKey, 0, 100_000L) > 0
             }.getOrDefault(false)
-            if (qualityTierCache[song] == expectedTier || (qualityTierCache[song] == null && song !in editedMatchQueries)) {
+            if (qualityTierCache[song] == expectedTier || (selector == null && qualityTierCache[song] == null && song !in editedMatchQueries)) {
                 if (forPlayback || !networkAvailable || hasDiskCache || streamStillValid(song, url)) {
                     if (forPlayback) {
                         currentSource = sourceCache[song] ?: "YouTube"
@@ -1883,7 +1895,7 @@ object SongPlayer {
         }
         diskStreamBeforeVerification?.let {
             com.music.spotui.data.preferences.getCachedStream(appContext, song,
-                expectedTier = if (networkAvailable || song in editedMatchQueries) expectedTier else null)
+                expectedTier = if (selector != null || networkAvailable || song in editedMatchQueries) expectedTier else null)
         }?.let { (url, source, cachedQuality) ->
             val cacheKey = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(flacSpotifyId, url)
             val hasDiskCache = runCatching {
@@ -1930,7 +1942,7 @@ object SongPlayer {
         }
 
         val playback = resolveYtPlayback(song, quality.audioQuality, appContext, forPlayback = forPlayback,
-            metadataLookup = metadataLookup)
+            metadataLookup = metadataLookup, selector = selector ?: RecordingSelectorMode.CLASSIC)
         if (playback == null) {
             if (forPlayback) {
                 val cacheKey = videoCandidateCacheKey(song,YouTube.SearchFilter.FILTER_SONG)
@@ -3087,6 +3099,92 @@ object SongPlayer {
         return StreamSelections.get(context,song.url)?.videoId?.takeIf {it.isNotBlank()}
     }
 
+    private fun recordingTarget(query: String, trusted: TrackMatchMetadata? = null): RecordingMatcher.Track {
+        val known = trusted ?: metadataRegistry[query]
+        val queued by lazy(LazyThreadSafetyMode.NONE) { boundState?.queue?.value?.firstOrNull { it.url == query } }
+        val artist = known?.artist?.ifBlank { null } ?: queued?.singer.orEmpty()
+        val title = known?.title?.ifBlank { null } ?: queued?.title?.ifBlank { null }
+            ?: cleanTrackTitle(query, artist)
+        val duration = durationRegistry[query]?.takeIf { it > 0 } ?: queued?.durationMs?.takeIf { it > 0 }
+        return RecordingMatcher.Track(title, artist, known?.album?.ifBlank { null } ?: queued?.album,
+            duration?.div(1000), explicitRegistry[query])
+    }
+
+    private fun RecordingMatcher.Track.hasIdentity(): Boolean =
+        title.isNotBlank() && artist.isNotBlank() && !album.isNullOrBlank() &&
+            duration != null && duration > 0 && explicit != null
+
+    private suspend fun selectRecording(
+        query: String, context: Context, forPlayback: Boolean,
+        metadataLookup: suspend () -> TrackMatchMetadata?,
+        fullSearch: Boolean = false, bypassCache: Boolean = false,
+        rejected: Set<String> = emptySet(), warmAudio: ((String) -> Unit)? = null,
+    ): List<String> {
+        val started = SystemClock.elapsedRealtime()
+        val base = searchTextForPlayback(query)
+        val initial = recordingTarget(query)
+        val seed = if (initial.explicit == true) "$base explicit" else base
+        val useVideo = com.music.spotui.data.preferences.isVideoFallbackEnabled(context)
+        val cacheKey = "$query|new-recording-v2|$useVideo|${initial.explicit}|${initial.duration}|${initial.title}|${initial.artist}|${initial.album}${matchCacheVersion(query)}"
+        val canCache = !bypassCache && !fullSearch && initial.hasIdentity() && query !in editedMatchQueries
+        val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
+        if (canCache) {
+            (videoCandidatesCache[cacheKey] ?: com.music.spotui.data.preferences.getCachedVideoIds(context, cacheKey))
+                ?.let { return it }
+        }
+        if (forPlayback) updateResolveStatus(true, "Searching YouTube videos...")
+        val ranked = RecordingSearch.find(
+            seed = seed,
+            useVideo = useVideo,
+            fullSearch = fullSearch,
+            excluded = rejected,
+            hint = initial,
+            loadTrack = {
+                val id = trackIdRegistry[query] ?: spotifyTrackIdForPlayback(query)
+                val rating = id?.let { com.music.spotui.data.api.ExplicitContentStore.known(context, it) }
+                val usable = initial.hasIdentity() && query !in editedMatchQueries &&
+                    (hasRecentVerifiedMetadata(query) || initial.explicit == true || rating == initial.explicit)
+                if (usable) initial else recordingTarget(query, metadataLookup())
+            },
+            search = { phrase, shelf ->
+                val filter = if (shelf == RecordingSearch.Shelf.SONGS) YouTube.SearchFilter.FILTER_SONG
+                    else YouTube.SearchFilter.FILTER_VIDEO
+                sharedYouTubeSearch(phrase, filter).mapNotNull { item ->
+                    if (item.isEpisode || item.musicVideoType == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE") null
+                    else RecordingMatcher.Candidate(
+                        item.id, item.title, item.artists.map { it.name }, item.album?.name, item.duration,
+                        item.explicit, when (item.musicVideoType) {
+                            "MUSIC_VIDEO_TYPE_ATV" -> RecordingMatcher.Source.CATALOGUE
+                            "MUSIC_VIDEO_TYPE_OMV" -> RecordingMatcher.Source.OFFICIAL_VIDEO
+                            else -> RecordingMatcher.Source.OTHER
+                        },
+                    )
+                }
+            },
+            onProvisional = warmAudio,
+        )
+        ranked.forEach { match ->
+            val item = match.candidate
+            StreamSelections.candidate(query, StreamSelectionInfo(
+                item.id, item.title, item.artists.joinToString(), score = null, stage = match.evidence,
+                explicit = item.explicit, criteria = "Recording identity; source=${item.source}; " +
+                    "credits=${match.matchingArtists}; album=${match.albumMatches}; " +
+                    "duration difference=${match.durationDifference}s; versions=${match.versions}; edition=${match.edition}",
+            ))
+        }
+        val ids = ranked.map { it.candidate.id }
+        if (canCache && initial == recordingTarget(query) && ids.isNotEmpty()) synchronized(resolutionCacheLock) {
+            if (resolutionCacheGeneration == epoch) {
+                videoCandidatesCache[cacheKey] = ids
+                com.music.spotui.data.preferences.setCachedVideoIds(context, cacheKey, ids)
+            }
+        }
+        val elapsed = SystemClock.elapsedRealtime() - started
+        Log.i("SpotidroidStartup", "recording selector elapsed=${elapsed}ms first=${ids.firstOrNull()} matches=${ids.size}")
+        if (forPlayback) logResolution("Recording selector: ${elapsed} ms, ${ids.size} compatible results")
+        return ids
+    }
+
     private suspend fun resolveVideoCandidates(
         query: String,
         filter: YouTube.SearchFilter = YouTube.SearchFilter.FILTER_SONG,
@@ -3717,6 +3815,7 @@ object SongPlayer {
         appContext: Context,
         forPlayback: Boolean = false,
         metadataLookup: (suspend () -> TrackMatchMetadata?)? = null,
+        selector: RecordingSelectorMode = recordingSelectorMode(appContext),
     ): YTPlayerUtils.PlaybackData? {
         lastYtFailureReason = null
         val connectivityManager =
@@ -3754,10 +3853,16 @@ object SongPlayer {
                                 val resolvedTitle = playback.videoDetails?.title.orEmpty()
                                 val target = metadataRegistry[query]
                                 val recordedTitle = StreamSelections.candidateInfo(query, videoId)?.title.orEmpty()
-                                if (!skipValidation && target != null && resolvedTitle.isNotBlank() &&
-                                    RecordingSelectionPolicy.rejectsResolvedTitle(
-                                        target.title, target.album, recordedTitle, resolvedTitle, explicitRegistry[query],
-                                    )) {
+                                val wrongEdition = !skipValidation && resolvedTitle.isNotBlank() &&
+                                    when (selector) {
+                                        RecordingSelectorMode.NEW ->
+                                            RecordingMatcher.rejectsPlaybackTitle(recordingTarget(query), resolvedTitle)
+                                        RecordingSelectorMode.CLASSIC -> target != null &&
+                                            RecordingSelectionPolicy.rejectsResolvedTitle(
+                                                target.title, target.album, recordedTitle, resolvedTitle, explicitRegistry[query],
+                                            )
+                                    }
+                                if (wrongEdition) {
                                     rejectedRecordings.add(videoId)
                                     if (forPlayback) logResolution("Rejected $videoId: YouTube returned a different recording label: $resolvedTitle")
                                     null
@@ -3819,6 +3924,13 @@ object SongPlayer {
 
         val metadata = metadataLookup ?: { ensureSpotifyMatchMetadata(query, appContext) }
         try {
+            if (selector == RecordingSelectorMode.NEW) {
+                tryIds(selectRecording(query, appContext, forPlayback, metadata, warmAudio = warmAudio).take(4))
+                    ?.let { return it }
+                // Retry the same selector with the full search window and skip rejected URLs.
+                return tryIds(selectRecording(query, appContext, forPlayback, metadata, fullSearch = true,
+                    rejected = tried.toSet(), warmAudio = warmAudio).take(4))
+            }
             tryIds(resolveVideoCandidates(query, forPlayback = forPlayback, metadataLookup = metadata,
                 warmAudio = warmAudio).take(3))?.let { return it }
             if (!com.music.spotui.data.preferences.isVideoFallbackEnabled(appContext)) {
@@ -4629,11 +4741,21 @@ object SongPlayer {
         registerTracksForResolution(listOf(song))
         alternativeStreamForPlayback(song.url,context)?.let {return "Manual selection: ${it.type}\n${it.value}"}
         awaitAudioStartup()
-        val ids=resolveVideoCandidates(song.url,forPlayback=false,bypassCache=true)
-        return ids.take(8).joinToString("\n\n") {id->
+        val mode = if (song.url.startsWith("yt_ep:")) RecordingSelectorMode.CLASSIC else recordingSelectorMode(context)
+        val start = SystemClock.elapsedRealtime()
+        val ids = when (mode) {
+            RecordingSelectorMode.NEW -> selectRecording(song.url, context, forPlayback = false,
+                metadataLookup = { ensureSpotifyMatchMetadata(song.url, context) }, bypassCache = true)
+            RecordingSelectorMode.CLASSIC -> resolveVideoCandidates(song.url, forPlayback = false, bypassCache = true)
+        }
+        val elapsed = SystemClock.elapsedRealtime() - start
+        val details = ids.take(8).joinToString("\n\n") {id->
             val info=StreamSelections.candidateInfo(song.url,id)
             "https://www.youtube.com/watch?v=$id\nscore=${info?.score} · stage=${info?.stage}\n${info?.criteria.orEmpty()}"
         }.ifBlank {"No matching recording found."}
+        val language = com.music.spotui.data.preferences.SpotidroidLanguage.current
+        val label = com.music.spotui.util.localizedUiText(mode.label, language)
+        return "$label · $elapsed ms\n\n$details"
     }
 
     fun onNormalizationSettingChanged(context: Context) {

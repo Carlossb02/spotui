@@ -1,0 +1,64 @@
+package com.music.spotui.di
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+
+/** Catalogue and video lookups can overlap. Only the identity ranking decides the result. */
+internal object RecordingSearch {
+    enum class Shelf { SONGS, VIDEOS }
+
+    suspend fun find(
+        seed: String,
+        useVideo: Boolean,
+        fullSearch: Boolean,
+        excluded: Set<String>,
+        hint: RecordingMatcher.Track? = null,
+        loadTrack: suspend () -> RecordingMatcher.Track,
+        search: suspend (String, Shelf) -> List<RecordingMatcher.Candidate>,
+        onProvisional: ((String) -> Unit)? = null,
+    ): List<RecordingMatcher.Match> = coroutineScope {
+        val metadata = async { loadTrack() }
+        fun titleAndArtist(track: RecordingMatcher.Track) =
+            "${track.title} ${track.artist.replace(",", "")}".trim()
+        fun withAlbum(track: RecordingMatcher.Track): String {
+            val album = track.album?.trim().orEmpty()
+            val title = titleAndArtist(track)
+            return if (album.isBlank() || album.equals(track.title, ignoreCase = true)) title else "$title $album"
+        }
+        suspend fun discoveryTarget() = hint?.takeIf { it.title.isNotBlank() && it.artist.isNotBlank() }
+            ?: metadata.await()
+
+        val firstSongs = async { search(seed, Shelf.SONGS) }
+        val releaseAudio = async { search("${titleAndArtist(discoveryTarget())} official audio", Shelf.SONGS) }
+        val releaseVideos = if (useVideo) async { search(withAlbum(discoveryTarget()), Shelf.VIDEOS) } else null
+        try {
+            val track = metadata.await()
+            fun rank(candidates: List<RecordingMatcher.Candidate>) =
+                RecordingMatcher.rank(track, candidates.filterNot { it.id in excluded })
+
+            val initial = firstSongs.await()
+            val initialMatches = rank(initial)
+            val leading = initialMatches.firstOrNull()
+            if (!fullSearch && leading?.exact == true) return@coroutineScope initialMatches
+
+            val releases = initial + releaseAudio.await() + releaseVideos?.await().orEmpty()
+            val matches = rank(releases)
+            val best = matches.firstOrNull()
+            if (!fullSearch && best?.durationDifference?.let { it <= 2 } == true &&
+                best.evidence <= 3 && best.edition != ContentEditionPolicy.UNKNOWN) return@coroutineScope matches
+
+            best?.candidate?.id?.let { onProvisional?.invoke(it) }
+            val albumSearch = withAlbum(track).takeUnless { it.equals(seed, ignoreCase = true) || it.isBlank() }
+                ?.let { phrase -> async { search(phrase, Shelf.SONGS) } }
+            val videoSearch = if (useVideo) {
+                val query = "${titleAndArtist(track)} official video"
+                if (query.equals(seed, ignoreCase = true)) null else async { search(query, Shelf.VIDEOS) }
+            } else null
+
+            rank(releases + albumSearch?.await().orEmpty() + videoSearch?.await().orEmpty())
+        } finally {
+            releaseAudio.cancel()
+            releaseVideos?.cancel()
+        }
+    }
+}
