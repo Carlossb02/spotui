@@ -16,8 +16,8 @@ android {
         applicationId = "com.music.spotidroid"
         minSdk = 26
         targetSdk = 37
-        versionCode = 202608196
-        versionName = "1.9.7.6"
+        versionCode = 202608197
+        versionName = "1.9.7.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -176,6 +176,7 @@ dependencies {
     //okhttp + timber (used by the ported YouTube streaming flow)
     implementation(libs.okhttp)
     implementation("androidx.browser:browser:1.4.0")
+    implementation("androidx.webkit:webkit:1.13.0")
     implementation(libs.timber)
     implementation(libs.kotlinx.serialization.json)
 
