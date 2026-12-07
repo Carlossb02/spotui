@@ -9,8 +9,18 @@ internal class PlaybackPreloadPipeline {
     private val resolutions = Semaphore(1)
     private val writes = Semaphore(1)
 
-    suspend fun <T : Any> prepare(resolve: suspend () -> T?, completeCache: (suspend (T) -> Unit)? = null, beforeCompleteCache: suspend () -> Boolean = { true }, cache: suspend (T) -> Unit) {
-        val value = resolutions.withPermit { resolve() } ?: return
+    suspend fun <T : Any> prepare(
+        resolve: suspend () -> T?,
+        completeCache: (suspend (T) -> Unit)? = null,
+        beforeCompleteCache: suspend () -> Boolean = { true },
+        onResolved: () -> Unit = {},
+        cache: suspend (T) -> Unit,
+    ) {
+        val value = try {
+            resolutions.withPermit { resolve() }
+        } finally {
+            onResolved()
+        } ?: return
         writes.withPermit { cache(value) }
         if (completeCache != null) {
             delay(1_500)
