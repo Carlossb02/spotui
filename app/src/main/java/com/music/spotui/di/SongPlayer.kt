@@ -3820,10 +3820,11 @@ object SongPlayer {
         lastYtFailureReason = null
         val connectivityManager =
             appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val prioritizeMusic = selector == RecordingSelectorMode.NEW && !query.startsWith("yt_ep:")
         val audioWarmup = PlaybackWarmup<String>(CoroutineScope(currentCoroutineContext())) { id ->
             withTimeoutOrNull(20_000L) {
                 YTPlayerUtils.playerResponseForPlayback(id, audioQuality = audioQuality,
-                    connectivityManager = connectivityManager).getOrNull()
+                    connectivityManager = connectivityManager, prioritizeMusicStartup = prioritizeMusic).getOrNull()
             }
         }
         val warmAudio: ((String) -> Unit)? =
@@ -3835,8 +3836,11 @@ object SongPlayer {
             if (uniqueIds.isEmpty()) return null
             audioWarmup.retain(uniqueIds)
             val slots = if (skipValidation || warmAudio == null) 2 else 3
+            val primaryFinished = if (prioritizeMusic && !skipValidation) kotlinx.coroutines.CompletableDeferred<Unit>() else null
             val resolved = orderedFirstNotNull(uniqueIds, parallelism = slots) { videoId, index ->
-                        if (index == 2 && slots == 3) delay(250L)
+                        if (index > 0 && primaryFinished != null) {
+                            withTimeoutOrNull(1_200L) { primaryFinished.await() }
+                        } else if (index == 2 && slots == 3) delay(250L)
                         if (forPlayback) {
                             updateResolveStatus(true, "Resolving YouTube stream ${index + 1}/${uniqueIds.size}...")
                         }
@@ -3846,6 +3850,7 @@ object SongPlayer {
                                 audioQuality = audioQuality,
                                 connectivityManager = connectivityManager,
                                 skipValidation = skipValidation,
+                                prioritizeMusicStartup = prioritizeMusic && !skipValidation,
                             ).onFailure { error ->
                                 lastYtFailureReason = error.message ?: "Stream failed"
                                 Log.w(TAG, "stream failed for $videoId (${error.message}) — trying next candidate for: ${searchTextForPlayback(query)}")
@@ -3874,6 +3879,8 @@ object SongPlayer {
                             lastYtFailureReason = error.message ?: "Stream failed"
                             Log.w(TAG, "stream failed for $videoId (${error.message}) — trying next candidate for: ${searchTextForPlayback(query)}", error)
                             null
+                        } finally {
+                            if (index == 0) primaryFinished?.complete(Unit)
                         }
             } ?: return null
             resolved.second.format.contentLength?.let {resolvedLengths[query]=it}

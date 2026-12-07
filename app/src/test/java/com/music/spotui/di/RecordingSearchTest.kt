@@ -76,4 +76,18 @@ class RecordingSearchTest {
         }
         assertEquals(listOf("video"), result.map { it.candidate.id })
     }
+
+    @Test fun preparesLikelyAudioWhileWaitingWithoutSelectingAgainstStaleMetadata() = runBlocking {
+        val prepared = CompletableDeferred<String>()
+        val corrected = track.copy(artist = "Corrected performer")
+        val correctedCandidate = correct.copy(id = "verified", artists = listOf(corrected.artist))
+        val result = withTimeout(3_000) {
+            RecordingSearch.find("Performers Title", false, false, emptySet(), hint = track,
+                loadTrack = { prepared.await(); corrected },
+                search = { query, _ -> if (query == "Performers Title") listOf(correct) else listOf(correctedCandidate) },
+                onProvisional = { prepared.complete(it) })
+        }
+        assertEquals("correct", prepared.await())
+        assertEquals("verified", result.first().candidate.id)
+    }
 }

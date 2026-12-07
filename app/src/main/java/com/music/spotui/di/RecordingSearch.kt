@@ -32,20 +32,24 @@ internal object RecordingSearch {
         val releaseAudio = async { search("${titleAndArtist(discoveryTarget())} official audio", Shelf.SONGS) }
         val releaseVideos = if (useVideo) async { search(withAlbum(discoveryTarget()), Shelf.VIDEOS) } else null
         try {
+            val initial = firstSongs.await()
+            if (!fullSearch && onProvisional != null && !metadata.isCompleted && hint != null) {
+                RecordingMatcher.rank(hint, initial.filterNot { it.id in excluded }).firstOrNull()
+                    ?.takeIf { it.exact }?.candidate?.id?.let(onProvisional)
+            }
             val track = metadata.await()
             fun rank(candidates: List<RecordingMatcher.Candidate>) =
                 RecordingMatcher.rank(track, candidates.filterNot { it.id in excluded })
 
-            val initial = firstSongs.await()
             val initialMatches = rank(initial)
             val leading = initialMatches.firstOrNull()
             if (!fullSearch && leading?.exact == true) return@coroutineScope initialMatches
 
+            leading?.takeIf { it.hasCloseEvidence() }?.candidate?.id?.let { onProvisional?.invoke(it) }
             val releases = initial + releaseAudio.await() + releaseVideos?.await().orEmpty()
             val matches = rank(releases)
             val best = matches.firstOrNull()
-            if (!fullSearch && best?.durationDifference?.let { it <= 2 } == true &&
-                best.evidence <= 3 && best.edition != ContentEditionPolicy.UNKNOWN) return@coroutineScope matches
+            if (!fullSearch && best?.hasCloseEvidence() == true) return@coroutineScope matches
 
             best?.candidate?.id?.let { onProvisional?.invoke(it) }
             val albumSearch = withAlbum(track).takeUnless { it.equals(seed, ignoreCase = true) || it.isBlank() }
@@ -61,4 +65,7 @@ internal object RecordingSearch {
             releaseVideos?.cancel()
         }
     }
+
+    private fun RecordingMatcher.Match.hasCloseEvidence() =
+        durationDifference?.let { it <= 2 } == true && evidence <= 3 && edition != ContentEditionPolicy.UNKNOWN
 }

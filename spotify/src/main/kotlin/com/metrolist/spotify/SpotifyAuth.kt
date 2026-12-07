@@ -26,8 +26,10 @@ import kotlin.math.floor
 object SpotifyAuth {
     private const val TOKEN_URL = "https://open.spotify.com/api/token"
     private const val SERVER_TIME_URL = "https://open.spotify.com/api/server-time"
-    private const val NUANCE_GIST_URL =
-        "https://api.github.com/gists/22ed9c6ba463899e933427f7de1f0eef"
+    // Load the current public file directly. The GitHub REST API shares an
+    // unauthenticated rate limit across devices on the same connection.
+    private const val NUANCE_FILE_URL =
+        "https://gist.githubusercontent.com/sonic-liberation/22ed9c6ba463899e933427f7de1f0eef/raw/nuances.json"
     private const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -44,12 +46,6 @@ object SpotifyAuth {
 
     @Serializable
     private data class Nuance(val s: String, val v: Int)
-
-    @Serializable
-    private data class GistFile(val content: String)
-
-    @Serializable
-    private data class GistFiles(val files: Map<String, GistFile>)
 
     @Serializable
     private data class ServerTimeResponse(val serverTime: Long)
@@ -104,17 +100,14 @@ object SpotifyAuth {
 
     private suspend fun fetchNuance(): Nuance = withContext(Dispatchers.IO) {
         val body = try {
-            httpGet(NUANCE_GIST_URL, emptyMap())
+            httpGet(NUANCE_FILE_URL, emptyMap())
         } catch(cancelled:CancellationException) {throw cancelled} catch (e: Exception) {
             throw Spotify.SpotifyException(
                 503,
                 "Failed to fetch TOTP secret from gist: ${e.message}",
             )
         }
-        val gist = json.decodeFromString<GistFiles>(body)
-        val nuancesJson = gist.files.values.firstOrNull()?.content
-            ?: throw Spotify.SpotifyException(500, "Gist has no files")
-        val nuances = json.decodeFromString<List<Nuance>>(nuancesJson)
+        val nuances = json.decodeFromString<List<Nuance>>(body)
         nuances.maxByOrNull { it.v }
             ?: throw Spotify.SpotifyException(500, "No nuance data found in gist")
     }

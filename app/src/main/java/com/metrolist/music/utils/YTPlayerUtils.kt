@@ -294,7 +294,8 @@ object YTPlayerUtils {
         val streamExpiresInSeconds: Int,
     )
     private data class PlaybackKey(val video: String, val playlist: String?, val quality: AudioQuality,
-        val metered: Boolean, val locale: String, val cookie: String?, val visitor: String?, val skipValidation: Boolean)
+        val metered: Boolean, val locale: String, val cookie: String?, val visitor: String?,
+        val skipValidation: Boolean, val prioritizeMusicStartup: Boolean)
     private data class ReadyPlayback(val data: PlaybackData, val expiresAt: Long)
     private val playbackCache = com.music.spotui.util.ExpiringLruCache<PlaybackKey, ReadyPlayback>(16, 60_000L)
     private val playbackWork = com.music.spotui.util.SharedWork<Pair<Long, PlaybackKey>, Result<PlaybackData>>(extractionScope)
@@ -302,17 +303,19 @@ object YTPlayerUtils {
     suspend fun playerResponseForPlayback(
         videoId: String, playlistId: String? = null, audioQuality: AudioQuality,
         connectivityManager: ConnectivityManager, skipValidation: Boolean = false,
+        prioritizeMusicStartup: Boolean = false,
     ): Result<PlaybackData> {
         val epoch = extractionGeneration.get()
         val key = PlaybackKey(videoId, playlistId, audioQuality, connectivityManager.isActiveNetworkMetered,
-            YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation)
+            YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation, prioritizeMusicStartup)
         fun cached(): PlaybackData? = playbackCache.get(key)?.takeIf {
             android.os.SystemClock.elapsedRealtime() < it.expiresAt
         }?.data
         cached()?.let { return Result.success(it) }
         return playbackWork.await(epoch to key) {
             cached()?.let { return@await Result.success(it) }
-            playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality, connectivityManager, skipValidation)
+            playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality, connectivityManager, skipValidation,
+                prioritizeMusicStartup)
                 .onSuccess { data ->
                     val ttl = minOf(60_000L, (data.streamExpiresInSeconds.toLong() - 90L).coerceAtLeast(0L) * 1000L)
                     if (ttl > 0 && data.videoDetails?.videoId == videoId) synchronized(extractionGeneration) {
@@ -334,6 +337,7 @@ object YTPlayerUtils {
         audioQuality: AudioQuality,
         connectivityManager: ConnectivityManager,
         skipValidation: Boolean = false,
+        prioritizeMusicStartup: Boolean = false,
     ): Result<PlaybackData> = runCatching {
         val streamStartedAt = android.os.SystemClock.elapsedRealtime()
         // Same NewPipe extraction as before, now overlapping authentication and client metadata.
@@ -372,9 +376,12 @@ object YTPlayerUtils {
         val sessionId = if (isLoggedIn) YouTube.dataSyncId else YouTube.visitorData
         val mainClientNeedsPoToken = MAIN_CLIENT.useWebPoTokens
 
-        val sigFuture = java.util.concurrent.CompletableFuture.supplyAsync {
-            signatureTimestampFast(videoId)
+        val sigFuture by lazy {
+            java.util.concurrent.CompletableFuture.supplyAsync { signatureTimestampFast(videoId) }
         }
+        val fastAnonymousMusic = prioritizeMusicStartup && !isLoggedIn
+        val signatureDeadline = android.os.SystemClock.elapsedRealtime() + 800L
+        if (!fastAnonymousMusic) sigFuture
         val potFuture: java.util.concurrent.CompletableFuture<PoTokenResult?>? =
             if (mainClientNeedsPoToken && sessionId != null) {
                 java.util.concurrent.CompletableFuture.supplyAsync {
@@ -394,14 +401,32 @@ object YTPlayerUtils {
         // the app is in the background (WebView JS may never call back, or NewPipe
         // extraction may stall). Use bounded waits so the resolution pipeline can
         // still fall through to clients that don't require these tokens.
-        val signatureTimestamp = try {
-            sigFuture.get(800L, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (e: Exception) {
-            Timber.tag(logTag).w("Signature timestamp timed out or failed: ${e.message}")
-            SignatureTimestampResult(null, isAgeRestricted = false)
+        val signature = lazy {
+            try {
+                val timeout = if (fastAnonymousMusic) {
+                    (signatureDeadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                } else 800L
+                sigFuture.get(timeout, TimeUnit.MILLISECONDS).timestamp
+            } catch (failure: Exception) {
+                Timber.tag(logTag).w("Signature timestamp timed out or failed: ${failure.message}")
+                null
+            }
         }
-        Timber.tag(logTag).d("Signature timestamp: ${signatureTimestamp.timestamp}")
-        var poToken: PoTokenResult? = try {
+        if (!fastAnonymousMusic) {
+            signature.value
+        } else if (potFuture != null && !potFuture.isDone) {
+            // Either result may arrive first. A known missing token lets the
+            // original anonymous client start without waiting for a timestamp.
+            try {
+                val timeout = (signatureDeadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                java.util.concurrent.CompletableFuture.anyOf(sigFuture, potFuture).get(timeout, TimeUnit.MILLISECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                // Use the ordinary PoToken timeout below.
+            } catch (_: java.util.concurrent.ExecutionException) {
+                // The ordinary await below handles a failed PoToken.
+            }
+        }
+        val poToken: PoTokenResult? = try {
             potFuture?.get(200L, java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
             Timber.tag(logTag).w("PoToken timed out or failed: ${e.message}")
@@ -409,7 +434,7 @@ object YTPlayerUtils {
         }
 
         Log.i("SpotidroidStartup", "ytAuth cost=${android.os.SystemClock.elapsedRealtime() - streamStartedAt}ms " +
-            "signature=${signatureTimestamp.timestamp != null} token=${poToken != null}")
+            "signature=${signature.isInitialized() && signature.value != null} token=${poToken != null}")
 
         // If MAIN_CLIENT needs a PoToken but we couldn't get one (WebView missing, JS
         // blocked, network hostile), WEB_REMIX will return streams that 403 on play.
@@ -421,9 +446,9 @@ object YTPlayerUtils {
 
         var mainPlayerResponse: PlayerResponse? = if (skipMainClient) null else {
             Timber.tag(logTag).d("Attempting to get player response using MAIN_CLIENT: ${MAIN_CLIENT.clientName}")
-            YouTube.player(videoId, playlistId, MAIN_CLIENT, signatureTimestamp.timestamp, poToken?.playerRequestPoToken).getOrNull()
+            YouTube.player(videoId, playlistId, MAIN_CLIENT, signature.value, poToken?.playerRequestPoToken).getOrNull()
         }
-        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("MAIN_CLIENT=${MAIN_CLIENT.clientName} skipMainClient=$skipMainClient signatureTimestamp=${signatureTimestamp.timestamp != null} poTokenPresent=${poToken != null}")
+        if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("MAIN_CLIENT=${MAIN_CLIENT.clientName} skipMainClient=$skipMainClient signatureTimestamp=${signature.isInitialized() && signature.value != null} poTokenPresent=${poToken != null}")
         dumpAudioFormats("MAIN_RESPONSE", mainPlayerResponse)
 
         // Debug uploaded track response
@@ -517,12 +542,14 @@ object YTPlayerUtils {
             val nextClient = STREAM_FALLBACK_CLIENTS[index]
             if (nextClient.loginRequired && !isLoggedIn && YouTube.cookie == null) return
             val clientPoToken = if (nextClient.useWebPoTokens) poToken?.playerRequestPoToken else null
-            val clientSigTimestamp = if (wasOriginallyAgeRestricted) null else signatureTimestamp.timestamp
             prefetchedResponses[index] = fallbackScope.async {
                 val early = if (index == 0 && requestSession() == earlySession) earlyResponse?.await() else null
                 if (early?.playabilityStatus?.status == "OK" && early.videoDetails?.videoId == videoId &&
                     requestSession() == earlySession) early
-                else YouTube.player(videoId, playlistId, nextClient, clientSigTimestamp, clientPoToken).getOrNull()
+                else {
+                    val timestamp = if (nextClient.useSignatureTimestamp && !wasOriginallyAgeRestricted) signature.value else null
+                    YouTube.player(videoId, playlistId, nextClient, timestamp, clientPoToken).getOrNull()
+                }
             }
         }
         if (startIndex >= 0) {
@@ -558,16 +585,16 @@ object YTPlayerUtils {
                 if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("TRY_CLIENT index=$clientIndex client=${client.clientName} loginRequired=${client.loginRequired} useWebPoTokens=${client.useWebPoTokens}")
                 // Only pass poToken for clients that support it
                 val clientPoToken = if (client.useWebPoTokens) poToken?.playerRequestPoToken else null
-                // Skip signature timestamp for age-restricted (faster), use it for normal content
-                val clientSigTimestamp = if (wasOriginallyAgeRestricted) null else signatureTimestamp.timestamp
                 // Start fetching the following response while this one is
                 // checked. No speculative request changes which client wins.
                 queueFallback(clientIndex)
                 queueFallback(clientIndex + 1)
                 val startedClientAt = android.os.SystemClock.elapsedRealtime()
                 val inProgress = prefetchedResponses.remove(clientIndex)
-                streamPlayerResponse = if (inProgress != null) inProgress.await()
-                    else YouTube.player(videoId, playlistId, client, clientSigTimestamp, clientPoToken).getOrNull()
+                streamPlayerResponse = if (inProgress != null) inProgress.await() else {
+                    val timestamp = if (client.useSignatureTimestamp && !wasOriginallyAgeRestricted) signature.value else null
+                    YouTube.player(videoId, playlistId, client, timestamp, clientPoToken).getOrNull()
+                }
                 Log.i("SpotidroidStartup", "ytClient[${clientIndex}] latency=${android.os.SystemClock.elapsedRealtime() - startedClientAt}ms " +
                     "status=${streamPlayerResponse?.playabilityStatus?.status}")
                 dumpAudioFormats("CLIENT_${client.clientName}", streamPlayerResponse)
