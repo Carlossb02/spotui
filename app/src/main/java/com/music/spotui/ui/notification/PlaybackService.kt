@@ -464,6 +464,7 @@ class PlaybackService : MediaLibraryService() {
         }
         val status = httpFailure?.responseCode
         val mediaUri = SongPlayer.exoPlayer?.currentMediaItem?.localConfiguration?.uri
+        val remoteAudio = mediaUri?.scheme in setOf("http", "https") || httpFailure != null
         val host = httpFailure?.dataSpec?.uri?.host ?: mediaUri?.host.orEmpty()
         val youtubeCdn = host == "googlevideo.com" || host.endsWith(".googlevideo.com")
         val expiredUrl = youtubeCdn && (status == 403 || status == 404 || status == 410 || status == 416)
@@ -474,19 +475,25 @@ class PlaybackService : MediaLibraryService() {
             else -> status != null && (status == 408 || status in 500..599)
         }
         val recovery = PlaybackFailureRecovery.forMusic(
-            musicSourceRefreshes, retriedPreparedMusic, SongPlayer.wantsCurrentAudio(), expiredUrl, interruptedConnection,
+            musicSourceRefreshes, retriedPreparedMusic, SongPlayer.wantsCurrentAudio(), expiredUrl,
+            interruptedConnection, remoteAudio,
         )
         val position = SongPlayer.positionForStreamRecovery(songUrl)
-        val videoId = if (expiredUrl) (mediaUri ?: httpFailure?.dataSpec?.uri)?.toString()?.let {
+        val renewYoutubeAudio = expiredUrl ||
+            (recovery == PlaybackFailureRecovery.WAIT_FOR_SOURCE && youtubeCdn && !interruptedConnection)
+        val videoId = if (renewYoutubeAudio) (mediaUri ?: httpFailure?.dataSpec?.uri)?.toString()?.let {
             SongPlayer.invalidateRejectedMusicUrl(songUrl, it, applicationContext)
         } else null
         when (recovery) {
-            PlaybackFailureRecovery.RESOLVE_SOURCE -> {
-                musicSourceRefreshes++
+            PlaybackFailureRecovery.RESOLVE_SOURCE, PlaybackFailureRecovery.WAIT_FOR_SOURCE -> {
+                val wait = if (recovery == PlaybackFailureRecovery.WAIT_FOR_SOURCE) {
+                    PlaybackFailureRecovery.retryDelayMs(maxOf(2, musicSourceRefreshes))
+                } else 0L
+                if (musicSourceRefreshes < Int.MAX_VALUE) musicSourceRefreshes++
                 if (position > 0) SongPlayer.setRestorePoint(songUrl, position)
                 SongPlayer.playSong(
                     songUrl, applicationContext, songId.takeIf { it != 0 }?.let { "song/$it" },
-                    isRecovery = true, recoveryVideoId = videoId,
+                    isRecovery = true, recoveryVideoId = videoId, recoveryDelayMs = wait,
                 )
                 return
             }
@@ -497,8 +504,7 @@ class PlaybackService : MediaLibraryService() {
             PlaybackFailureRecovery.KEEP_SELECTED -> Unit
         }
         if (position > 0) SongPlayer.setRestorePoint(songUrl, position)
-        SongPlayer.finishFailedPlayback(songUrl,
-            if (SongPlayer.wantsCurrentAudio()) "Se interrumpió la conexión con la fuente de audio." else null)
+        SongPlayer.finishFailedPlayback(songUrl, null)
     }
 
     override fun onCreate() {

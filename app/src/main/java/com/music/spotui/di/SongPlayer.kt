@@ -942,9 +942,10 @@ object SongPlayer {
         mediaId: String? = null,
         isRecovery: Boolean = false,
         recoveryVideoId: String? = null,
+        recoveryDelayMs: Long = 0L,
     ) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            onPlayerThread { playSong(song, context.applicationContext, mediaId, isRecovery, recoveryVideoId) }
+            onPlayerThread { playSong(song, context.applicationContext, mediaId, isRecovery, recoveryVideoId, recoveryDelayMs) }
             return
         }
         if(isRecovery && com.music.spotui.sync.CloudPlayback.remotePlaying()!=null)return
@@ -1155,11 +1156,12 @@ object SongPlayer {
         foregroundPlaybackJob = scope.launch {
             try {
                 AudioStartupTrace.event("resolution_start")
-                val streamUrl = resolveForegroundAudio(song, appContext, requestWakeTag, isRecovery, recoveryVideoId) ?: run {
+                val streamUrl = resolveForegroundAudio(
+                    song, appContext, requestWakeTag, isRecovery, recoveryVideoId, recoveryDelayMs,
+                ) ?: run {
                     withContext(Dispatchers.Main) {
                         if (playbackGeneration.get() == requestGeneration) {
-                            finishFailedPlayback(song, boundState?.resolveError?.value
-                                ?: "La fuente de audio no está disponible.".takeIf { playWhenResolved })
+                            finishFailedPlayback(song, boundState?.resolveError?.value)
                         }
                     }
                     return@launch
@@ -1208,7 +1210,7 @@ object SongPlayer {
                 Log.e(TAG, "playSong failed for query: $song", e)
                 withContext(Dispatchers.Main) {
                     if (playbackGeneration.get() == requestGeneration) {
-                        finishFailedPlayback(song, "La fuente de audio no está disponible.")
+                        finishFailedPlayback(song, null)
                     }
                 }
             } finally {
@@ -1578,6 +1580,7 @@ object SongPlayer {
 
     private suspend fun resolveForegroundAudio(
         song: String, context: Context, wakeTag: String, isRecovery: Boolean, recoveryVideoId: String?,
+        recoveryDelayMs: Long,
     ): String? {
         if (com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) ||
             song.startsWith("sync_pending:") || song.startsWith("file://") || song.startsWith("content://")) {
@@ -1599,26 +1602,41 @@ object SongPlayer {
             return true
         }
 
-        if (isRecovery && !isNetworkAvailable(context) && !waitForConnection()) return null
-        var onlineRetries = 0
+        suspend fun waitToRetry(delayMs: Long): Boolean {
+            releaseWakeLock(wakeTag)
+            if (!isNetworkAvailable(context)) return waitForConnection()
+            updateResolveStatus(true, "Esperando audio…")
+            // End the wait immediately on Pause. Skip, Stop and task dismissal
+            // cancel the foreground job and its pending retries.
+            withTimeoutOrNull(delayMs) { playbackRequested.first { !it } }
+            if (!playWhenResolved) return false
+            if (!isNetworkAvailable(context)) return waitForConnection()
+            acquireWakeLock(context, wakeTag, 60_000L)
+            return true
+        }
+
+        if (recoveryDelayMs > 0) {
+            if (!waitToRetry(recoveryDelayMs)) return null
+        } else if (isRecovery && !isNetworkAvailable(context) && !waitForConnection()) return null
+        var failedAttempts = 0
         while (true) {
             val url = try {
-                resolveStreamUrl(song, context, forPlayback = true, recoveryVideoId = recoveryVideoId)
+                resolveStreamUrl(
+                    song, context, forPlayback = true, recoveryVideoId = recoveryVideoId,
+                    useFullTransport = failedAttempts % 2 != 0 || recoveryDelayMs > 0,
+                )
             } catch (cancelled: CancellationException) {
                 // A shared preload can be invalidated while the request that joined it is still active.
                 currentCoroutineContext().ensureActive()
                 null
+            } catch (failure: Exception) {
+                Log.w(TAG, "Music source lookup failed; keeping playback pending", failure)
+                null
             }
             if (url != null || !playWhenResolved || boundState?.resolveError?.value != null) return url
-            if (!isNetworkAvailable(context)) {
-                if (!waitForConnection()) return null
-                continue
-            }
-            if (onlineRetries >= 2) return null
-            onlineRetries++
-            updateResolveStatus(true, "Reconectando el audio…")
-            delay(if (onlineRetries == 1) 200L else 900L)
-            if (!playWhenResolved) return null
+            val retryDelay = com.music.spotui.audio.PlaybackFailureRecovery.retryDelayMs(failedAttempts)
+            if (failedAttempts < Int.MAX_VALUE) failedAttempts++
+            if (!waitToRetry(retryDelay)) return null
         }
     }
 
@@ -1627,6 +1645,7 @@ object SongPlayer {
         appContext: Context,
         forPlayback: Boolean = false,
         recoveryVideoId: String? = null,
+        useFullTransport: Boolean = false,
     ): String? {
         while (clearingPlaybackCache) delay(25L)
         com.music.spotui.data.preferences.downloadedPathForQuery(appContext, song,
@@ -1679,7 +1698,7 @@ object SongPlayer {
                 if (retry) acquireWakeLock(appContext, "spotui:retry_resolve", 15_000L)
                 val value = try {
                     if (retry) delay(1000L * attempt)
-                    doResolveStreamUrl(song, appContext, forPlayback, metadata, selector, recoveryVideoId)
+                    doResolveStreamUrl(song, appContext, forPlayback, metadata, selector, recoveryVideoId, useFullTransport)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -1692,7 +1711,7 @@ object SongPlayer {
             null
         }
         try {
-            if (recoveryVideoId != null) return resolve()
+            if (recoveryVideoId != null || useFullTransport) return resolve()
             val shared = streamResolutions.result(resolutionKey) { resolve() }
             // A foreground request may inherit a one-attempt speculative miss.
             val value = shared.value ?: if (forPlayback && shared.reused) streamResolutions.await(resolutionKey) { resolve() } else null
@@ -1746,13 +1765,16 @@ object SongPlayer {
 
     private suspend fun doResolveStreamUrl(song: String, appContext: Context, forPlayback: Boolean,
         metadataLookup: suspend () -> TrackMatchMetadata?, selector: RecordingSelectorMode?,
-        recoveryVideoId: String?): String? {
+        recoveryVideoId: String?, useFullTransport: Boolean): String? {
 
         val quality = com.music.spotui.data.preferences.currentStreamingQuality(appContext)
         if (song.startsWith("yt_local:")) {
             val videoId = song.removePrefix("yt_local:")
             if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
-            val playback = resolveYtPlayback("https://www.youtube.com/watch?v=$videoId", quality.audioQuality, appContext, forPlayback)
+            val playback = resolveYtPlayback(
+                "https://www.youtube.com/watch?v=$videoId", quality.audioQuality, appContext, forPlayback,
+                useFullTransport = useFullTransport,
+            )
                 ?: return null
             rememberYouTubeGain(appContext, song, playback.streamUrl,
                 playback.audioConfig?.loudnessDb ?: playback.format.loudnessDb,
@@ -1877,7 +1899,10 @@ object SongPlayer {
                         currentQuality = ""
                         logResolution("Resolving user alternative YouTube link...")
                     }
-                    val playback = resolveYtPlayback("https://www.youtube.com/watch?v=${alt.value}", quality.audioQuality, appContext, forPlayback = forPlayback) ?: run {
+                    val playback = resolveYtPlayback(
+                        "https://www.youtube.com/watch?v=${alt.value}", quality.audioQuality, appContext,
+                        forPlayback = forPlayback, useFullTransport = useFullTransport,
+                    ) ?: run {
                         if (forPlayback) updateResolveStatus(false)
                         return null
                     }
@@ -2065,7 +2090,7 @@ object SongPlayer {
 
         val playback = resolveYtPlayback(song, quality.audioQuality, appContext, forPlayback = forPlayback,
             metadataLookup = metadataLookup, selector = selector ?: RecordingSelectorMode.CLASSIC,
-            recoveryVideoId = recoveryVideoId)
+            recoveryVideoId = recoveryVideoId, useFullTransport = useFullTransport)
             ?: return null
         expectedTier = matchTier()
         val codec = playback.format.mimeType
@@ -3944,10 +3969,11 @@ object SongPlayer {
         metadataLookup: (suspend () -> TrackMatchMetadata?)? = null,
         selector: RecordingSelectorMode = recordingSelectorMode(appContext),
         recoveryVideoId: String? = null,
+        useFullTransport: Boolean = false,
     ): YTPlayerUtils.PlaybackData? {
         val connectivityManager =
             appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val prioritizeMusic = selector == RecordingSelectorMode.NEW && !query.startsWith("yt_ep:")
+        val prioritizeMusic = !useFullTransport && selector == RecordingSelectorMode.NEW && !query.startsWith("yt_ep:")
         val audioWarmup = PlaybackWarmup<String>(CoroutineScope(currentCoroutineContext())) { id ->
             withTimeoutOrNull(20_000L) {
                 YTPlayerUtils.playerResponseForPlayback(id, audioQuality = audioQuality,
@@ -3981,6 +4007,7 @@ object SongPlayer {
                                 connectivityManager = connectivityManager,
                                 skipValidation = skipValidation,
                                 prioritizeMusicStartup = prioritizeMusic && !skipValidation,
+                                verifyRecoveryUrl = useFullTransport,
                             ).onFailure { error ->
                                 Log.w(TAG, "stream failed for $videoId (${error.message}) — trying next candidate for: ${searchTextForPlayback(query)}")
                             }.getOrNull()?.let { playback ->

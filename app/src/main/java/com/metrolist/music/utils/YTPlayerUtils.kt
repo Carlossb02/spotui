@@ -311,7 +311,7 @@ object YTPlayerUtils {
     )
     private data class PlaybackKey(val video: String, val playlist: String?, val quality: AudioQuality,
         val metered: Boolean, val locale: String, val cookie: String?, val visitor: String?,
-        val skipValidation: Boolean, val prioritizeMusicStartup: Boolean)
+        val skipValidation: Boolean, val prioritizeMusicStartup: Boolean, val verifyRecoveryUrl: Boolean)
     private data class ReadyPlayback(val data: PlaybackData, val expiresAt: Long)
     private val playbackCache = com.music.spotui.util.ExpiringLruCache<PlaybackKey, ReadyPlayback>(16, 60_000L)
     private val playbackWork = com.music.spotui.util.SharedWork<Pair<Long, PlaybackKey>, Result<PlaybackData>>(extractionScope)
@@ -336,10 +336,12 @@ object YTPlayerUtils {
         videoId: String, playlistId: String? = null, audioQuality: AudioQuality,
         connectivityManager: ConnectivityManager, skipValidation: Boolean = false,
         prioritizeMusicStartup: Boolean = false,
+        verifyRecoveryUrl: Boolean = false,
     ): Result<PlaybackData> {
         val epoch = extractionGeneration.get()
         val key = PlaybackKey(videoId, playlistId, audioQuality, connectivityManager.isActiveNetworkMetered,
-            YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation, prioritizeMusicStartup)
+            YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation, prioritizeMusicStartup,
+            verifyRecoveryUrl)
         fun cached(): PlaybackData? = playbackCache.get(key)?.takeIf {
             android.os.SystemClock.elapsedRealtime() < it.expiresAt && !wasRejected(it.data.streamUrl)
         }?.data
@@ -347,7 +349,7 @@ object YTPlayerUtils {
         return playbackWork.await(epoch to key) {
             cached()?.let { return@await Result.success(it) }
             playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality, connectivityManager, skipValidation,
-                prioritizeMusicStartup)
+                prioritizeMusicStartup, verifyRecoveryUrl)
                 .mapCatching { data ->
                     check(!wasRejected(data.streamUrl)) { "Audio URL rejected by the player" }
                     data
@@ -386,6 +388,7 @@ object YTPlayerUtils {
         isUploadedTrack: Boolean,
         poToken: PoTokenResult?,
         skipValidation: Boolean,
+        verifyRecoveryUrl: Boolean,
         checkedMediaUrls: HashMap<String, Boolean>,
     ): ResolvedClientAudio? {
         // 1. Find target format and itag using InnerTube response (which has audioTrack metadata for language selection)
@@ -580,7 +583,7 @@ object YTPlayerUtils {
         } else {
             Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
         }
-        val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
+        val checkMusicMedia = verifyRecoveryUrl || fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
         if (wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
             !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
             return null
@@ -681,6 +684,7 @@ object YTPlayerUtils {
         connectivityManager: ConnectivityManager,
         skipValidation: Boolean = false,
         prioritizeMusicStartup: Boolean = false,
+        verifyRecoveryUrl: Boolean = false,
     ): Result<PlaybackData> = runCatching {
         val streamStartedAt = android.os.SystemClock.elapsedRealtime()
         AudioStartupTrace.event("youtube_start") { "video=$videoId" }
@@ -931,7 +935,7 @@ object YTPlayerUtils {
                 val selected = resolveClientAudio(
                     videoId, client, currentClient, streamPlayerResponse, audioQuality,
                     connectivityManager, wasOriginallyAgeRestricted, fastAnonymousMusic,
-                    warmStreams, isUploadedTrack, poToken, skipValidation,
+                    warmStreams, isUploadedTrack, poToken, skipValidation, verifyRecoveryUrl,
                     checkedMediaUrls,
                 ) ?: continue
                 format = selected.format
