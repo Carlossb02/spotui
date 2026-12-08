@@ -1,5 +1,6 @@
 package com.music.spotui.ui.screens
 
+import android.graphics.drawable.Drawable
 import com.music.spotui.util.uiLocalized
 
 import androidx.compose.animation.AnimatedVisibility
@@ -68,6 +69,8 @@ import com.music.spotui.data.preferences.isLibrarySortDescending
 import com.music.spotui.data.preferences.setLibrarySortOption
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -102,10 +105,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import com.bumptech.glide.integration.compose.ExperimentalGlideComposeApi
 import com.bumptech.glide.integration.compose.GlideImage
+import com.bumptech.glide.load.DataSource
+import com.bumptech.glide.load.engine.GlideException
+import com.bumptech.glide.request.RequestListener
+import com.bumptech.glide.request.target.Target
 import com.music.spotui.R
 import com.music.spotui.data.api.Api
 import com.music.spotui.data.api.Response
 import com.music.spotui.data.entity.LibraryEntry
+import com.music.spotui.data.preferences.SubscribedPodcastPref
 import com.music.spotui.data.preferences.LocalPlaylistPref
 import com.music.spotui.data.preferences.PlaylistPresentationPref
 import com.music.spotui.data.preferences.isLibraryGridView
@@ -769,15 +777,11 @@ fun SumUpLibraryScreen(
                         )
                     }
                 } else {
-                    GlideImage(
+                    LibraryEntryArtwork(
+                        entry = entry,
                         modifier = Modifier
                             .size(55.dp)
-                            .clip(RoundedCornerShape(if (entry.isPlaylist) 6.dp else 4.dp)),
-                        model = entry.coverUri,
-                        contentScale = ContentScale.Crop,
-                        failure = placeholder(R.drawable.placeholder),
-                        loading = placeholder(R.drawable.placeholder),
-                        contentDescription = ""
+                            .clip(RoundedCornerShape(if (entry.isPlaylist) 6.dp else 4.dp))
                     )
                 }
                 Column(modifier = Modifier.padding(start = 12.dp).weight(1f)) {
@@ -856,6 +860,47 @@ fun SumUpLibraryScreen(
             .align(Alignment.CenterEnd)
     )
 }
+}
+
+@Composable
+private fun LibraryEntryArtwork(entry: LibraryEntry, modifier: Modifier) {
+    val context = LocalContext.current.applicationContext
+    val failure = remember(entry.spotifyId, entry.coverUri) { mutableStateOf(false) }
+    val reload = remember(entry.spotifyId, entry.coverUri) { mutableStateOf(0) }
+    val listener = remember(failure) {
+        object : RequestListener<Drawable> {
+            override fun onLoadFailed(
+                e: GlideException?, model: Any?, target: Target<Drawable>?, isFirstResource: Boolean,
+            ): Boolean {
+                failure.value = true
+                return false
+            }
+
+            override fun onResourceReady(
+                resource: Drawable, model: Any?, target: Target<Drawable>?, dataSource: DataSource?,
+                isFirstResource: Boolean,
+            ) = false
+        }
+    }
+
+    if (entry.isPodcast && (entry.coverUri.isBlank() || failure.value)) {
+        LaunchedEffect(context, entry.spotifyId, entry.coverUri) {
+            SubscribedPodcastPref.recoverLibraryCover(
+                context, entry.spotifyId, entry.coverUri.takeIf { it.isNotBlank() },
+            ) { reload.value++ }
+        }
+    }
+
+    key(reload.value) {
+        GlideImage(
+            model = entry.coverUri,
+            contentDescription = null,
+            modifier = modifier,
+            contentScale = ContentScale.Crop,
+            failure = placeholder(R.drawable.placeholder),
+            loading = placeholder(R.drawable.placeholder),
+        ) { request -> if (entry.isPodcast) request.addListener(listener) else request }
+    }
 }
 
 private fun openLibraryEntry(entry: LibraryEntry, navController: NavController) {
@@ -1001,16 +1046,12 @@ fun LibraryGridScreen(
                         )
                     }
                 } else {
-                    GlideImage(
+                    LibraryEntryArtwork(
+                        entry = entry,
                         modifier = Modifier
                             .fillMaxWidth()
                             .aspectRatio(1f)
-                            .clip(RoundedCornerShape(if (entry.isPlaylist) 6.dp else 4.dp)),
-                        model = entry.coverUri,
-                        contentScale = ContentScale.Crop,
-                        failure = placeholder(R.drawable.placeholder),
-                        loading = placeholder(R.drawable.placeholder),
-                        contentDescription = ""
+                            .clip(RoundedCornerShape(if (entry.isPlaylist) 6.dp else 4.dp))
                     )
                 }
                 Spacer(modifier = Modifier.height(4.dp))

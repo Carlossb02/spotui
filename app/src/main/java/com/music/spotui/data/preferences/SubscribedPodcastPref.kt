@@ -5,9 +5,11 @@ import com.music.spotui.data.entity.PodcastModel
 import org.json.JSONArray
 import org.json.JSONObject
 import com.music.spotui.providers.PodcastProvider
+import com.music.spotui.sync.OwnLibraryChanges
 import com.music.spotui.ui.notification.PodcastCover
 import com.music.spotui.ui.notification.PlaybackArtwork
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Semaphore
@@ -25,7 +27,7 @@ object SubscribedPodcastPref {
     /** Lets Compose redraw Following when a newly recovered cover is saved. */
     val revision: StateFlow<Long> = _revision
     private val coverLookupSemaphore = Semaphore(2)
-    private val lastCoverLookup = ConcurrentHashMap<String, Long>()
+    private val lastCoverLookup = ConcurrentHashMap<Pair<String, String?>, Long>()
     private const val REFRESH_COOLDOWN_MS = 90_000L
 
     fun getSubscribedPodcasts(context: Context): List<PodcastModel> {
@@ -55,47 +57,87 @@ object SubscribedPodcastPref {
      * never waits for remote requests to finish.
      */
     suspend fun recoverMissingCover(context: Context, podcast: PodcastModel) {
-        if (podcast.id.isBlank() || PodcastCover.hasSavedShowCover(context, podcast.id)) return
-        val now = android.os.SystemClock.elapsedRealtime()
-        val previous = lastCoverLookup[podcast.id]
-        if (previous != null && now >= previous && now - previous < REFRESH_COOLDOWN_MS) return
-        lastCoverLookup[podcast.id] = now
+        recoverCover(context, podcast, failedUri = null, onSaved = {})
+    }
 
+    suspend fun recoverLibraryCover(
+        context: Context,
+        id: String,
+        failedUri: String?,
+        onSaved: () -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val podcast = getSubscribedPodcasts(context).firstOrNull { it.id == id } ?: return@withContext
+        recoverCover(context, podcast, failedUri, onSaved)
+    }
+
+    private suspend fun recoverCover(
+        context: Context,
+        podcast: PodcastModel,
+        failedUri: String?,
+        onSaved: () -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        if (podcast.id.isBlank()) return@withContext
         coverLookupSemaphore.withPermit {
-            if (PodcastCover.hasSavedShowCover(context, podcast.id)) return@withPermit
-            val candidate = withContext(Dispatchers.IO) {
+            val savedUri = PodcastCover.preferredShowUri(context, podcast.id, "")
+            val replaceSavedCover = savedUri.isNotEmpty() && savedUri == failedUri
+            if (savedUri.isNotEmpty() && !replaceSavedCover) return@withPermit
+
+            val lookupKey = podcast.id to failedUri
+            val now = android.os.SystemClock.elapsedRealtime()
+            var shouldLookup = false
+            lastCoverLookup.compute(lookupKey) { _, last ->
+                shouldLookup = last == null || now - last >= REFRESH_COOLDOWN_MS
+                if (shouldLookup) now else last
+            }
+            if (!shouldLookup) return@withPermit
+
+            fun PodcastModel.hasNewCover() =
+                coverUri.isRemoteArtwork() && coverUri != failedUri
+
+            val candidate = try {
                 withTimeoutOrNull(16_000L) {
                     val direct = PodcastProvider.getShow(podcast.id, podcast.name)
-                    if (!direct?.coverUri.isNullOrBlank()) direct else {
+                    if (direct?.hasNewCover() == true) direct else {
                         // A valid YouTube show can occasionally be missing artwork
                         // in the browse response. Find its official podcast entry.
                         val matches = PodcastProvider.searchPodcasts(podcast.name).first
-                        matches.firstOrNull { it.id == podcast.id && it.coverUri.isNotBlank() }
+                        matches.firstOrNull { it.id == podcast.id && it.hasNewCover() }
                             ?: matches.firstOrNull {
-                                it.coverUri.isNotBlank() &&
+                                it.hasNewCover() &&
                                     PodcastProvider.podcastNameScore(podcast.name, it.name) >= 90
                             }
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                lastCoverLookup.remove(lookupKey, now)
+                throw cancelled
             }
-            val cover = candidate?.coverUri?.takeIf { it.isNotBlank() }
-                ?: podcast.coverUri.takeIf { it.isNotBlank() }
+            val cover = candidate?.coverUri
+                ?: podcast.coverUri.takeIf { it.isRemoteArtwork() }
                 ?: return@withPermit
 
             // Persist refreshed URL without reordering followed podcasts.
-            if (candidate != null && candidate.coverUri.isNotBlank()) {
+            if (candidate != null) {
                 updatePodcastDetails(
                     context, podcast.id, candidate.coverUri,
                     candidate.publisher.ifBlank { podcast.publisher }
                 )
             }
-            PlaybackArtwork.ensure(
-                context.applicationContext,
-                PodcastCover.showArtworkKey(podcast.id),
-                cover
-            )
+            val key = PodcastCover.showArtworkKey(podcast.id)
+            val artworkSaved = {
+                OwnLibraryChanges.changed()
+                onSaved()
+            }
+            if (replaceSavedCover) {
+                PlaybackArtwork.refresh(context, key, cover, artworkSaved)
+            } else {
+                PlaybackArtwork.ensure(context, key, cover, artworkSaved)
+            }
         }
     }
+
+    private fun String.isRemoteArtwork() =
+        startsWith("https://", ignoreCase = true) || startsWith("http://", ignoreCase = true)
 
     @Synchronized
     fun updatePodcastDetails(context: Context, id: String, coverUri: String, publisher: String = "") {
