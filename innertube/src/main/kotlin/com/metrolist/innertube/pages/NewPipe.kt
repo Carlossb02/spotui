@@ -165,4 +165,20 @@ object NewPipeExtractor {
             emptyList()
         }
     }
+
+    fun audioStreams(videoId: String, onPageFetched: () -> Unit): List<Pair<Int, String>> {
+        init()
+        return try {
+            val extractor = NewPipe.getService(0)
+                .getStreamExtractor("https://www.youtube.com/watch?v=$videoId")
+            extractor.fetchPage()
+            onPageFetched()
+            if (extractor.id != videoId) return emptyList()
+            extractor.audioStreams.mapNotNull { audio ->
+                (audio.itagItem?.id ?: return@mapNotNull null) to audio.content
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 }
