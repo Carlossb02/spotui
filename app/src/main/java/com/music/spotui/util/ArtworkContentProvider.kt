@@ -2,6 +2,7 @@ package com.music.spotui.util
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Context
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -12,8 +13,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.TimeUnit
 
 /**
  * A [ContentProvider] that serves artwork files safely via `content://com.music.spotui.artwork/...`
@@ -24,6 +24,25 @@ class ArtworkContentProvider : ContentProvider() {
     companion object {
         private const val TAG = "ArtworkContentProvider"
         const val AUTHORITY = "com.music.spotui.artwork"
+        private val browseArtwork = android.util.LruCache<String, String>(3600)
+        private val artworkLoads = java.util.concurrent.Semaphore(2)
+        private val browseArtworkName = Regex("""auto_([0-9a-f-]{36})\.jpg""")
+
+        /** Only artwork registered by the library may trigger an external request. */
+        fun browseArtworkUri(context: Context, cover: String): Uri? {
+            val uri = Uri.parse(cover)
+            if (uri.scheme == "content" || uri.scheme == "android.resource") return uri
+            if (uri.scheme == "file") {
+                val file = uri.path?.let(::File) ?: return null
+                if (file.parentFile == File(context.filesDir, "downloads") &&
+                    file.name.endsWith(".jpg", ignoreCase = true)) return getContentUri(file)
+                return null
+            }
+            if (uri.scheme != "https" || uri.host.isNullOrBlank()) return null
+            val id = java.util.UUID.nameUUIDFromBytes(cover.toByteArray()).toString()
+            browseArtwork.put(id, cover)
+            return getContentUri("auto_$id.jpg")
+        }
 
         fun getContentUri(file: File): Uri {
             return Uri.Builder()
@@ -47,11 +66,19 @@ class ArtworkContentProvider : ContentProvider() {
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
         val ctx = context ?: return null
-        val fileName = uri.lastPathSegment ?: return generateFallbackDescriptor(ctx, "fallback.jpg")
+        val fileName = uri.pathSegments.singleOrNull() ?: return null
+        if (mode != "r" || '/' in fileName || '\\' in fileName) return null
+
+        val browseId = browseArtworkName.matchEntire(fileName)?.groupValues?.get(1)
+        if (browseId != null) {
+            val cover = browseArtwork.get(browseId) ?: return null
+            return openBrowseArtwork(ctx, cover)
+        }
 
         val downloadsDir = File(ctx.filesDir, "downloads")
         val downloadFile = File(downloadsDir, fileName)
         if (downloadFile.exists() && downloadFile.length() > 0) {
+            if (!fileName.endsWith(".jpg", ignoreCase = true)) return null
             return ParcelFileDescriptor.open(downloadFile, ParcelFileDescriptor.MODE_READ_ONLY)
         }
 
@@ -79,7 +106,25 @@ class ArtworkContentProvider : ContentProvider() {
             return ParcelFileDescriptor.open(resolved, ParcelFileDescriptor.MODE_READ_ONLY)
         }
 
-        return generateFallbackDescriptor(ctx, fileName)
+        return generateFallbackDescriptor(ctx, "fallback.jpg")
+    }
+
+    private fun openBrowseArtwork(ctx: Context, cover: String): ParcelFileDescriptor? {
+        return try {
+            if (!artworkLoads.tryAcquire(3, TimeUnit.SECONDS)) return null
+            try {
+                val request = com.bumptech.glide.Glide.with(ctx.applicationContext).downloadOnly().load(cover).submit()
+                try {
+                    ParcelFileDescriptor.open(request.get(4, TimeUnit.SECONDS), ParcelFileDescriptor.MODE_READ_ONLY)
+                } finally {
+                    request.cancel(false)
+                }
+            } finally {
+                artworkLoads.release()
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun resolveArtworkOnDemand(ctx: android.content.Context, fileName: String, cacheFile: File): File? {

@@ -70,6 +70,7 @@ class MyApplication : Application(){
 
     fun activityHidden() {
         warmup?.cancel()
+        com.music.spotui.di.SongPlayer.releaseVisiblePreload()
         com.music.spotui.data.api.SpotifyPendingWrites.setVisible(this, false)
         com.music.spotui.sync.GoogleDeviceSync.onBackground()
     }
