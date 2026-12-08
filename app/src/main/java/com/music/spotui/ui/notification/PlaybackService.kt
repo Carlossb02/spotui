@@ -274,7 +274,9 @@ class PlaybackService : MediaLibraryService() {
     private var showingWeb = false
 
     private val errorRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
-    private var retriedMusicSelection = -1L
+    private var musicRecoverySelection = -1L
+    private var musicSourceRefreshes = 0
+    private var retriedPreparedMusic = false
 
     private val playerListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -309,7 +311,7 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
                 errorRetryCounts.clear()
-                retriedMusicSelection = -1L
+                musicRecoverySelection = -1L
                 when (currentSongState.repeat.value) {
                     RepeatMode.ONE -> {
                         val p = SongPlayer.exoPlayer
@@ -455,8 +457,16 @@ class PlaybackService : MediaLibraryService() {
     ) {
         if (songUrl.isBlank()) return
         val selection = SongPlayer.playbackSelection
+        if (musicRecoverySelection != selection) {
+            musicRecoverySelection = selection
+            musicSourceRefreshes = 0
+            retriedPreparedMusic = false
+        }
         val status = httpFailure?.responseCode
-        val expiredUrl = status == 403 || status == 410
+        val mediaUri = SongPlayer.exoPlayer?.currentMediaItem?.localConfiguration?.uri
+        val host = httpFailure?.dataSpec?.uri?.host ?: mediaUri?.host.orEmpty()
+        val youtubeCdn = host == "googlevideo.com" || host.endsWith(".googlevideo.com")
+        val expiredUrl = youtubeCdn && (status == 403 || status == 404 || status == 410 || status == 416)
         val interruptedConnection = when (error.errorCode) {
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
@@ -464,33 +474,31 @@ class PlaybackService : MediaLibraryService() {
             else -> status != null && (status == 408 || status in 500..599)
         }
         val recovery = PlaybackFailureRecovery.forMusic(
-            retriedMusicSelection == selection, SongPlayer.wantsCurrentAudio(), expiredUrl, interruptedConnection,
+            musicSourceRefreshes, retriedPreparedMusic, SongPlayer.wantsCurrentAudio(), expiredUrl, interruptedConnection,
         )
         val position = SongPlayer.positionForStreamRecovery(songUrl)
-        if (expiredUrl) {
-            // Media3 may be reporting a redirected request. Evict the exact
-            // URL that was installed in the player when it is still known.
-            val url = SongPlayer.exoPlayer?.currentMediaItem?.localConfiguration?.uri?.toString()
-                ?: httpFailure?.dataSpec?.uri?.toString()
-            if (url == null || !SongPlayer.invalidateRejectedMusicUrl(songUrl, url, applicationContext)) {
-                SongPlayer.invalidateResolvedStream(songUrl, preserveMedia = true)
-            }
-        }
+        val videoId = if (expiredUrl) (mediaUri ?: httpFailure?.dataSpec?.uri)?.toString()?.let {
+            SongPlayer.invalidateRejectedMusicUrl(songUrl, it, applicationContext)
+        } else null
         when (recovery) {
             PlaybackFailureRecovery.RESOLVE_SOURCE -> {
-                retriedMusicSelection = selection
+                musicSourceRefreshes++
                 if (position > 0) SongPlayer.setRestorePoint(songUrl, position)
-                SongPlayer.playSong(songUrl, applicationContext, songId.takeIf { it != 0 }?.let { "song/$it" }, isRecovery = true)
+                SongPlayer.playSong(
+                    songUrl, applicationContext, songId.takeIf { it != 0 }?.let { "song/$it" },
+                    isRecovery = true, recoveryVideoId = videoId,
+                )
                 return
             }
             PlaybackFailureRecovery.RETRY_PREPARED_AUDIO -> {
-                retriedMusicSelection = selection
+                retriedPreparedMusic = true
                 if (SongPlayer.retryPreparedAudio(songUrl, position)) return
             }
             PlaybackFailureRecovery.KEEP_SELECTED -> Unit
         }
         if (position > 0) SongPlayer.setRestorePoint(songUrl, position)
-        SongPlayer.finishFailedPlayback(songUrl, "Se interrumpió el audio. Pulsa Reproducir para reintentar.")
+        SongPlayer.finishFailedPlayback(songUrl,
+            if (SongPlayer.wantsCurrentAudio()) "Se interrumpió la conexión con la fuente de audio." else null)
     }
 
     override fun onCreate() {
