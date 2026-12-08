@@ -322,6 +322,12 @@ object YTPlayerUtils {
 
     internal fun rejectPlaybackUrl(url: String) {
         rejectedMediaUrls.put(url, Unit)
+        // A fresh player response can otherwise inherit the expired NewPipe URLs.
+        // Leave the extraction work for the rest of the queue intact.
+        videoByMediaUrl.get(url)?.let { videoId ->
+            extractionCache.remove(extractionKey(videoId, audioOnly = true))
+            extractionCache.remove(extractionKey(videoId, audioOnly = false))
+        }
     }
 
     private fun wasRejected(url: String): Boolean = rejectedMediaUrls.get(url) != null
