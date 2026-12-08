@@ -372,7 +372,6 @@ object YTPlayerUtils {
         isUploadedTrack: Boolean,
         poToken: PoTokenResult?,
         skipValidation: Boolean,
-        prioritizeMusicStartup: Boolean,
         checkedMediaUrls: HashMap<String, Boolean>,
     ): ResolvedClientAudio? {
         // 1. Find target format and itag using InnerTube response (which has audioTrack metadata for language selection)
@@ -565,7 +564,7 @@ object YTPlayerUtils {
             Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
         }
         val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
-        if (prioritizeMusicStartup && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
+        if (!skipValidation && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
             !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
             return null
         }
@@ -908,7 +907,7 @@ object YTPlayerUtils {
                     videoId, client, currentClient, streamPlayerResponse, audioQuality,
                     connectivityManager, wasOriginallyAgeRestricted, fastAnonymousMusic,
                     warmStreams, isUploadedTrack, poToken, skipValidation,
-                    prioritizeMusicStartup, checkedMediaUrls,
+                    checkedMediaUrls,
                 ) ?: continue
                 format = selected.format
                 val activeUrl = selected.url
