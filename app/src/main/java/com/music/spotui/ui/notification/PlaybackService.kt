@@ -48,7 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -263,10 +263,9 @@ class PlaybackService : MediaLibraryService() {
     private data class BrowseTrack(val queue: List<SongsModel>, val index: Int) {
         val song get() = queue[index]
     }
-    private val trackById = java.util.concurrent.ConcurrentHashMap<String, BrowseTrack>()
-    private val folderById = java.util.concurrent.ConcurrentHashMap<String, MediaItem>()
-    private val podcastById = java.util.concurrent.ConcurrentHashMap<String, com.music.spotui.data.entity.PodcastModel>()
-    private val searchCache = java.util.concurrent.ConcurrentHashMap<String, List<MediaItem>>()
+    private val trackById = android.util.LruCache<String, BrowseTrack>(6_000)
+    private val folderById = android.util.LruCache<String, MediaItem>(1_500)
+    private val searchCache = android.util.LruCache<String, List<MediaItem>>(12)
     private var webPlayer: WebMediaPlayer? = null
     private var showingWeb = false
 
@@ -875,6 +874,24 @@ class PlaybackService : MediaLibraryService() {
             SongPlayer.play()
         }
 
+        // The library callback already installs this queue in SongPlayer. Media3
+        // echoes its metadata-only result back into the Player after the callback.
+        // Keep those catalogue items out of ExoPlayer's actual one-stream timeline.
+        private fun isCatalogQueue(items: List<MediaItem>): Boolean =
+            items.isNotEmpty() && items.all { it.localConfiguration == null && it.mediaId.startsWith("song/") }
+
+        override fun setMediaItems(mediaItems: MutableList<MediaItem>) {
+            if (!isCatalogQueue(mediaItems)) super.setMediaItems(mediaItems)
+        }
+
+        override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) {
+            if (!isCatalogQueue(mediaItems)) super.setMediaItems(mediaItems, resetPosition)
+        }
+
+        override fun setMediaItems(mediaItems: MutableList<MediaItem>, startIndex: Int, startPositionMs: Long) {
+            if (!isCatalogQueue(mediaItems)) super.setMediaItems(mediaItems, startIndex, startPositionMs)
+        }
+
         // MediaSession/Android Auto seeks use the same pending-seek path as the UI.
         // Forwarding a seek to a stale ExoPlayer item would otherwise lose it.
         override fun seekTo(positionMs: Long) {
@@ -899,7 +916,7 @@ class PlaybackService : MediaLibraryService() {
 
     // ── Carátula del "reproduciendo ahora" (Android Auto) ─────────────────
 
-    private var artworkRefreshJob: kotlinx.coroutines.Job? = null
+    private var lastArtworkKey: Pair<Int, String>? = null
 
     /** Canción que la app considera actual, resuelta sin depender de nombres de campos extra. */
     private fun currentSong(): SongsModel? {
@@ -914,9 +931,9 @@ class PlaybackService : MediaLibraryService() {
         if (base.title.isNullOrBlank()) builder.setTitle(song.title)
         if (base.artist.isNullOrBlank()) builder.setArtist(song.singer)
         if (base.albumTitle.isNullOrBlank()) builder.setAlbumTitle(song.album)
-        com.music.spotui.util.ArtworkHelper.attachArtwork(
-            builder, applicationContext, song.coverUri, song.id.toString(), song.url
-        )
+        if (base.artworkUri == null) {
+            builder.setArtworkUri(com.music.spotui.util.ArtworkContentProvider.browseArtworkUri(applicationContext, song.coverUri))
+        }
         PlaybackArtwork.get(song.id.toString())?.let {
             builder.setArtworkData(it, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
         }
@@ -928,32 +945,14 @@ class PlaybackService : MediaLibraryService() {
         activeForwardingPlayer?.dispatchMetadataRefresh()
     }
 
-    /**
-     * Precarga la carátula de la canción actual (y las 2 siguientes) y la republica en
-     * cuanto está lista. Además reenvía los metadatos 3 veces en los primeros segundos:
-     * Android Auto a veces descarta la primera actualización si llega mientras cambia de pista.
-     */
+    /** Publish immediately from metadata, then once more when the real artwork is ready. */
     private fun ensureCurrentArtwork() {
-        val song = currentSong() ?: return
-        val songId = song.id
-        val queue = currentSongState.queue.value
-        val idx = queue.indexOfFirst { it.id == songId }
-        val targets = buildList {
-            add(song)
-            if (idx >= 0) for (i in 1..2) queue.getOrNull(idx + i)?.let { add(it) }
-        }
-        targets.forEach { s ->
-            PlaybackArtwork.ensure(applicationContext, s.id.toString(), s.coverUri) {
-                if (s.id == songId && currentSong()?.id == songId) refreshNowPlayingArtwork()
-            }
-        }
-        artworkRefreshJob?.cancel()
-        artworkRefreshJob = serviceScope.launch {
-            for (d in longArrayOf(800, 2000, 4000)) {
-                kotlinx.coroutines.delay(d)
-                if (currentSong()?.id != songId) return@launch
-                refreshNowPlayingArtwork()
-            }
+        val song = currentSong() ?: run { lastArtworkKey = null; return }
+        val key = song.id to song.coverUri
+        if (lastArtworkKey == key) return
+        lastArtworkKey = key
+        PlaybackArtwork.ensure(applicationContext, song.id.toString(), song.coverUri) {
+            if (lastArtworkKey == key) refreshNowPlayingArtwork()
         }
     }
 
@@ -1132,7 +1131,14 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> {
             val logoUri = "android.resource://${packageName}/${R.drawable.logo}"
-            return Futures.immediateFuture(LibraryResult.ofItem(folder(ROOT, getString(R.string.app_name), logoUri), params))
+            val extras = Bundle(params?.extras ?: Bundle.EMPTY).apply {
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
+            }
+            val resultParams = LibraryParams.Builder().setExtras(extras)
+                .setRecent(params?.isRecent == true).setOffline(params?.isOffline == true)
+                .setSuggested(params?.isSuggested == true).build()
+            return Futures.immediateFuture(LibraryResult.ofItem(folder(ROOT, getString(R.string.app_name), logoUri), resultParams))
         }
 
         override fun onGetChildren(
@@ -1160,8 +1166,8 @@ class PlaybackService : MediaLibraryService() {
             browser: MediaSession.ControllerInfo,
             mediaId: String,
         ): ListenableFuture<LibraryResult<MediaItem>> = Futures.immediateFuture(
-            trackById[mediaId]?.let { LibraryResult.ofItem(playable(it.song, mediaId), null) }
-                ?: folderById[mediaId]?.let { LibraryResult.ofItem(it, null) }
+            trackById.get(mediaId)?.let { LibraryResult.ofItem(playable(it.song, mediaId), null) }
+                ?: folderById.get(mediaId)?.let { LibraryResult.ofItem(it, null) }
                 ?: LibraryResult.ofError(androidx.media3.session.SessionError.ERROR_BAD_VALUE),
         )
 
@@ -1176,7 +1182,7 @@ class PlaybackService : MediaLibraryService() {
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             val requested = mediaItems.getOrNull(startIndex) ?: mediaItems.firstOrNull()
-            val selection = requested?.let { trackById[it.mediaId] }
+            val selection = requested?.let { trackById.get(it.mediaId) }
             val resolvedQueue: List<MediaItem>
             val resolvedIndex: Int
             if (selection != null) {
@@ -1254,7 +1260,7 @@ class PlaybackService : MediaLibraryService() {
             if (query.isNotBlank()) {
                 try {
                     val songs = lastSuccess(repository.searchSongs(query)).orEmpty()
-                    searchCache[query] = registerTracks("search/$query", songs)
+                    searchCache.put(query, registerTracks("search/$query", songs))
                     session.notifySearchResultChanged(browser, query, songs.size, params)
                 } catch (e: Exception) {
                     android.util.Log.e("PlaybackService", "Error in onSearch for query: $query", e)
@@ -1271,7 +1277,7 @@ class PlaybackService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
-            val all = searchCache[query].orEmpty()
+            val all = searchCache.get(query).orEmpty()
             val from = page.toLong().coerceAtLeast(0) * pageSize.coerceAtLeast(1)
             val items = if (page < 0 || pageSize <= 0 || from >= all.size) {
                 emptyList()
@@ -1290,9 +1296,10 @@ class PlaybackService : MediaLibraryService() {
             when {
                 // Four tabs maximum is widely supported by Android Auto.
                 parentId == ROOT -> listOf(
-                    folder(NODE_HOME, "Inicio"),
-                    folder(NODE_PLAYLISTS, "Listas"),
-                    folder(NODE_PODCASTS, "Pódcasts", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
+                    folder(NODE_HOME, "Inicio", icon = R.drawable.ic_home_filled),
+                    folder(NODE_PLAYLISTS, "Tus listas", icon = R.drawable.collection_sort_track),
+                    folder(NODE_PODCASTS, "Tus pódcasts", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS,
+                        icon = R.drawable.ic_auto_podcast),
                     folder(NODE_LIBRARY, "Biblioteca")
                 )
 
@@ -1346,29 +1353,28 @@ class PlaybackService : MediaLibraryService() {
                         .getSubscribedPodcasts(applicationContext)
                         .filter { it.id.isNotBlank() && !it.id.startsWith("itunes:") }
                         .map { show ->
-                            val safeId = android.net.Uri.encode(show.id)
-                            podcastById[safeId] = show
                             folder(
-                                "podcast/$safeId",
+                                "podcast/${android.net.Uri.encode(show.id)}",
                                 show.name,
-                                show.coverUri,
-                                mediaType = MediaMetadata.MEDIA_TYPE_PODCAST
+                                PodcastCover.preferredShowUri(applicationContext, show.id, show.coverUri),
+                                mediaType = MediaMetadata.MEDIA_TYPE_PODCAST,
+                                subtitle = show.publisher,
                             )
                         }
 
                 parentId.startsWith("podcast/") -> {
                     val id = parentId.removePrefix("podcast/")
-                    val show = podcastById[id] ?: com.music.spotui.data.preferences.SubscribedPodcastPref
+                    val show = com.music.spotui.data.preferences.SubscribedPodcastPref
                         .getSubscribedPodcasts(applicationContext)
                         .firstOrNull { it.id == android.net.Uri.decode(id) }
                     if (show == null) emptyList()
                     else {
                         // Return the first YouTube page quickly. Do not wait for all
                         // podcast continuations while the driver is browsing.
-                        val episodes = kotlinx.coroutines.withTimeoutOrNull(7_000L) {
+                        val episodes = kotlinx.coroutines.withTimeoutOrNull(7_500L) {
                             com.music.spotui.providers.PodcastProvider
                                 .getShowEpisodesFlow(show.id, show.name)
-                                .first()
+                                .firstOrNull { it.isNotEmpty() }
                         }.orEmpty()
                         registerTracks(parentId, episodes)
                     }
@@ -1388,7 +1394,7 @@ class PlaybackService : MediaLibraryService() {
 
                 parentId == NODE_PINNED -> {
                     val pinned = com.music.spotui.data.preferences.PinnedLibraryPref.get(applicationContext)
-                    libraryEntries().filter { it.spotifyId in pinned && !it.isPodcast }.map { entry ->
+                    libraryEntries { it.spotifyId in pinned }.filter { it.spotifyId in pinned && !it.isPodcast }.map { entry ->
                         val mediaId = when {
                             entry.isPlaylist -> "playlist/${entry.spotifyId}"
                             else -> "album/${android.net.Uri.encode(entry.name)}/${android.net.Uri.encode(entry.artists)}"
@@ -1398,24 +1404,24 @@ class PlaybackService : MediaLibraryService() {
                 }
 
                 parentId == NODE_PLAYLISTS ->
-                    libraryEntries().filter {
-                        it.isPlaylist && it.spotifyId != Api.LIKED_SONGS_ID && it.spotifyId != Api.DOWNLOADS_ID
-                    }.map {
+                    libraryEntries(::isBrowsePlaylist).filter(::isBrowsePlaylist).map {
                         folder(
                             "playlist/${it.spotifyId}",
                             it.name,
                             it.coverUri,
-                            mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS
+                            mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST,
+                            subtitle = it.subtitle,
                         )
                     }
 
                 parentId == NODE_ALBUMS ->
-                    libraryEntries().filter { !it.isPlaylist && !it.isPodcast }.map {
+                    libraryEntries { !it.isPlaylist && !it.isPodcast }.filter { !it.isPlaylist && !it.isPodcast }.map {
                         folder(
                             "album/${android.net.Uri.encode(it.name)}/${android.net.Uri.encode(it.artists)}",
                             it.name,
                             it.coverUri,
-                            mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ALBUMS
+                            mediaType = MediaMetadata.MEDIA_TYPE_ALBUM,
+                            subtitle = it.artists,
                         )
                     }
 
@@ -1475,74 +1481,33 @@ class PlaybackService : MediaLibraryService() {
         emptyList()
     }
 
-    private suspend fun libraryEntries(): List<com.music.spotui.data.entity.LibraryEntry> {
-        // The first emission may be an empty catalog or contain only local lists.
-        // Accept the refreshed catalog as well, retaining the cached one on timeout.
-        var remote = emptyList<com.music.spotui.data.entity.LibraryEntry>()
-        kotlinx.coroutines.withTimeoutOrNull(5_000L) {
-            // The legacy Auto browser can block Main until this callback returns.
-            repository.provideLibrary(waitForAudioStartup = false).collect { response ->
-                if (response is Response.Success) remote = response.data
-            }
-        }
-        val local = com.music.spotui.data.preferences.LocalPlaylistPref.getLocalPlaylists(applicationContext)
-        val removed = com.music.spotui.data.api.LibraryCatalogCache.removedPlaylistIds(applicationContext)
-        val localPlaylists = local.filterNot { it.syncedSpotifyId in removed }.map { pl ->
-            com.music.spotui.data.entity.LibraryEntry(
-                spotifyId = pl.id,
-                name = pl.name,
-                subtitle = "Local Playlist • ${pl.songs.size} song" + (if (pl.songs.size == 1) "" else "s"),
-                coverUri = pl.coverUri,
-                isPlaylist = true,
-                isLocal = true,
-            )
-        }
-        val offlineCollections = com.music.spotui.data.preferences.OfflineCollectionsPref.getOfflineCollections(applicationContext).map { col ->
-            com.music.spotui.data.entity.LibraryEntry(
-                spotifyId = col.id,
-                name = col.name,
-                subtitle = if (col.isPlaylist) "Playlist • Available offline" else "Album • ${col.artists} • Available offline",
-                coverUri = col.coverUri,
-                isPlaylist = col.isPlaylist,
-                artists = col.artists,
-            )
-        }
-        val mirroredIds = local.map { it.spotifyPlaylistId }.filter { it.isNotBlank() }.toSet()
-        val merged = localPlaylists + (remote + offlineCollections).filterNot {
-            it.spotifyId in mirroredIds || (it.isPlaylist && (
-                it.spotifyId in removed ||
-                    com.music.spotui.data.preferences.LocalPlaylistPref.isArchivedSpotifyPlaylist(applicationContext, it.spotifyId)
-                ))
-        }
-        return merged.distinctBy { entry ->
-            val cleanId = entry.spotifyId.removePrefix("playlist/").removePrefix("album/").trim()
-            if (cleanId.isNotBlank()) cleanId else entry.name.trim().lowercase()
-        }
-    }
+    private fun isBrowsePlaylist(entry: com.music.spotui.data.entity.LibraryEntry): Boolean =
+        entry.isPlaylist && entry.spotifyId != Api.LIKED_SONGS_ID && entry.spotifyId != Api.DOWNLOADS_ID
 
-    /** Runs a paged/cached response flow to completion and keeps the final data. */
-    private suspend fun <T> lastSuccess(flow: Flow<Response<T>>): T? = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        var result: T? = null
-        try {
-            // Android Auto requires quick responses to avoid infinite loading screens.
-            // An 8000ms timeout ensures we never hang the media browser thread.
-            kotlinx.coroutines.withTimeoutOrNull(8000) {
-                flow.collect { response ->
-                    if (response is Response.Success) {
-                        result = response.data
-                        // Found a success emission (cached or fresh). Cancel immediately to return fast.
-                        throw kotlinx.coroutines.CancellationException("Success received")
-                    } else if (response is Response.Error) {
-                        throw kotlinx.coroutines.CancellationException("Error received")
+    private suspend fun libraryEntries(
+        ready: (com.music.spotui.data.entity.LibraryEntry) -> Boolean,
+    ): List<com.music.spotui.data.entity.LibraryEntry> =
+        lastSuccess(repository.provideLibrary(waitForAudioStartup = false)) { it.any(ready) }.orEmpty()
+
+    /** Return a useful cached emission immediately, or wait briefly for live data. */
+    private suspend fun <T> lastSuccess(
+        flow: Flow<Response<T>>,
+        useful: (T) -> Boolean = { (it as? Collection<*>)?.isNotEmpty() != false },
+    ): T? {
+        var latest: T? = null
+        kotlinx.coroutines.withTimeoutOrNull(6_500L) {
+            flow.firstOrNull { response ->
+                when (response) {
+                    is Response.Success -> {
+                        latest = response.data
+                        useful(response.data)
                     }
+                    is Response.Error -> true
+                    else -> false
                 }
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            // Expected cancellation to stop collecting
-        } catch (e: Exception) {
-            android.util.Log.e("PlaybackService", "Error in lastSuccess flow collection", e)
         }
-        result
+        return latest
     }
 
     private fun registerTracks(parentId: String, songs: List<SongsModel>): List<MediaItem> {
@@ -1550,10 +1515,7 @@ class PlaybackService : MediaLibraryService() {
             // The same track can appear in a playlist, downloads and search.
             // Keep each browse result attached to its own queue.
             val id = "browse/${android.net.Uri.encode(parentId)}/$index/${song.id}"
-            trackById[id] = BrowseTrack(songs, index)
-            if (index < 36) {
-                com.music.spotui.util.ArtworkHelper.ensureDownloadedCover(applicationContext, song)
-            }
+            trackById.put(id, BrowseTrack(songs, index))
             playable(song, id)
         }
     }
@@ -1562,10 +1524,13 @@ class PlaybackService : MediaLibraryService() {
         id: String,
         title: String,
         coverUri: String = "",
-        mediaType: Int = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED
+        mediaType: Int = MediaMetadata.MEDIA_TYPE_FOLDER_MIXED,
+        subtitle: String = "",
+        icon: Int = R.drawable.ic_library_big,
     ): MediaItem {
         val builder = MediaMetadata.Builder()
             .setTitle(title)
+            .setSubtitle(subtitle.takeIf { it.isNotBlank() })
             .setIsBrowsable(true)
             .setIsPlayable(false)
             .setMediaType(mediaType)
@@ -1582,18 +1547,12 @@ class PlaybackService : MediaLibraryService() {
             )
         }
         builder.setExtras(styles)
-        if (coverUri.startsWith("android.resource://")) {
-            builder.setArtworkUri(android.net.Uri.parse(coverUri))
-        } else if (coverUri.isNotBlank()) {
-            com.music.spotui.util.ArtworkHelper.ensureDownloadedCover(this, id, coverUri)
-            com.music.spotui.util.ArtworkHelper.attachArtwork(
-                builder, this, coverUri, id.removePrefix("song/").removePrefix("playlist/").removePrefix("album/").removePrefix("artist/")
-            )
-        }
+        builder.setArtworkUri(com.music.spotui.util.ArtworkContentProvider.browseArtworkUri(applicationContext, coverUri)
+            ?: android.net.Uri.parse("android.resource://$packageName/$icon"))
         return MediaItem.Builder()
             .setMediaId(id)
             .setMediaMetadata(builder.build())
-            .build().also { folderById[id] = it }
+            .build().also { folderById.put(id, it) }
     }
 
     private fun playable(song: SongsModel, mediaId: String = "song/${song.id}"): MediaItem {
@@ -1608,12 +1567,7 @@ class PlaybackService : MediaLibraryService() {
                     MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE
                 else MediaMetadata.MEDIA_TYPE_MUSIC
             )
-        com.music.spotui.util.ArtworkHelper.attachArtwork(
-            builder, this, song.coverUri, song.id.toString(), song.url
-        )
-        PlaybackArtwork.get(song.id.toString())?.let {
-            builder.setArtworkData(it, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
-        }
+        builder.setArtworkUri(com.music.spotui.util.ArtworkContentProvider.browseArtworkUri(applicationContext, song.coverUri))
         return MediaItem.Builder()
             .setMediaId(mediaId)
             .setMediaMetadata(builder.build())
@@ -1624,7 +1578,7 @@ class PlaybackService : MediaLibraryService() {
         val f = SettableFuture.create<T>()
         // Android Auto calls its legacy browser synchronously on the service's
         // main thread. Keeping browse/database/network work off Main is essential.
-        carBrowseScope.launch {
+        val job = carBrowseScope.launch {
             try {
                 f.set(block())
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1634,6 +1588,8 @@ class PlaybackService : MediaLibraryService() {
                 f.setException(e)
             }
         }
+        job.invokeOnCompletion { if (!f.isDone) f.cancel(false) }
+        f.addListener({ if (f.isCancelled) job.cancel() }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
         return f
     }
 
@@ -1687,7 +1643,7 @@ class PlaybackService : MediaLibraryService() {
         // Search results and decoded artwork can be rebuilt; active song/player
         // and its queue must never be evicted when another app needs RAM.
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-            searchCache.clear()
+            searchCache.evictAll()
             PlaybackArtwork.releaseMemoryCache()
         }
         super.onTrimMemory(level)
@@ -1771,7 +1727,6 @@ class PlaybackService : MediaLibraryService() {
         android.util.Log.w("SpotidroidTransition", "PlaybackService onDestroy, " +
             "state=${SongPlayer.exoPlayer?.playbackState} " +
             "isPlaying=${SongPlayer.isPlaying()} crossfade=${SongPlayer.isCrossfadeActive()}")
-        artworkRefreshJob?.cancel()
         notificationRefreshJob?.cancel()
         taskRemovalCheckJob?.cancel()
         if (ownsPlaybackForeground) {
@@ -1790,9 +1745,9 @@ class PlaybackService : MediaLibraryService() {
         SpotifyWebPlayer.onStateChanged = null
         webPlayer?.release()
         webPlayer = null
-        searchCache.clear()
-        folderById.clear()
-        podcastById.clear()
+        searchCache.evictAll()
+        trackById.evictAll()
+        folderById.evictAll()
         mediaSession?.release()
         mediaSession = null
         SongPlayer.release() // release AudioTrack, decoders and timers on service stop

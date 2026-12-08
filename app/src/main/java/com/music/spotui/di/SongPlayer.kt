@@ -1219,14 +1219,14 @@ object SongPlayer {
             .setTitle(metaTitle)
             .setArtist(metaArtist)
         val ctx = appCtx ?: com.music.spotui.MyApplication.instance
-        // Podcast streams cannot be downloaded via the music downloads table.
-        // Looking up every downloaded entry for a signed podcast CDN URL can
-        // block preparation without producing a matching entry.
-        com.music.spotui.util.ArtworkHelper.attachArtwork(
-            metadataBuilder, ctx, metaCover, currentMediaId,
-            streamUrl.takeIf { it.startsWith("file:") || it.startsWith("content:") || it.startsWith("/") },
-            allowBlockingLookup = false,
-        )
+        val localSource = streamUrl.startsWith("file:") || streamUrl.startsWith("content:") || streamUrl.startsWith("/")
+        if (localSource) {
+            com.music.spotui.util.ArtworkHelper.attachArtwork(
+                metadataBuilder, ctx, metaCover, currentMediaId, streamUrl, allowBlockingLookup = false,
+            )
+        } else {
+            metadataBuilder.setArtworkUri(com.music.spotui.util.ArtworkContentProvider.browseArtworkUri(ctx, metaCover))
+        }
         val metadata = metadataBuilder.build()
         val query = songQuery.ifBlank { currentRequest }
         val spotifyId = (trackIdRegistry[query] ?: spotifyTrackIdForPlayback(query))
@@ -1424,25 +1424,23 @@ object SongPlayer {
         }
     }
 
-    /** Browsing a list must not replace the active queue's preload window. */
+    /** A settled screen may warm one row independently of the active queue. */
     fun prefetchVisible(songs: List<String>, context: Context) {
-        val activeQueue = currentRequest.isNotBlank() && boundState?.queue?.value?.isNotEmpty() == true
-        if (activeQueue) refreshQueuePreload(context)
-        val nextVisible = if (activeQueue &&
-            com.music.spotui.data.preferences.getPreloadSongCount(context) > 0) {
+        if (!com.music.spotui.ui.notification.ManualPlaybackRun.visible) return
+        val nextVisible = if (com.music.spotui.data.preferences.getPreloadSongCount(context) > 0) {
             songs.firstOrNull { it.isNotBlank() && it != currentRequest && it !in prefetchTargets }
         } else null
-        val oldVisible = visiblePreloadTarget
-        visiblePreloadTarget = nextVisible
-        if (oldVisible != null && oldVisible != nextVisible &&
-            oldVisible != currentRequest && oldVisible !in prefetchTargets) {
-            prefetchJobs[oldVisible]?.cancel()
+        if (nextVisible != visiblePreloadTarget) {
+            releaseVisiblePreload()
+            visiblePreloadTarget = nextVisible
         }
-        // Keep queue jobs and prefetch only one additional row. A subsequent tap
-        // joins the same SharedWork or reuses the already validated stream.
-        if (activeQueue) {
-            nextVisible?.let { prefetchInternal(it, context, listed = false) }
-        } else prefetchList(songs, context, count = 3)
+        nextVisible?.let { prefetchInternal(it, context, listed = false) }
+    }
+
+    fun releaseVisiblePreload() {
+        val oldVisible = visiblePreloadTarget ?: return
+        visiblePreloadTarget = null
+        if (oldVisible != currentRequest && oldVisible !in prefetchTargets) prefetchJobs[oldVisible]?.cancel()
     }
 
 
@@ -1460,9 +1458,7 @@ object SongPlayer {
 
     private fun cacheDataSourceFactory(context: Context): androidx.media3.datasource.cache.CacheDataSource.Factory {
         val http = androidx.media3.datasource.DefaultHttpDataSource.Factory()
-            .setUserAgent(
-                "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)",
-            )
+            .setUserAgent(com.metrolist.music.utils.YTPlayerUtils.PLAYBACK_USER_AGENT)
             .setAllowCrossProtocolRedirects(true)
         val upstream = androidx.media3.datasource.DefaultDataSource.Factory(context, http)
         return androidx.media3.datasource.cache.CacheDataSource.Factory()
@@ -4900,8 +4896,10 @@ object SongPlayer {
         releaseWakeLock("spotui:crossfade")
     }
 
-    private data class WatchPosition(val playing: Boolean, val duration: Long,
-        val position: Long, val ended: Boolean)
+    private data class WatchPosition(
+        val isPlaying: Boolean, val playWhenReady: Boolean, val duration: Long,
+        val position: Long, val playbackState: Int,
+    )
 
     private var posSaveTick = 0
     @Volatile private var lastAutoAdvanceMs = 0L
@@ -4936,17 +4934,19 @@ object SongPlayer {
                 val playerSnapshot = withContext(Dispatchers.Main) {
                     if (webPlaybackActive()) ListeningRecorder.sample(ctx, SpotifyWebPlayer.isPlaying, SpotifyWebPlayer.durationMs)
                     else ListeningRecorder.sample(ctx, !playbackResolving && player?.isPlaying == true, player?.duration ?: 0L)
-                    player?.let { Triple(it.isPlaying, it.duration, it.currentPosition) }
+                    player?.let {
+                        WatchPosition(it.isPlaying, it.playWhenReady, it.duration, it.currentPosition, it.playbackState)
+                    }
                 }
                 if (playerSnapshot != null) {
-                    cachedDurationMs = playerSnapshot.second
-                    cachedPositionMs = playerSnapshot.third
+                    cachedDurationMs = playerSnapshot.duration
+                    cachedPositionMs = playerSnapshot.position
                     if (!playbackResolving && !webPlaybackActive() && loadedQuery == currentRequest &&
-                        playerSnapshot.first && playerSnapshot.third > 0L) {
+                        playerSnapshot.isPlaying && playerSnapshot.position > 0L) {
                         stablePositionQuery = loadedQuery
-                        stablePositionMs = playerSnapshot.third
+                        stablePositionMs = playerSnapshot.position
                     }
-                    if (++posSaveTick % 5 == 0 && playerSnapshot.first && !webPlaybackActive()) {
+                    if (++posSaveTick % 5 == 0 && playerSnapshot.isPlaying && !webPlaybackActive()) {
                         if (cachedPositionMs > 0) com.music.spotui.data.preferences.saveLastPosition(ctx, cachedPositionMs)
                     }
                 }
@@ -4963,10 +4963,10 @@ object SongPlayer {
                         val episode = state.queue.value.firstOrNull { it.url == url }
                         if (episode != null) {
                             val web = url.startsWith("episode:") && webPlaybackActive()
-                            val position = if (web) SpotifyWebPlayer.positionMs else playerSnapshot?.third ?: 0L
-                            val duration = if (web) SpotifyWebPlayer.durationMs else playerSnapshot?.second ?: 0L
+                            val position = if (web) SpotifyWebPlayer.positionMs else playerSnapshot?.position ?: 0L
+                            val duration = if (web) SpotifyWebPlayer.durationMs else playerSnapshot?.duration ?: 0L
                             com.music.spotui.data.preferences.PodcastResumeStore.record(
-                                ctx, episode, position, duration, if (web) SpotifyWebPlayer.isPlaying else playerSnapshot?.first == true
+                                ctx, episode, position, duration, if (web) SpotifyWebPlayer.isPlaying else playerSnapshot?.isPlaying == true
                             )
                         }
                     }
@@ -4995,13 +4995,11 @@ object SongPlayer {
                 }
                 if (playbackResolving) continue
                 val state = boundState ?: continue
-                val watch = withContext(Dispatchers.Main) {
-                    player?.let { p ->
-                        WatchPosition(p.isPlaying || p.playWhenReady, p.duration,
-                            p.currentPosition, p.playbackState == ExoPlayer.STATE_ENDED)
-                    }
-                } ?: continue
-                val (playing, exoDur, pos, ended) = watch
+                val watch = playerSnapshot ?: continue
+                val playing = watch.isPlaying || watch.playWhenReady
+                val ended = watch.playbackState == ExoPlayer.STATE_ENDED
+                val exoDur = watch.duration
+                val pos = watch.position
                 if (!playing && !ended) continue
                 val preloadNow=android.os.SystemClock.elapsedRealtime()
                 if(playing && preloadNow-lastQueuePreloadAt>30_000 && isNetworkAvailable(ctx)) {
@@ -5038,6 +5036,7 @@ object SongPlayer {
                 val now = System.currentTimeMillis()
 
                 val q = state.queue.value
+                if (q.isEmpty()) continue
                 val curSongId = state.songId.value
                 val cur = state.currentQueueIndex().coerceIn(0, q.size - 1)
 

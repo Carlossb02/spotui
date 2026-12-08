@@ -52,7 +52,7 @@ import java.util.concurrent.TimeUnit
 object YTPlayerUtils {
     private const val logTag = "YTPlayerUtils"
     private const val TAG = "YTPlayerUtils"
-    private const val PLAYBACK_USER_AGENT =
+    internal const val PLAYBACK_USER_AGENT =
         "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
 
     /**
@@ -1161,41 +1161,48 @@ object YTPlayerUtils {
     } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled } catch (_: Exception) { null }
     }
 
-    private val directProbeClient by lazy {
-        httpClient.newBuilder().connectTimeout(500, TimeUnit.MILLISECONDS)
-            .readTimeout(500, TimeUnit.MILLISECONDS).callTimeout(650, TimeUnit.MILLISECONDS).build()
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun playbackRangeStatus(url: String): Int {
+        // Use the same HTTP stack, redirect policy and headers as the audio
+        // player. Reading the entire one-byte response allows the player's
+        // first request to reuse the CDN connection and its TLS handshake.
+        val dataSource = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+            .setUserAgent(PLAYBACK_USER_AGENT)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(500)
+            .setReadTimeoutMs(500)
+            .createDataSource()
+        val request = androidx.media3.datasource.DataSpec.Builder()
+            .setUri(url).setLength(1L).build()
+        return try {
+            dataSource.open(request)
+            if (dataSource.read(ByteArray(1), 0, 1) == 1) dataSource.responseCode else -1
+        } catch (error: androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+            error.responseCode
+        } finally {
+            runCatching { dataSource.close() }
+        }
     }
     /** Only real HTTP success can bypass extraction. Failure retains the complete old route. */
     private fun probeDirectAudio(url: String): Boolean {
         if (wasRejected(url)) return false
         return try {
-            val request = okhttp3.Request.Builder().get().addHeader("Range", "bytes=0-0")
-                .addHeader("User-Agent", PLAYBACK_USER_AGENT)
-                .url(url).build()
-            directProbeClient.newCall(request).execute().use { it.code == 200 || it.code == 206 }
+            playbackRangeStatus(url) in 200..299
         } catch (_: Exception) { false }
     }
 
     internal fun validateStatus(url: String, rejectDenied: Boolean = false): Boolean {
         Timber.tag(logTag).d("Validating stream URL status via GET Range bytes=0-0")
         try {
-            val requestBuilder = okhttp3.Request.Builder()
-                .get()
-                .addHeader("Range", "bytes=0-0")
-                .url(url)
-            if (rejectDenied) {
-                requestBuilder.addHeader("User-Agent", PLAYBACK_USER_AGENT)
+            val code = if (rejectDenied) {
+                playbackRangeStatus(url)
+            } else {
+                val requestBuilder = okhttp3.Request.Builder()
+                    .get().addHeader("Range", "bytes=0-0").url(url)
+                YouTube.cookie?.let { requestBuilder.addHeader("Cookie", it) }
+                quickProbeClient.newCall(requestBuilder.build()).execute().use { it.code }
             }
-
-            YouTube.cookie?.let { cookie ->
-                requestBuilder.addHeader("Cookie", cookie)
-            }
-
-            val client = if (rejectDenied) directProbeClient else quickProbeClient
-            val response = client.newCall(requestBuilder.build()).execute()
-            response.close()
-            val code = response.code
-            val accepted = response.isSuccessful || code == 405 || code == 400 ||
+            val accepted = code in 200..299 || code == 405 || code == 400 ||
                 !rejectDenied && (code == 403 || code == 410)
             Timber.tag(logTag).d("Stream URL validation: code=$code accepted=$accepted")
             return accepted
