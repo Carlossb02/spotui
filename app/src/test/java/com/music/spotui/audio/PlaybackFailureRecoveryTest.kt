@@ -5,26 +5,30 @@ import org.junit.Test
 
 class PlaybackFailureRecoveryTest {
     @Test
-    fun renewsAnExpiredUrlOnlyOnceForTheSameSelection() {
+    fun renewsAnExpiredUrlWithinTheSelectionBudget() {
         assertEquals(PlaybackFailureRecovery.RESOLVE_SOURCE,
-            PlaybackFailureRecovery.forMusic(false, true, true, false))
+            PlaybackFailureRecovery.forMusic(0, false, true, true, false))
+        assertEquals(PlaybackFailureRecovery.RESOLVE_SOURCE,
+            PlaybackFailureRecovery.forMusic(1, true, true, true, false))
         assertEquals(PlaybackFailureRecovery.KEEP_SELECTED,
-            PlaybackFailureRecovery.forMusic(true, true, true, false))
+            PlaybackFailureRecovery.forMusic(2, false, true, true, false))
     }
 
     @Test
     fun aConnectionInterruptionRetriesThePreparedRecordingWithoutResolving() {
         assertEquals(PlaybackFailureRecovery.RETRY_PREPARED_AUDIO,
-            PlaybackFailureRecovery.forMusic(false, true, false, true))
+            PlaybackFailureRecovery.forMusic(0, false, true, false, true))
+        assertEquals(PlaybackFailureRecovery.RESOLVE_SOURCE,
+            PlaybackFailureRecovery.forMusic(0, true, true, false, true))
         assertEquals(PlaybackFailureRecovery.KEEP_SELECTED,
-            PlaybackFailureRecovery.forMusic(true, true, false, true))
+            PlaybackFailureRecovery.forMusic(2, true, true, false, true))
     }
 
     @Test
     fun pausedAndUnrecoverablePlaybackKeepTheCurrentSelection() {
         assertEquals(PlaybackFailureRecovery.KEEP_SELECTED,
-            PlaybackFailureRecovery.forMusic(false, false, true, true))
+            PlaybackFailureRecovery.forMusic(0, false, false, true, true))
         assertEquals(PlaybackFailureRecovery.KEEP_SELECTED,
-            PlaybackFailureRecovery.forMusic(false, true, false, false))
+            PlaybackFailureRecovery.forMusic(0, false, true, false, false))
     }
 }

@@ -5,14 +5,16 @@ internal enum class PlaybackFailureRecovery {
 
     companion object {
         fun forMusic(
-            alreadyRetried: Boolean,
+            refreshedSources: Int,
+            retriedPreparedAudio: Boolean,
             playbackRequested: Boolean,
             expiredUrl: Boolean,
             interruptedConnection: Boolean,
         ): PlaybackFailureRecovery = when {
-            alreadyRetried || !playbackRequested -> KEEP_SELECTED
-            expiredUrl -> RESOLVE_SOURCE
-            interruptedConnection -> RETRY_PREPARED_AUDIO
+            !playbackRequested -> KEEP_SELECTED
+            expiredUrl && refreshedSources < 2 -> RESOLVE_SOURCE
+            !expiredUrl && interruptedConnection && !retriedPreparedAudio -> RETRY_PREPARED_AUDIO
+            !expiredUrl && interruptedConnection && refreshedSources < 2 -> RESOLVE_SOURCE
             else -> KEEP_SELECTED
         }
     }

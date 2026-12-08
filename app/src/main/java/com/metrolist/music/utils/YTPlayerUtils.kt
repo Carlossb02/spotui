@@ -316,9 +316,18 @@ object YTPlayerUtils {
     private val playbackCache = com.music.spotui.util.ExpiringLruCache<PlaybackKey, ReadyPlayback>(16, 60_000L)
     private val playbackWork = com.music.spotui.util.SharedWork<Pair<Long, PlaybackKey>, Result<PlaybackData>>(extractionScope)
     private val rejectedMediaUrls = com.music.spotui.util.ExpiringLruCache<String, Unit>(32, 90_000L)
+    private val videoByMediaUrl = com.music.spotui.util.ExpiringLruCache<String, String>(64, 21_600_000L)
+
+    internal fun videoForPlaybackUrl(url: String): String? = videoByMediaUrl.get(url)
 
     internal fun rejectPlaybackUrl(url: String) {
         rejectedMediaUrls.put(url, Unit)
+        // A fresh player response can otherwise inherit the expired NewPipe URLs.
+        // Leave the extraction work for the rest of the queue intact.
+        videoByMediaUrl.get(url)?.let { videoId ->
+            extractionCache.remove(extractionKey(videoId, audioOnly = true))
+            extractionCache.remove(extractionKey(videoId, audioOnly = false))
+        }
     }
 
     private fun wasRejected(url: String): Boolean = rejectedMediaUrls.get(url) != null
@@ -339,7 +348,12 @@ object YTPlayerUtils {
             cached()?.let { return@await Result.success(it) }
             playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality, connectivityManager, skipValidation,
                 prioritizeMusicStartup)
+                .mapCatching { data ->
+                    check(!wasRejected(data.streamUrl)) { "Audio URL rejected by the player" }
+                    data
+                }
                 .onSuccess { data ->
+                    videoByMediaUrl.put(data.streamUrl, videoId)
                     val ttl = minOf(60_000L, (data.streamExpiresInSeconds.toLong() - 90L).coerceAtLeast(0L) * 1000L)
                     if (ttl > 0 && data.videoDetails?.videoId == videoId) synchronized(extractionGeneration) {
                         if (epoch == extractionGeneration.get()) playbackCache.put(key,
@@ -404,7 +418,10 @@ object YTPlayerUtils {
         val selectedDirectUrl = if (directEligible && fastAnonymousMusic) {
             // A completed extraction is not necessarily a playable URL.
             // Give the exact audio format a bounded, independent check.
-            withTimeoutOrNull(700L) { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
+            val probe = extractionScope.async { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
+            try {
+                withTimeoutOrNull(700L) { probe.await() }
+            } finally { probe.cancel() }
         } else if (directEligible && !warmStreams.isCompleted) {
             val probe = extractionScope.async { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
             try {
@@ -564,7 +581,7 @@ object YTPlayerUtils {
             Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
         }
         val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
-        if (!skipValidation && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
+        if (wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
             !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
             return null
         }
@@ -669,8 +686,16 @@ object YTPlayerUtils {
         AudioStartupTrace.event("youtube_start") { "video=$videoId" }
         val audioOnly = prioritizeMusicStartup && YouTube.cookie == null && !AudioStartupTrace.referenceResolver
         val warmStreams = extractionScope.async {
-            val audio = if (audioOnly) extractedStreams(videoId, audioOnly = true) else emptyList()
-            audio.ifEmpty { extractedStreams(videoId) }
+            suspend fun extract(onlyAudio: Boolean): List<Pair<Int, String>> = try {
+                extractedStreams(videoId, audioOnly = onlyAudio)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Timber.tag(TAG).w(failure, "Auxiliary extraction failed for %s", videoId)
+                emptyList()
+            }
+            val audio = if (audioOnly) extract(true) else emptyList()
+            audio.ifEmpty { extract(false) }
         }
         // The first anonymous client sends neither signatureTimestamp nor PoToken in InnerTube.
         // Fetch its identical request during authentication; consume it only at its original turn.
@@ -946,7 +971,8 @@ object YTPlayerUtils {
                     break
                 }
 
-                if (skipValidation || directVerified || checkMusicMedia || validateStatus(activeUrl)) {
+                if (skipValidation || directVerified || checkMusicMedia ||
+                    checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl) }) {
                     // working stream found
                     Timber.tag(logTag).d("Stream validated successfully with client: ${currentClient.clientName}")
                     // Log for release builds
