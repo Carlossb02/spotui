@@ -1,8 +1,12 @@
 package com.music.spotui
 
 import android.content.ComponentName
+import android.app.Notification
+import android.app.NotificationManager
 import android.graphics.Bitmap
 import android.media.browse.MediaBrowser
+import android.media.MediaMetadata
+import android.media.session.MediaController
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -13,6 +17,8 @@ import com.music.spotui.data.preferences.SubscribedPodcastPref
 import com.music.spotui.ui.notification.ManualPlaybackRun
 import com.music.spotui.ui.notification.PlaybackService
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -31,14 +37,22 @@ class CarLibraryInstrumentedTest {
         val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
         cover.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
         bitmap.recycle()
+        val audio = File(context.cacheDir, "car_fixture.wav")
+        val pcmSize = 16000 * 2 * 15
+        audio.writeBytes(ByteBuffer.allocate(44 + pcmSize).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray()).putInt(36 + pcmSize).put("WAVEfmt ".toByteArray())
+            putInt(16).putShort(1).putShort(1).putInt(16000).putInt(32000).putShort(2).putShort(16)
+            put("data".toByteArray()).putInt(pcmSize)
+        }.array())
         val song = SongsModel(197900, "Tema de prueba", "", "Artista",
-            Uri.fromFile(cover).toString(), "yt_local:abcdefghijk")
+            Uri.fromFile(cover).toString(), Uri.fromFile(audio).toString())
         val playlist = LocalPlaylistPref.createPlaylist(context, "Lista de prueba", song)
         val show = PodcastModel("MPRE_AUTO_TEST", "Pódcast de prueba", "Autor", Uri.fromFile(cover).toString())
         val subscriptions = SubscribedPodcastPref.getSubscribedPodcasts(context)
         SubscribedPodcastPref.saveSubscribedPodcasts(context, subscriptions + show)
         val connected = CompletableFuture<Unit>()
         lateinit var browser: MediaBrowser
+        var controller: MediaController? = null
         try {
             instrumentation.runOnMainSync {
                 ManualPlaybackRun.show()
@@ -83,14 +97,42 @@ class CarLibraryInstrumentedTest {
                 assertEquals("content", uri.scheme)
                 assertTrue(context.contentResolver.openInputStream(uri)?.use { it.read() >= 0 } == true)
             }
+
+            instrumentation.runOnMainSync {
+                controller = MediaController(context, browser.sessionToken).also {
+                    it.transportControls.playFromMediaId(requireNotNull(track.mediaId), null)
+                }
+            }
+            val notifications = requireNotNull(context.getSystemService(NotificationManager::class.java))
+            val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
+            var sessionHasCover = false
+            var notificationHasCover = false
+            while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                instrumentation.runOnMainSync {
+                    val metadata = controller?.metadata
+                    sessionHasCover = metadata != null && metadata.getString(MediaMetadata.METADATA_KEY_TITLE) == song.title &&
+                        listOf(MediaMetadata.METADATA_KEY_ART, MediaMetadata.METADATA_KEY_ALBUM_ART,
+                            MediaMetadata.METADATA_KEY_DISPLAY_ICON).any { metadata.getBitmap(it) != null }
+                    notificationHasCover = notifications.activeNotifications.any {
+                        it.notification.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == song.title &&
+                            it.notification.getLargeIcon() != null
+                    }
+                }
+                if (sessionHasCover && notificationHasCover) break
+                Thread.sleep(100)
+            }
+            assertTrue("Android Auto's platform session has artwork bytes", sessionHasCover)
+            assertTrue("The own Android media notification has a large icon", notificationHasCover)
         } finally {
             instrumentation.runOnMainSync {
+                controller?.transportControls?.pause()
                 browser.disconnect()
                 ManualPlaybackRun.close()
             }
             LocalPlaylistPref.deletePlaylist(context, playlist.id)
             SubscribedPodcastPref.saveSubscribedPodcasts(context, subscriptions)
             cover.delete()
+            audio.delete()
         }
     }
 }

@@ -8,12 +8,15 @@ private const val SUFFIX_SOURCE = "_src"
 private const val SUFFIX_QUALITY = "_q"
 private const val SUFFIX_TIER = "_tier"
 private const val SUFFIX_EXPIRES = "_exp"
+private const val SUFFIX_PROOF = "_proof"
+private const val SUFFIX_PROOF_EXPIRES = "_proof_exp"
 
 /**
  * Returns a cached (url, source, quality) triple if the entry exists, has not
  * expired, and matches [expectedTier] (if specified). Expiry is checked against
  * the wallclock time recorded when the stream was resolved.
  */
+@Synchronized
 fun getCachedStream(
     context: Context,
     query: String,
@@ -35,6 +38,8 @@ fun getCachedStream(
             .remove(query + SUFFIX_QUALITY)
             .remove(query + SUFFIX_TIER)
             .remove(query + SUFFIX_EXPIRES)
+            .remove(query + SUFFIX_PROOF)
+            .remove(query + SUFFIX_PROOF_EXPIRES)
             .apply()
         return null
     }
@@ -43,11 +48,23 @@ fun getCachedStream(
     return Triple(url, source, quality)
 }
 
+/** A short-lived proof for an automatic stream resolved from the same verified recording input. */
+@Synchronized
+internal fun getVerifiedCachedStream(
+    context: Context, query: String, tier: String, fingerprint: String,
+): Triple<String, String, String>? {
+    val prefs = context.getSharedPreferences(PREF_STREAM_CACHE, Context.MODE_PRIVATE)
+    if (prefs.getString(query + SUFFIX_PROOF, null) != fingerprint ||
+        prefs.getLong(query + SUFFIX_PROOF_EXPIRES, 0L) <= System.currentTimeMillis()) return null
+    return getCachedStream(context, query, tier)?.takeIf { it.second == "YouTube" }
+}
+
 /**
  * Persist a resolved stream URL so the next play of the same query can skip the
  * full resolution pipeline. [expiresInSeconds] is the value from the YouTube
  * player response (typically ~21600 = 6h).
  */
+@Synchronized
 fun setCachedStream(
     context: Context,
     query: String,
@@ -56,6 +73,8 @@ fun setCachedStream(
     quality: String,
     expiresInSeconds: Int,
     qualityTier: String = "",
+    matchProof: String? = null,
+    proofValidForMs: Long = 0L,
 ) {
     if (url.isBlank() || expiresInSeconds <= 0) return
     val expiresAt = System.currentTimeMillis() + expiresInSeconds * 1000L
@@ -66,10 +85,13 @@ fun setCachedStream(
         .putString(query + SUFFIX_QUALITY, quality)
         .putString(query + SUFFIX_TIER, qualityTier)
         .putLong(query + SUFFIX_EXPIRES, expiresAt)
+        .putString(query + SUFFIX_PROOF, matchProof)
+        .putLong(query + SUFFIX_PROOF_EXPIRES, minOf(expiresAt, System.currentTimeMillis() + proofValidForMs))
         .apply()
 }
 
 /** Remove a cached stream entry (used when the user invalidates / refreshes). */
+@Synchronized
 fun clearCachedStream(context: Context, query: String) {
     context.getSharedPreferences(PREF_STREAM_CACHE, Context.MODE_PRIVATE)
         .edit()
@@ -78,10 +100,13 @@ fun clearCachedStream(context: Context, query: String) {
         .remove(query + SUFFIX_QUALITY)
         .remove(query + SUFFIX_TIER)
         .remove(query + SUFFIX_EXPIRES)
+        .remove(query + SUFFIX_PROOF)
+        .remove(query + SUFFIX_PROOF_EXPIRES)
         .apply()
 }
 
 /** Clear all cached streams completely. */
+@Synchronized
 fun clearAllCachedStreams(context: Context) {
     context.getSharedPreferences(PREF_STREAM_CACHE, Context.MODE_PRIVATE)
         .edit()

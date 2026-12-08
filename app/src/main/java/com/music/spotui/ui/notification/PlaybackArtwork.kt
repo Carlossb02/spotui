@@ -45,6 +45,22 @@ object PlaybackArtwork {
 
     fun get(id: String): ByteArray? = cache.get(id)
 
+    internal data class Presentation(val bitmap: Bitmap, val jpeg: ByteArray)
+
+    /** One bounded cover for the active Android notification and both media sessions. */
+    internal suspend fun loadPresentation(context: Context, id: Int, cover: String): Presentation? =
+        kotlinx.coroutines.withContext(presentationDispatcher) {
+            val saved = File(File(context.filesDir, "downloads"), "${id}_cover.jpg")
+            val jpeg = cover.takeIf(String::isNotBlank)?.let { uri ->
+                runCatching { load(context, uri) }.getOrNull()
+            } ?: saved.takeIf(File::isFile)?.let {
+                runCatching { load(context, Uri.fromFile(it).toString()) }.getOrNull()
+            } ?: return@withContext null
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)?.let { Presentation(it, jpeg) }
+        }
+
+    private val presentationDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(2)
+
     /** Drop only decoded/presentation artwork under memory pressure, never disk art. */
     fun releaseMemoryCache() {
         cache.evictAll()
