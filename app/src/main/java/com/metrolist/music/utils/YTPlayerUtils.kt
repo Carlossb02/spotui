@@ -405,10 +405,7 @@ object YTPlayerUtils {
         val selectedDirectUrl = if (directEligible && fastAnonymousMusic) {
             // A completed extraction is not necessarily a playable URL.
             // Give the exact audio format a bounded, independent check.
-            withTimeoutOrNull(700L) {
-                resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect,
-                    boundedProbe = !AudioStartupTrace.referenceResolver)
-            }
+            withTimeoutOrNull(700L) { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
         } else if (directEligible && !warmStreams.isCompleted) {
             val probe = extractionScope.async { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
             try {
@@ -1180,7 +1177,6 @@ object YTPlayerUtils {
     /** Resolve only the already-selected audio format, without re-extracting the whole video. */
     private suspend fun resolveSelectedAudioDirect(
         format: PlayerResponse.StreamingData.Format, videoId: String, response: PlayerResponse,
-        boundedProbe: Boolean = false,
     ): String? { return try {
         var url = findUrlOrNull(format, videoId, response, skipNewPipe = true)
         if (url?.startsWith("https://") != true) null else {
@@ -1191,7 +1187,7 @@ object YTPlayerUtils {
                 // An unchanged throttle signature is not a successful fast resolution.
                 if (url == original) return null
             }
-            if (languageMatchesUrl(format.copy(url = url), trackLang(format)) && probeDirectAudio(url, boundedProbe)) url else null
+            if (languageMatchesUrl(format.copy(url = url), trackLang(format)) && probeDirectAudio(url)) url else null
         }
     } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled } catch (_: Exception) { null }
     }
@@ -1206,35 +1202,19 @@ object YTPlayerUtils {
         if (!url.startsWith("https://") || !languageMatchesUrl(format.copy(url = url), trackLang(format))) {
             return null
         }
-        // Without a transform to avoid, the regular validation below already checks this URL.
+        // Otherwise the normal validation checks this exact URL without any transform.
         if (Uri.parse(url).getQueryParameter("n") == null) return null
         AudioStartupTrace.event("exact_check_start") { "video=$videoId route=extract" }
         return try {
-            url.takeIf { probeDirectAudio(it, boundedProbe = true) }
+            url.takeIf(::probeDirectAudio)
         } finally {
             AudioStartupTrace.event("exact_check_end") { "video=$videoId route=extract" }
         }
     }
 
-    private val boundedMediaProbe by lazy {
-        httpClient.newBuilder().callTimeout(425, TimeUnit.MILLISECONDS).build()
-    }
-
-    private fun boundedRangeStatus(url: String): Int {
-        val started = android.os.SystemClock.elapsedRealtime()
-        val request = okhttp3.Request.Builder().url(url)
-            .header("User-Agent", PLAYBACK_USER_AGENT).header("Range", "bytes=0-0").build()
-        try {
-            return boundedMediaProbe.newCall(request).execute().use { response ->
-                if (response.isSuccessful && response.body.source().exhausted()) -1 else response.code
-            }
-        } finally {
-            AudioStartupTrace.event("media_probe_end") { "ms=${android.os.SystemClock.elapsedRealtime()-started}" }
-        }
-    }
-
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     private fun playbackRangeStatus(url: String): Int {
+        val started = android.os.SystemClock.elapsedRealtime()
         // Use the same HTTP stack, redirect policy and headers as the audio
         // player. Reading the entire one-byte response allows the player's
         // first request to reuse the CDN connection and its TLS handshake.
@@ -1253,14 +1233,14 @@ object YTPlayerUtils {
             error.responseCode
         } finally {
             runCatching { dataSource.close() }
+            AudioStartupTrace.event("media_probe_end") { "ms=${android.os.SystemClock.elapsedRealtime() - started}" }
         }
     }
     /** Only real HTTP success can bypass extraction. Failure retains the complete old route. */
-    private fun probeDirectAudio(url: String, boundedProbe: Boolean): Boolean {
+    private fun probeDirectAudio(url: String): Boolean {
         if (wasRejected(url)) return false
         return try {
-            val status = if (boundedProbe) boundedRangeStatus(url) else playbackRangeStatus(url)
-            status in 200..299
+            playbackRangeStatus(url) in 200..299
         } catch (_: Exception) { false }
     }
 
@@ -1268,7 +1248,7 @@ object YTPlayerUtils {
         Timber.tag(logTag).d("Validating stream URL status via GET Range bytes=0-0")
         try {
             val code = if (rejectDenied) {
-                if (AudioStartupTrace.referenceResolver) playbackRangeStatus(url) else boundedRangeStatus(url)
+                playbackRangeStatus(url)
             } else {
                 val requestBuilder = okhttp3.Request.Builder()
                     .get().addHeader("Range", "bytes=0-0").url(url)
