@@ -19,7 +19,9 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
@@ -34,6 +36,7 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import com.music.spotui.MainActivity
 import com.music.spotui.R
+import com.music.spotui.audio.PlaybackFailureRecovery
 import com.music.spotui.data.api.Api
 import com.music.spotui.data.api.Response
 import com.music.spotui.data.entity.SongsModel
@@ -271,6 +274,7 @@ class PlaybackService : MediaLibraryService() {
     private var showingWeb = false
 
     private val errorRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private var retriedMusicSelection = -1L
 
     private val playerListener = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -290,7 +294,7 @@ class PlaybackService : MediaLibraryService() {
             if (playbackState == Player.STATE_ENDED) {
                 // Ignore a stale END from the outgoing track while a replacement
                 // stream is being resolved; SongPlayer owns its failure fallback.
-                if (SongPlayer.isPreparingTrack()) return
+                if (!SongPlayer.handlesCurrentPlayerOutcome() || !SongPlayer.wantsCurrentAudio()) return
                 if (SongPlayer.isCrossfadeActive()) {
                     // If the next player is already ready, hand off now instead
                     // of suppressing ENDED and waiting for a delayed fade timer.
@@ -305,6 +309,7 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
                 errorRetryCounts.clear()
+                retriedMusicSelection = -1L
                 when (currentSongState.repeat.value) {
                     RepeatMode.ONE -> {
                         val p = SongPlayer.exoPlayer
@@ -376,7 +381,7 @@ class PlaybackService : MediaLibraryService() {
             if(com.music.spotui.sync.CloudPlayback.remotePlaying()!=null)return
             // Ignore late errors from an outgoing source while the next stream
             // is being resolved: its metadata/queue now belongs to a new episode.
-            if (SongPlayer.isPreparingTrack()) return
+            if (!SongPlayer.handlesCurrentPlayerOutcome()) return
             // Video is optional. The MediaSession must not skip an episode simply
             // because the selected YouTube video stream is unavailable/expired.
             if (com.music.spotui.ui.screens.PodcastVideoSession.player === SongPlayer.exoPlayer &&
@@ -400,10 +405,19 @@ class PlaybackService : MediaLibraryService() {
                 error
             )
             val queue = currentSongState.queue.value
-            val curId = currentSongState.songId.value
             val cur = currentSongState.currentQueueIndex()
-            val songUrl = if (cur >= 0) queue[cur].url else currentSongState.songUrl.value
-            
+            val selected = queue.getOrNull(cur)
+            val songUrl = selected?.url ?: currentSongState.songUrl.value
+            if (!SongPlayer.handlesCurrentPlayerOutcome(songUrl)) return
+            val httpFailure = generateSequence(error.cause) { it.cause }
+                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                .firstOrNull()
+            val isPodcastEpisode = com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(songUrl)
+            if (!isPodcastEpisode) {
+                recoverMusicPlayback(songUrl, selected?.id ?: currentSongState.songId.value, error, httpFailure)
+                return
+            }
+
             val retries = errorRetryCounts[songUrl] ?: 0
             val isIoOrSourceError = error.errorCodeName.contains("IO") ||
                     error.errorCodeName.contains("NETWORK") ||
@@ -414,22 +428,14 @@ class PlaybackService : MediaLibraryService() {
                     error.message?.contains("Source error", ignoreCase = true) == true ||
                     error.errorCode in 2000..3999
 
-            val isPodcastEpisode = com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(songUrl)
             if (retries < 2 && isIoOrSourceError && songUrl.isNotBlank()) {
                 errorRetryCounts[songUrl] = retries + 1
                 android.util.Log.w("PlaybackService", "Transient loading error for $songUrl (attempt ${retries + 1}), retrying playback instead of skipping...")
                 // Preserve an arbitrary seek, even if the failed source never reached READY.
                 val seekPosition = SongPlayer.positionForStreamRecovery(songUrl)
                 if (seekPosition > 0L) SongPlayer.setRestorePoint(songUrl, seekPosition)
-                val denied = generateSequence(error.cause) { it.cause }
-                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
-                    .firstOrNull { it.responseCode == 403 || it.responseCode == 410 }
-                if (denied == null || !SongPlayer.invalidateRejectedMusicUrl(
-                        songUrl, denied.dataSpec.uri.toString(), applicationContext,
-                    )) {
-                    SongPlayer.invalidateResolvedStream(songUrl)
-                }
-                val mediaId = if (cur >= 0) "song/${queue[cur].id}" else currentSongState.songId.value.let { if (it != 0) "song/$it" else null }
+                SongPlayer.invalidateResolvedStream(songUrl)
+                val mediaId = (selected?.id ?: currentSongState.songId.value).takeIf { it != 0 }?.let { "song/$it" }
                 SongPlayer.playSong(songUrl, applicationContext, mediaId, isRecovery = true)
                 return
             }
@@ -437,15 +443,54 @@ class PlaybackService : MediaLibraryService() {
             if (songUrl.isNotBlank()) {
                 SongPlayer.invalidateResolvedStream(songUrl)
             }
-            if (isPodcastEpisode) {
-                // A podcast is not a playlist of interchangeable tracks. Keep the
-                // failed episode selected and show an actionable error instead.
-                currentSongState.updateResolveError("No se puede cargar este episodio; vuelve a intentarlo")
-                currentSongState.updatePlayingState(false)
+            SongPlayer.finishFailedPlayback(songUrl, "No se puede cargar este episodio; vuelve a intentarlo")
+        }
+    }
+
+    private fun recoverMusicPlayback(
+        songUrl: String,
+        songId: Int,
+        error: PlaybackException,
+        httpFailure: HttpDataSource.InvalidResponseCodeException?,
+    ) {
+        if (songUrl.isBlank()) return
+        val selection = SongPlayer.playbackSelection
+        val status = httpFailure?.responseCode
+        val expiredUrl = status == 403 || status == 410
+        val interruptedConnection = when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_TIMEOUT -> true
+            else -> status != null && (status == 408 || status in 500..599)
+        }
+        val recovery = PlaybackFailureRecovery.forMusic(
+            retriedMusicSelection == selection, SongPlayer.wantsCurrentAudio(), expiredUrl, interruptedConnection,
+        )
+        val position = SongPlayer.positionForStreamRecovery(songUrl)
+        if (expiredUrl) {
+            // Media3 may be reporting a redirected request. Evict the exact
+            // URL that was installed in the player when it is still known.
+            val url = SongPlayer.exoPlayer?.currentMediaItem?.localConfiguration?.uri?.toString()
+                ?: httpFailure?.dataSpec?.uri?.toString()
+            if (url == null || !SongPlayer.invalidateRejectedMusicUrl(songUrl, url, applicationContext)) {
+                SongPlayer.invalidateResolvedStream(songUrl, preserveMedia = true)
+            }
+        }
+        when (recovery) {
+            PlaybackFailureRecovery.RESOLVE_SOURCE -> {
+                retriedMusicSelection = selection
+                if (position > 0) SongPlayer.setRestorePoint(songUrl, position)
+                SongPlayer.playSong(songUrl, applicationContext, songId.takeIf { it != 0 }?.let { "song/$it" }, isRecovery = true)
                 return
             }
-            advance(forward = true)
+            PlaybackFailureRecovery.RETRY_PREPARED_AUDIO -> {
+                retriedMusicSelection = selection
+                if (SongPlayer.retryPreparedAudio(songUrl, position)) return
+            }
+            PlaybackFailureRecovery.KEEP_SELECTED -> Unit
         }
+        if (position > 0) SongPlayer.setRestorePoint(songUrl, position)
+        SongPlayer.finishFailedPlayback(songUrl, "Se interrumpió el audio. Pulsa Reproducir para reintentar.")
     }
 
     override fun onCreate() {
