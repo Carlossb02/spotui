@@ -164,6 +164,7 @@ class PlaybackService : MediaLibraryService() {
             .setSmallIcon(R.drawable.ic_spotui_notification_monochrome)
             .setContentTitle(title)
             .setContentText(artist)
+            .setLargeIcon(currentArtwork()?.bitmap)
             .setContentIntent(openApp)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
@@ -524,7 +525,7 @@ class PlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        webPlayer = WebMediaPlayer(mainLooper, currentSongState) { forward -> advance(forward) }
+        webPlayer = WebMediaPlayer(mainLooper, currentSongState, ::enrichMetadata) { forward -> advance(forward) }
 
         mediaSession = MediaLibrarySession.Builder(this, wrap(base), LibraryCallback())
             .setSessionActivity(sessionActivity)
@@ -578,7 +579,7 @@ class PlaybackService : MediaLibraryService() {
         // Cada vez que cambia la canción actual (desde la app, el coche o el crossfade),
         // asegurar que su carátula esté cargada y republicada en la sesión.
         serviceScope.launch {
-            snapshotFlow { currentSongState.songId.value }
+            snapshotFlow { artworkKey() }
                 .distinctUntilChanged()
                 .collect { ensureCurrentArtwork() }
         }
@@ -916,7 +917,19 @@ class PlaybackService : MediaLibraryService() {
 
     // ── Carátula del "reproduciendo ahora" (Android Auto) ─────────────────
 
-    private var lastArtworkKey: Pair<Int, String>? = null
+    private data class ArtworkKey(val id: Int, val uri: String)
+    private var lastArtworkKey: ArtworkKey? = null
+    private var artworkJob: kotlinx.coroutines.Job? = null
+    private var artwork: PlaybackArtwork.Presentation? = null
+
+    private fun artworkKey(): ArtworkKey? {
+        val id = currentSongState.songId.value.takeIf { it != 0 } ?: return null
+        val cover = currentSongState.coverUri.value.ifBlank { currentSong()?.coverUri.orEmpty() }
+        return ArtworkKey(id, cover)
+    }
+
+    private fun currentArtwork(): PlaybackArtwork.Presentation? =
+        artwork.takeIf { lastArtworkKey == artworkKey() }
 
     /** Canción que la app considera actual, resuelta sin depender de nombres de campos extra. */
     private fun currentSong(): SongsModel? {
@@ -926,33 +939,42 @@ class PlaybackService : MediaLibraryService() {
 
     /** Completa los metadatos del item actual con título/artista y los bytes de la carátula. */
     private fun enrichMetadata(base: MediaMetadata): MediaMetadata {
-        val song = currentSong() ?: return base
+        val song = currentSong()
         val builder = base.buildUpon()
-        if (base.title.isNullOrBlank()) builder.setTitle(song.title)
-        if (base.artist.isNullOrBlank()) builder.setArtist(song.singer)
-        if (base.albumTitle.isNullOrBlank()) builder.setAlbumTitle(song.album)
-        if (base.artworkUri == null) {
-            builder.setArtworkUri(com.music.spotui.util.ArtworkContentProvider.browseArtworkUri(applicationContext, song.coverUri))
-        }
-        PlaybackArtwork.get(song.id.toString())?.let {
-            builder.setArtworkData(it, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+        if (base.title.isNullOrBlank()) builder.setTitle(currentSongState.title.value)
+        if (base.artist.isNullOrBlank()) builder.setArtist(currentSongState.singer.value)
+        if (base.albumTitle.isNullOrBlank()) builder.setAlbumTitle(song?.album)
+        artworkKey()?.let { key ->
+            val uri = com.music.spotui.util.ArtworkContentProvider.browseArtworkUri(applicationContext, key.uri)
+            if (uri != null) builder.setArtworkUri(uri)
+            val presentation = currentArtwork()
+            if (presentation != null) {
+                builder.setArtworkData(presentation.jpeg, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+            }
         }
         return builder.build()
     }
 
     private fun refreshNowPlayingArtwork() {
-        if (showingWeb) return
-        activeForwardingPlayer?.dispatchMetadataRefresh()
+        if (showingWeb) webPlayer?.refresh() else activeForwardingPlayer?.dispatchMetadataRefresh()
+        scheduleMediaNotificationRefresh()
     }
 
     /** Publish immediately from metadata, then once more when the real artwork is ready. */
     private fun ensureCurrentArtwork() {
-        val song = currentSong() ?: run { lastArtworkKey = null; return }
-        val key = song.id to song.coverUri
+        val key = artworkKey()
         if (lastArtworkKey == key) return
+        artworkJob?.cancel()
         lastArtworkKey = key
-        PlaybackArtwork.ensure(applicationContext, song.id.toString(), song.coverUri) {
-            if (lastArtworkKey == key) refreshNowPlayingArtwork()
+        artwork = null
+        refreshNowPlayingArtwork()
+        if (key == null) return
+        artworkJob = serviceScope.launch {
+            SongPlayer.awaitAudioStartup()
+            val loaded = PlaybackArtwork.loadPresentation(applicationContext, key.id, key.uri)
+            if (key != artworkKey() || lastArtworkKey != key) return@launch
+            artwork = loaded
+            if (loaded != null) refreshNowPlayingArtwork()
         }
     }
 

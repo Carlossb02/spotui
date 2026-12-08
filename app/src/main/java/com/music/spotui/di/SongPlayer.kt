@@ -467,6 +467,22 @@ object SongPlayer {
     private fun preparedMatchInput(query: String, tier: String) = PreparedMatchInput(
         trackIdRegistry[query] ?: spotifyTrackIdForPlayback(query),
         registeredMetadataInputs[query]?.second ?: metadataRegistry[query], durationRegistry[query], tier)
+
+    private fun persistentMatchFingerprint(query: String, tier: String, context: Context): String? {
+        if (query in editedMatchQueries || query in approxDurationQueries || YouTube.cookie != null) return null
+        val input = preparedMatchInput(query, tier)
+        val id = input.spotifyId?.takeIf { it.length == 22 } ?: return null
+        val metadata = input.metadata ?: return null
+        if (metadata.title.isBlank() || metadata.artist.isBlank() || metadata.album.isBlank() ||
+            (input.duration ?: 0) <= 0 || explicitRegistry[query] == null) return null
+        val connectivity = context.getSystemService(ConnectivityManager::class.java) ?: return null
+        val network = connectivity.activeNetwork?.networkHandle ?: return null
+        val fields = org.json.JSONArray(listOf(id, metadata.title, metadata.artist, metadata.album, input.duration,
+            input.tier, network, connectivity.isActiveNetworkMetered, YouTube.locale.toString(), YouTube.proxy.toString(),
+            com.music.spotui.data.preferences.isVideoFallbackEnabled(context)))
+        return java.security.MessageDigest.getInstance("SHA-256").digest(fields.toString().toByteArray())
+            .joinToString("") { "%02x".format(it) }
+    }
     private val trackIdRegistry = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val isrcRegistry = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val alternativeKeyRegistry = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -1288,7 +1304,7 @@ object SongPlayer {
     @Volatile private var prefetchTargets: Set<String> = emptySet()
     // One additional visible-row request while the queue is active. It uses
     // the same matcher, resolution semaphore, readiness and network policy.
-    private var visiblePreloadTarget: String? = null
+    private var visiblePreloadTargets: List<String> = emptyList()
     internal data class PreloadStatus(val bytes:Long=0,val target:Long=0,val state:String="Waiting")
     private val preloadStates=kotlinx.coroutines.flow.MutableStateFlow<Map<String,PreloadStatus>>(emptyMap())
     internal val preloadStatus=preloadStates.asStateFlow()
@@ -1333,6 +1349,7 @@ object SongPlayer {
 
     private fun prefetchInternal(
         song: String, context: Context, listed: Boolean, previousResolution: kotlinx.coroutines.Deferred<Unit>? = null,
+        introOnly: Boolean = false,
     ): kotlinx.coroutines.Deferred<Unit>? {
         if (song.isBlank() || clearingPlaybackCache) return null
         val appContext = context.applicationContext
@@ -1374,7 +1391,7 @@ object SongPlayer {
                     }
                 }, onResolved = { resolved.complete(Unit) }, beforeCompleteCache = {
                     song != currentRequest && (!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 10_000)
-                }, completeCache = { url ->
+                }, completeCache = if (introOnly) null else { url ->
                     if (song != currentRequest && (!listed || song in prefetchTargets)) {
                         cacheIntro(url, appContext, song, position = 256 * 1024L)
                     }
@@ -1434,23 +1451,29 @@ object SongPlayer {
         }
     }
 
-    /** A settled screen may warm one row independently of the active queue. */
+    /** Warm two visible rows while idle, in order, and at most one during playback. */
     fun prefetchVisible(songs: List<String>, context: Context) {
         if (!com.music.spotui.ui.notification.ManualPlaybackRun.visible) return
-        val nextVisible = if (com.music.spotui.data.preferences.getPreloadSongCount(context) > 0) {
-            songs.firstOrNull { it.isNotBlank() && it != currentRequest && it !in prefetchTargets }
-        } else null
-        if (nextVisible != visiblePreloadTarget) {
-            releaseVisiblePreload()
-            visiblePreloadTarget = nextVisible
+        val count = minOf(com.music.spotui.data.preferences.getPreloadSongCount(context),
+            if (isResolvingOrPlaying()) 1 else 2)
+        val nextVisible = songs.asSequence()
+            .filter { it.isNotBlank() && it != currentRequest && it !in prefetchTargets }
+            .distinct().take(count).toList()
+        val removed = visiblePreloadTargets - nextVisible.toSet()
+        visiblePreloadTargets = nextVisible
+        removed.filter { it != currentRequest && it !in prefetchTargets }.forEach { prefetchJobs[it]?.cancel() }
+        var previous: kotlinx.coroutines.Deferred<Unit>? = null
+        for (song in nextVisible) {
+            previous = prefetchInternal(
+                song, context, listed = false, previousResolution = previous, introOnly = true,
+            ) ?: previous
         }
-        nextVisible?.let { prefetchInternal(it, context, listed = false) }
     }
 
     fun releaseVisiblePreload() {
-        val oldVisible = visiblePreloadTarget ?: return
-        visiblePreloadTarget = null
-        if (oldVisible != currentRequest && oldVisible !in prefetchTargets) prefetchJobs[oldVisible]?.cancel()
+        val oldVisible = visiblePreloadTargets
+        visiblePreloadTargets = emptyList()
+        oldVisible.filter { it != currentRequest && it !in prefetchTargets }.forEach { prefetchJobs[it]?.cancel() }
     }
 
 
@@ -1884,6 +1907,28 @@ object SongPlayer {
                 return url
             }
         }
+        if (selector == RecordingSelectorMode.NEW && networkAvailable) {
+            val cached = persistentMatchFingerprint(song, expectedTier, appContext)?.let { proof ->
+                com.music.spotui.data.preferences.getVerifiedCachedStream(appContext, song, expectedTier, proof)
+            }
+            if (cached != null) {
+                val (url, source, cachedQuality) = cached
+                val expiration = com.music.spotui.data.preferences.cachedStreamExpiresAt(appContext, song) - 60_000L
+                streamCache[song] = url
+                streamExpiresAt[song] = expiration
+                sourceCache[song] = source
+                qualityCache[song] = cachedQuality
+                qualityTierCache[song] = expectedTier
+                if (forPlayback) {
+                    currentSource = source
+                    currentQuality = cachedQuality
+                    boundState?.updateResolveDetailNote("Source: $source • Format: $cachedQuality (Verified cache)")
+                    updateResolveStatus(false)
+                }
+                AudioStartupTrace.event("verified_stream_cache")
+                return url
+            }
+        }
         // Older stored SongsModel records defaulted every GQL track to false.
         // Verify those snapshots before reusing either URL or candidate caches.
         val diskStreamBeforeVerification = com.music.spotui.data.preferences.getCachedStream(appContext, song)
@@ -2032,9 +2077,16 @@ object SongPlayer {
         val ytLoudness = playback.audioConfig?.loudnessDb ?: playback.format.loudnessDb
         rememberYouTubeGain(appContext, song, playback.streamUrl, ytLoudness, playback.audioConfig?.perceptualLoudnessDb)
         if (ytLoudness != null) loudnessCache[song] = ytLoudness else loudnessCache.remove(song)
+        val verified = verifiedMatchMetadata[song]
+        val proofAge = verified?.let { SystemClock.elapsedRealtime() - it.first } ?: Long.MAX_VALUE
+        val matchProof = if (selector == RecordingSelectorMode.NEW && hasRecentVerifiedMetadata(song) &&
+            preparedMatchInput(song, expectedTier).metadata == verified?.third) {
+            persistentMatchFingerprint(song, expectedTier, appContext)
+        } else null
         com.music.spotui.data.preferences.setCachedStream(
             appContext, song, playback.streamUrl, "YouTube", ytQuality,
-            playback.streamExpiresInSeconds, qualityTier = expectedTier,
+            playback.streamExpiresInSeconds, qualityTier = expectedTier, matchProof = matchProof,
+            proofValidForMs = if (matchProof != null) (VERIFIED_MATCH_TTL_MS - proofAge).coerceAtLeast(0L) else 0L,
         )
         return playback.streamUrl
     }

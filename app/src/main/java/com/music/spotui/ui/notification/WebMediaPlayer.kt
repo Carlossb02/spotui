@@ -1,6 +1,5 @@
 package com.music.spotui.ui.notification
 
-import android.net.Uri
 import android.os.Looper
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -23,26 +22,19 @@ import com.music.spotui.di.SpotifyWebPlayer
 class WebMediaPlayer(
     looper: Looper,
     private val currentSongState: CurrentSongState,
+    private val enrichMetadata: (MediaMetadata) -> MediaMetadata,
     private val onAdvance: (Boolean) -> Unit,
 ) : SimpleBasePlayer(looper) {
 
     override fun getState(): State {
         val title = currentSongState.title.value
         val artist = currentSongState.singer.value
-        val cover = currentSongState.coverUri.value
         val id = currentSongState.songId.value.toString()
 
-        val metadataBuilder = MediaMetadata.Builder()
+        val metadata = enrichMetadata(MediaMetadata.Builder()
             .setTitle(title)
             .setArtist(artist)
-        com.music.spotui.util.ArtworkHelper.attachArtwork(
-            metadataBuilder,
-            com.music.spotui.MyApplication.instance,
-            cover,
-            id,
-            currentSongState.songUrl.value
-        )
-        val metadata = metadataBuilder.build()
+            .build())
         val mediaItem = MediaItem.Builder()
             .setMediaId(id)
             .setMediaMetadata(metadata)
