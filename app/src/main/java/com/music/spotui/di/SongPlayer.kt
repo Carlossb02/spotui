@@ -7,6 +7,7 @@ import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import com.music.spotui.audio.AudioStartupTrace
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
@@ -929,6 +930,9 @@ object SongPlayer {
         if (!isRecovery || currentRequest != song || startupTapAtMs == 0L) {
             startupTapAtMs = android.os.SystemClock.elapsedRealtime()
         }
+        AudioStartupTrace.event("play_request") {
+            "recovery=$isRecovery preloads=${prefetchInFlight.size}"
+        }
         com.music.spotui.data.preferences.PodcastResumeStore.flush(context)
         // Mark-as-seen suppresses the CURRENT listening session only. Explicit
         // playback of the same YouTube ID starts a new listening session.
@@ -1119,6 +1123,7 @@ object SongPlayer {
         acquireWakeLock(appContext, requestWakeTag, 60_000L)
         foregroundPlaybackJob = scope.launch {
             try {
+                AudioStartupTrace.event("resolution_start")
                 val streamUrl = resolveStreamUrl(song, appContext, forPlayback = true) ?: run {
                     if (playbackGeneration.get() != requestGeneration) return@launch
                     playbackResolving = false
@@ -1151,12 +1156,14 @@ object SongPlayer {
                     }
                     return@launch
                 }
+                AudioStartupTrace.event("resolution_ready") { "source=$currentSource" }
                 consecutiveResolutionFailures = 0
                 if (currentRequest != song || playbackGeneration.get() != requestGeneration) {
                     return@launch
                 }
                 // Built off the main thread (artwork lookup / cache key) so the UI thread only swaps items.
                 val mediaItem = buildMediaItem(streamUrl, streamMimeType(streamUrl), song)
+                AudioStartupTrace.event("media_item_ready")
                 withContext(Dispatchers.Main) {
                     if (currentRequest != song || playbackGeneration.get() != requestGeneration) {
                         return@withContext
@@ -1171,6 +1178,7 @@ object SongPlayer {
                         else if (song == restoreQuery) restorePositionMs else 0L
                     if (startAt > 0L) p.setMediaItem(mediaItem, startAt)
                     else p.setMediaItem(mediaItem)
+                    AudioStartupTrace.event("prepare_player")
                     p.prepare()
                     if (pendingSeekQuery == song) pendingSeekQuery = null
                     restoreQuery = null
@@ -1354,12 +1362,14 @@ object SongPlayer {
                     if (!awaitCurrentPlaybackReady(headroomMs = 0)) return@prepare null
                     acquireWakeLock(appContext, "spotui:prefetch", 30_000L)
                     try {
+                        AudioStartupTrace.event("preload_resolve_start")
                         withTimeoutOrNull(45_000L) {
                             try { resolveStreamUrl(song, appContext, forPlayback = false) }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (failure: Exception) { Log.d(TAG, "Preload resolution failed", failure); null }
                         }
                     } finally {
+                        AudioStartupTrace.event("preload_resolve_end")
                         releaseWakeLock("spotui:prefetch")
                     }
                 }, onResolved = { resolved.complete(Unit) }, beforeCompleteCache = {
@@ -3161,6 +3171,7 @@ object SongPlayer {
         rejected: Set<String> = emptySet(), warmAudio: ((String) -> Unit)? = null,
     ): List<String> {
         val started = SystemClock.elapsedRealtime()
+        AudioStartupTrace.event("selector_start")
         val base = searchTextForPlayback(query)
         val initial = recordingTarget(query)
         val seed = if (initial.explicit == true) "$base explicit" else base
@@ -3170,7 +3181,10 @@ object SongPlayer {
         val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
         if (canCache) {
             (videoCandidatesCache[cacheKey] ?: com.music.spotui.data.preferences.getCachedVideoIds(context, cacheKey))
-                ?.let { return it }
+                ?.let {
+                    AudioStartupTrace.event("selector_ready") { "first=${it.firstOrNull()} cached=true" }
+                    return it
+                }
         }
         if (forPlayback) updateResolveStatus(true, "Searching YouTube videos...")
         val ranked = RecordingSearch.find(
@@ -3221,6 +3235,7 @@ object SongPlayer {
         }
         val elapsed = SystemClock.elapsedRealtime() - started
         Log.i("SpotidroidStartup", "recording selector elapsed=${elapsed}ms first=${ids.firstOrNull()} matches=${ids.size}")
+        AudioStartupTrace.event("selector_ready") { "first=${ids.firstOrNull()} candidates=${ids.size}" }
         if (forPlayback) logResolution("Recording selector: ${elapsed} ms, ${ids.size} compatible results")
         return ids
     }
@@ -3928,6 +3943,7 @@ object SongPlayer {
                             if (index == 0) primaryFinished?.complete(Unit)
                         }
             } ?: return null
+            AudioStartupTrace.event("winner") { "video=${resolved.first}" }
             resolved.second.format.contentLength?.let {resolvedLengths[query]=it}
             StreamSelections.resolved(appContext,query,resolved.first,
                 if(skipValidation)"Exact YouTube link / episode" else "Automatic")
@@ -4076,6 +4092,24 @@ object SongPlayer {
             .setHandleAudioBecomingNoisy(handleBecomingNoisy)
             .setWakeMode(androidx.media3.common.C.WAKE_MODE_LOCAL)
             .build()
+        p.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+            override fun onLoadStarted(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
+                mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData,
+            ) {
+                if (p === player && measuredStartupGeneration != playbackGeneration.get()) {
+                    AudioStartupTrace.event("media_load_start")
+                }
+            }
+
+            override fun onAudioPositionAdvancing(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                playoutStartSystemTimeMs: Long,
+            ) {
+                if (p === player) AudioStartupTrace.event("audio_sink_advancing")
+            }
+        })
         p.addListener(object : androidx.media3.common.Player.Listener {
             private fun publishKnownTimeline() {
                 if(p!==player || playbackResolving || p.duration<=0L)return
@@ -4084,7 +4118,12 @@ object SongPlayer {
             }
             override fun onTimelineChanged(timeline:androidx.media3.common.Timeline,reason:Int) {publishKnownTimeline()}
             override fun onPlaybackStateChanged(playbackState:Int) {
-                if(playbackState==androidx.media3.common.Player.STATE_READY)publishKnownTimeline()
+                if (playbackState == androidx.media3.common.Player.STATE_READY) {
+                    if (p === player && measuredStartupGeneration != playbackGeneration.get()) {
+                        AudioStartupTrace.event("player_ready")
+                    }
+                    publishKnownTimeline()
+                }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if(isPlaying)publishKnownTimeline()

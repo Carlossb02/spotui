@@ -11,6 +11,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.media3.common.PlaybackException
 import com.metrolist.innertube.NewPipeExtractor
+import com.music.spotui.audio.AudioStartupTrace
 import com.metrolist.innertube.YouTube
 import com.metrolist.innertube.models.YouTubeClient
 import com.metrolist.innertube.models.YouTubeClient.Companion.ANDROID_CREATOR
@@ -263,14 +264,26 @@ object YTPlayerUtils {
     private val extractionWork = com.music.spotui.util.SharedWork<String, List<Pair<Int, String>>>(extractionScope)
     private val extractionCache = com.music.spotui.util.ExpiringLruCache<String, List<Pair<Int, String>>>(16, 60_000L)
     private val extractionGeneration = java.util.concurrent.atomic.AtomicLong()
-    private fun extractionKey(videoId: String) = "${YouTube.locale}|${YouTube.proxy}|${YouTube.visitorData}|$videoId"
-    private suspend fun extractedStreams(videoId: String): List<Pair<Int, String>> {
+    private fun extractionKey(videoId: String, audioOnly: Boolean) =
+        "${YouTube.locale}|${YouTube.proxy}|${YouTube.visitorData}|$videoId|$audioOnly"
+    private suspend fun extractedStreams(videoId: String, audioOnly: Boolean = false): List<Pair<Int, String>> {
         val epoch = extractionGeneration.get()
-        val key = extractionKey(videoId)
+        val key = extractionKey(videoId, audioOnly)
         extractionCache.get(key)?.let { return it }
         return extractionWork.await("$epoch|$key") {
             extractionCache.get(key) ?: kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
-                YouTube.getNewPipeStreamUrls(videoId)
+                AudioStartupTrace.event("extract_start") { "video=$videoId audioOnly=$audioOnly" }
+                try {
+                    if (audioOnly) {
+                        NewPipeExtractor.audioStreams(videoId) {
+                            AudioStartupTrace.event("extract_page_ready") { "video=$videoId" }
+                        }
+                    } else {
+                        YouTube.getNewPipeStreamUrls(videoId)
+                    }
+                } finally {
+                    AudioStartupTrace.event("extract_end") { "video=$videoId" }
+                }
             }.also { streams ->
                 synchronized(extractionGeneration) {
                     if (streams.isNotEmpty() && epoch == extractionGeneration.get()) extractionCache.put(key, streams)
@@ -383,8 +396,9 @@ object YTPlayerUtils {
         val isMultiLangVideo = hasMultipleAudioTracks(streamPlayerResponse)
 
         val responseForDirect = streamPlayerResponse
-        val directEligible = !wasOriginallyAgeRestricted && !isMultiLangVideo && !client.useWebPoTokens &&
-            streamPlayerResponse.videoDetails?.musicVideoType != "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK" &&
+        val exactAudioEligible = !wasOriginallyAgeRestricted && !isMultiLangVideo && !client.useWebPoTokens &&
+            streamPlayerResponse.videoDetails?.musicVideoType != "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK"
+        val directEligible = exactAudioEligible &&
             (targetFormat.url?.startsWith("https://") == true ||
                 !(targetFormat.signatureCipher ?: targetFormat.cipher).isNullOrBlank()) &&
             languageMatchesUrl(targetFormat, trackLang(targetFormat))
@@ -392,7 +406,8 @@ object YTPlayerUtils {
             // A completed extraction is not necessarily a playable URL.
             // Give the exact audio format a bounded, independent check.
             withTimeoutOrNull(700L) {
-                resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect)
+                resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect,
+                    boundedProbe = !AudioStartupTrace.referenceResolver)
             }
         } else if (directEligible && !warmStreams.isCompleted) {
             val probe = extractionScope.async { resolveSelectedAudioDirect(targetFormat, videoId, responseForDirect) }
@@ -403,10 +418,17 @@ object YTPlayerUtils {
                 }
             } finally { probe.cancel() }
         } else null
-        val directVerified = selectedDirectUrl != null
-        val newPipeResponse = if (wasOriginallyAgeRestricted || isMultiLangVideo || directVerified) null
-            else YouTube.newPipePlayer(videoId, streamPlayerResponse, preloadedStreams = warmStreams.await())
-        if (directVerified) Log.i("SpotidroidStartup", "ytDirectAudio verified; extraction wait avoided")
+        val extracted = if (wasOriginallyAgeRestricted || isMultiLangVideo || selectedDirectUrl != null) {
+            emptyList()
+        } else {
+            warmStreams.await()
+        }
+        val decodedUrl = selectedDirectUrl ?: if (exactAudioEligible && fastAnonymousMusic &&
+            !AudioStartupTrace.referenceResolver) verifyExtractedAudio(targetFormat, videoId, extracted) else null
+        val directVerified = decodedUrl != null
+        val newPipeResponse = if (directVerified || extracted.isEmpty()) null
+            else YouTube.newPipePlayer(videoId, streamPlayerResponse, preloadedStreams = extracted)
+        if (directVerified) Log.i("SpotidroidStartup", "ytDirectAudio verified videoId=$videoId")
         val responseToUse = newPipeResponse ?: streamPlayerResponse
 
         // 3. Match targetItag in responseToUse to get NewPipe's playable URL for that exact Spanish track
@@ -462,8 +484,8 @@ object YTPlayerUtils {
                 ?: format
         } else format
 
-        format = if (selectedDirectUrl != null) urlFormat.copy(url = selectedDirectUrl) else urlFormat
-        val streamUrl = selectedDirectUrl ?: findUrlOrNull(
+        format = if (decodedUrl != null) urlFormat.copy(url = decodedUrl) else urlFormat
+        val streamUrl = decodedUrl ?: findUrlOrNull(
             urlFormat, videoId, responseToUse,
             skipNewPipe = wasOriginallyAgeRestricted || isMultiLangVideo,
         ) ?: findUrlOrNull(
@@ -506,6 +528,7 @@ object YTPlayerUtils {
                 "isPrivatelyOwnedTrack=$isPrivatelyOwnedTrack")
 
         if (needsNTransform) {
+            AudioStartupTrace.event("transform_start") { "video=$videoId client=${currentClient.clientName}" }
             try {
                 Timber.tag(TAG).d("Applying n-transform to stream URL...")
                 Timber.tag(TAG).d("  Original URL length: ${activeUrl.length}")
@@ -538,6 +561,8 @@ object YTPlayerUtils {
                 Timber.tag(TAG).e(e, "N-transform or pot append failed: ${e.message}")
                 Timber.tag(TAG).e("Stack trace: ${e.stackTraceToString().take(500)}")
                 // Continue with original URL
+            } finally {
+                AudioStartupTrace.event("transform_end") { "video=$videoId client=${currentClient.clientName}" }
             }
         } else {
             Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
@@ -546,6 +571,9 @@ object YTPlayerUtils {
         if (prioritizeMusicStartup && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
             !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
             return null
+        }
+        AudioStartupTrace.event("client_audio_ready") {
+            "video=$videoId client=${currentClient.clientName} itag=${format.itag} exact=$directVerified"
         }
         return ResolvedClientAudio(format, activeUrl, directVerified, checkMusicMedia)
     }
@@ -642,9 +670,12 @@ object YTPlayerUtils {
         prioritizeMusicStartup: Boolean = false,
     ): Result<PlaybackData> = runCatching {
         val streamStartedAt = android.os.SystemClock.elapsedRealtime()
-        // Same NewPipe extraction as before, now overlapping authentication and client metadata.
-        // Results are used only where the old path used NewPipe; language/format guards stay intact.
-        val warmStreams = extractionScope.async { extractedStreams(videoId) }
+        AudioStartupTrace.event("youtube_start") { "video=$videoId" }
+        val audioOnly = prioritizeMusicStartup && YouTube.cookie == null && !AudioStartupTrace.referenceResolver
+        val warmStreams = extractionScope.async {
+            val audio = if (audioOnly) extractedStreams(videoId, audioOnly = true) else emptyList()
+            audio.ifEmpty { extractedStreams(videoId) }
+        }
         // The first anonymous client sends neither signatureTimestamp nor PoToken in InnerTube.
         // Fetch its identical request during authentication; consume it only at its original turn.
         val earlyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -844,6 +875,9 @@ object YTPlayerUtils {
                 }
                 Log.i("SpotidroidStartup", "ytClient[${clientIndex}] latency=${android.os.SystemClock.elapsedRealtime() - startedClientAt}ms " +
                     "status=${streamPlayerResponse?.playabilityStatus?.status}")
+                AudioStartupTrace.event("client_response") {
+                    "video=$videoId index=$clientIndex status=${streamPlayerResponse?.playabilityStatus?.status}"
+                }
                 dumpAudioFormats("CLIENT_${client.clientName}", streamPlayerResponse)
             }
 
@@ -1146,6 +1180,7 @@ object YTPlayerUtils {
     /** Resolve only the already-selected audio format, without re-extracting the whole video. */
     private suspend fun resolveSelectedAudioDirect(
         format: PlayerResponse.StreamingData.Format, videoId: String, response: PlayerResponse,
+        boundedProbe: Boolean = false,
     ): String? { return try {
         var url = findUrlOrNull(format, videoId, response, skipNewPipe = true)
         if (url?.startsWith("https://") != true) null else {
@@ -1156,9 +1191,46 @@ object YTPlayerUtils {
                 // An unchanged throttle signature is not a successful fast resolution.
                 if (url == original) return null
             }
-            if (languageMatchesUrl(format.copy(url = url), trackLang(format)) && probeDirectAudio(url)) url else null
+            if (languageMatchesUrl(format.copy(url = url), trackLang(format)) && probeDirectAudio(url, boundedProbe)) url else null
         }
     } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled } catch (_: Exception) { null }
+    }
+
+    /** The extractor URL is already deciphered. Verify the exact format before reusing it. */
+    private fun verifyExtractedAudio(
+        format: PlayerResponse.StreamingData.Format,
+        videoId: String,
+        streams: List<Pair<Int, String>>,
+    ): String? {
+        val url = streams.firstOrNull { it.first == format.itag }?.second ?: return null
+        if (!url.startsWith("https://") || !languageMatchesUrl(format.copy(url = url), trackLang(format))) {
+            return null
+        }
+        // Without a transform to avoid, the regular validation below already checks this URL.
+        if (Uri.parse(url).getQueryParameter("n") == null) return null
+        AudioStartupTrace.event("exact_check_start") { "video=$videoId route=extract" }
+        return try {
+            url.takeIf { probeDirectAudio(it, boundedProbe = true) }
+        } finally {
+            AudioStartupTrace.event("exact_check_end") { "video=$videoId route=extract" }
+        }
+    }
+
+    private val boundedMediaProbe by lazy {
+        httpClient.newBuilder().callTimeout(425, TimeUnit.MILLISECONDS).build()
+    }
+
+    private fun boundedRangeStatus(url: String): Int {
+        val started = android.os.SystemClock.elapsedRealtime()
+        val request = okhttp3.Request.Builder().url(url)
+            .header("User-Agent", PLAYBACK_USER_AGENT).header("Range", "bytes=0-0").build()
+        try {
+            return boundedMediaProbe.newCall(request).execute().use { response ->
+                if (response.isSuccessful && response.body.source().exhausted()) -1 else response.code
+            }
+        } finally {
+            AudioStartupTrace.event("media_probe_end") { "ms=${android.os.SystemClock.elapsedRealtime()-started}" }
+        }
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -1184,10 +1256,11 @@ object YTPlayerUtils {
         }
     }
     /** Only real HTTP success can bypass extraction. Failure retains the complete old route. */
-    private fun probeDirectAudio(url: String): Boolean {
+    private fun probeDirectAudio(url: String, boundedProbe: Boolean): Boolean {
         if (wasRejected(url)) return false
         return try {
-            playbackRangeStatus(url) in 200..299
+            val status = if (boundedProbe) boundedRangeStatus(url) else playbackRangeStatus(url)
+            status in 200..299
         } catch (_: Exception) { false }
     }
 
@@ -1195,7 +1268,7 @@ object YTPlayerUtils {
         Timber.tag(logTag).d("Validating stream URL status via GET Range bytes=0-0")
         try {
             val code = if (rejectDenied) {
-                playbackRangeStatus(url)
+                if (AudioStartupTrace.referenceResolver) playbackRangeStatus(url) else boundedRangeStatus(url)
             } else {
                 val requestBuilder = okhttp3.Request.Builder()
                     .get().addHeader("Range", "bytes=0-0").url(url)
