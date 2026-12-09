@@ -3,6 +3,12 @@ package com.music.spotui.di
 import java.text.Normalizer
 
 internal object RecordingSelectionPolicy {
+    fun compatibleAudioDuration(expected: Int?, actual: Int?): Boolean {
+        if (expected == null || actual == null || expected <= 0 || actual <= 0) return true
+        // Long introductions and outros can indicate a different recording.
+        return kotlin.math.abs(expected - actual) <= (expected / 14).coerceIn(8, 18)
+    }
+
     private val accents = Regex("""\p{Mn}+""")
     private val karaoke = Regex("""\b(karaoke|sing[ -]?along)\b""")
     private val noVocals = Regex("""\b(instrumental|backing track|no vocals?|without vocals?|minus one|off[ -]vocal|sin voz|sin voces|sin letra|pista de acompanamiento)\b""")

@@ -9,7 +9,7 @@ import com.music.spotui.data.preferences.getAppLanguage
 private val uiLanguagePairs: List<Pair<String, String>> = listOf(
     "Advanced options" to "Opciones avanzadas",
     "Music recording selector" to "Selector de canciones",
-    "New recording selector" to "Selector nuevo",
+    "Optimized recording selector" to "Selector optimizado",
     "Classic selector" to "Selector clásico",
     "Choose how Spotidroid matches music recordings." to "Elige cómo busca Spotidroid la grabación de cada canción.",
     "Preload upcoming audio" to "Precargar audio de la cola",
