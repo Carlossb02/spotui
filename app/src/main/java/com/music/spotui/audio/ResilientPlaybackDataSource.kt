@@ -31,10 +31,7 @@ class ResilientPlaybackDataSource(
         baseDataSpec = dataSpec
         bytesReadFromBase = 0L
         readRetryCount = 0
-        AudioStartupTrace.event("media_open_start") { "position=${dataSpec.position}" }
-        return upstream.open(dataSpec).also {
-            AudioStartupTrace.event("media_open_ready")
-        }
+        return upstream.open(dataSpec)
     }
 
     override fun read(
@@ -45,10 +42,7 @@ class ResilientPlaybackDataSource(
         while (true) {
             try {
                 val read = upstream.read(buffer, offset, length)
-                if (read > 0) {
-                    if (bytesReadFromBase == 0L) AudioStartupTrace.event("media_first_bytes")
-                    bytesReadFromBase += read
-                }
+                if (read > 0) bytesReadFromBase += read
                 return read
             } catch (error: IOException) {
                 if (!error.isRecoverableUnexpectedEnd() || !reopenAfterUnexpectedEnd()) {
