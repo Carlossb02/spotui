@@ -65,7 +65,20 @@ internal object RecordingSearch {
             } else null
             val candidates = releases + albumSearch?.await().orEmpty() +
                 videoSearch?.await().orEmpty() + audioVideos?.await().orEmpty()
-            rank(candidates).ifEmpty { rank(candidates, allowFeaturedCredits = true) }
+            val ranked = rank(candidates).ifEmpty { rank(candidates, allowFeaturedCredits = true) }
+            if (ranked.isNotEmpty()) return@coroutineScope ranked
+
+            // Repeat discovery without the album, edition suffix, or artist-first
+            // ordering. The same authoritative recording checks still apply.
+            val plain = titleAndArtist(track)
+            if (plain.isBlank()) return@coroutineScope emptyList()
+            val songs = plain.takeUnless { it.equals(seed, ignoreCase = true) ||
+                albumSearch != null && it.equals(withAlbum(track), ignoreCase = true) }
+                ?.let { phrase -> async { search(phrase, Shelf.SONGS) } }
+            val videos = plain.takeIf { useVideo && !it.equals(withAlbum(discoveryTarget()), ignoreCase = true) }
+                ?.let { phrase -> async { search(phrase, Shelf.VIDEOS) } }
+            val retried = songs?.await().orEmpty() + videos?.await().orEmpty()
+            rank(retried).ifEmpty { rank(retried, allowFeaturedCredits = true) }
         } finally {
             releaseAudio.cancel()
             releaseVideos?.cancel()

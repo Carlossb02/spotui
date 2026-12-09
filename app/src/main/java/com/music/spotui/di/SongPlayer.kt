@@ -3276,6 +3276,7 @@ object SongPlayer {
         fullSearch: Boolean = false, bypassCache: Boolean = false,
         rejected: Set<String> = emptySet(), warmAudio: ((String) -> Unit)? = null,
         includeOfficialAudioVideos: Boolean = false,
+        onSearch: ((RecordingSearch.Shelf, String, Int) -> Unit)? = null,
     ): List<String> {
         val started = SystemClock.elapsedRealtime()
         AudioStartupTrace.event("selector_start")
@@ -3310,7 +3311,9 @@ object SongPlayer {
             search = { phrase, shelf ->
                 val filter = if (shelf == RecordingSearch.Shelf.SONGS) YouTube.SearchFilter.FILTER_SONG
                     else YouTube.SearchFilter.FILTER_VIDEO
-                sharedYouTubeSearch(phrase, filter).mapNotNull { item ->
+                val hits = sharedYouTubeSearch(phrase, filter)
+                onSearch?.invoke(shelf, phrase, hits.size)
+                hits.mapNotNull { item ->
                     if (item.isEpisode || item.musicVideoType == "MUSIC_VIDEO_TYPE_PODCAST_EPISODE") null
                     else RecordingMatcher.Candidate(
                         item.id, item.title, item.artists.map { it.name }, item.album?.name, item.duration,
@@ -4994,8 +4997,10 @@ object SongPlayer {
     internal suspend fun preloadReport(context:Context):String {
         val snapshot=withContext(Dispatchers.Main) {
             val q=boundState?.queue?.value.orEmpty();val index=boundState?.currentQueueIndex() ?: -1
+            val buffered = player?.takeIf { currentRequest.isNotBlank() && loadedQuery == currentRequest }
+                ?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0L) } ?: 0L
             Triple(q.drop(index.coerceAtLeast(0)).take(6),
-                ((player?.bufferedPosition ?: 0)-(player?.currentPosition ?: 0)).coerceAtLeast(0),index)
+                buffered,index)
         }
         return buildString {
             appendLine("$currentSource · $currentQuality")
@@ -5008,6 +5013,11 @@ object SongPlayer {
                 } ?: 0L
                 appendLine("${song.title}: ${bytes/1024} KB · ${status?.state ?: "Current / not queued"} · target=${(status?.target ?: 0)/1024} KB")
             }
+            val stages = resolutionLogs.toList().takeLast(10)
+            if (stages.isNotEmpty()) {
+                appendLine()
+                stages.forEach { appendLine(it) }
+            }
         }
     }
     internal suspend fun debugMatch(song:com.music.spotui.data.entity.SongsModel,context:Context):String {
@@ -5016,9 +5026,11 @@ object SongPlayer {
         awaitAudioStartup()
         val mode = if (song.url.startsWith("yt_ep:")) RecordingSelectorMode.CLASSIC else recordingSelectorMode(context)
         val start = SystemClock.elapsedRealtime()
+        val searches = java.util.concurrent.ConcurrentLinkedQueue<String>()
         val ids = when (mode) {
             RecordingSelectorMode.NEW -> selectRecording(song.url, context, forPlayback = false,
-                metadataLookup = { ensureSpotifyMatchMetadata(song.url, context) }, bypassCache = true)
+                metadataLookup = { ensureSpotifyMatchMetadata(song.url, context) }, bypassCache = true,
+                onSearch = { shelf, phrase, count -> searches.add("$shelf · $phrase · $count") })
             RecordingSelectorMode.CLASSIC -> resolveVideoCandidates(song.url, forPlayback = false, bypassCache = true)
         }
         val elapsed = SystemClock.elapsedRealtime() - start
@@ -5028,7 +5040,14 @@ object SongPlayer {
         }.ifBlank {"No matching recording found."}
         val language = com.music.spotui.data.preferences.SpotidroidLanguage.current
         val label = com.music.spotui.util.localizedUiText(mode.label, language)
-        return "$label · $elapsed ms\n\n$details"
+        return buildString {
+            append("$label · $elapsed ms\n\n$details")
+            if (ids.isEmpty() && mode == RecordingSelectorMode.NEW) {
+                val target = recordingTarget(song.url)
+                append("\n\n${target.title} · ${target.artist} · ${target.album.orEmpty()} · ${target.duration ?: "?"} s")
+                searches.forEach { append("\n$it") }
+            }
+        }
     }
 
     fun onNormalizationSettingChanged(context: Context) {
