@@ -10,6 +10,7 @@ private const val SUFFIX_TIER = "_tier"
 private const val SUFFIX_EXPIRES = "_exp"
 private const val SUFFIX_PROOF = "_proof"
 private const val SUFFIX_PROOF_EXPIRES = "_proof_exp"
+private const val SUFFIX_NETWORK = "_network"
 
 /**
  * Returns a cached (url, source, quality) triple if the entry exists, has not
@@ -21,9 +22,13 @@ fun getCachedStream(
     context: Context,
     query: String,
     expectedTier: String? = null,
+    networkHandle: Long? = null,
 ): Triple<String, String, String>? {
     val prefs = context.getSharedPreferences(PREF_STREAM_CACHE, Context.MODE_PRIVATE)
     val url = prefs.getString(query + SUFFIX_URL, null) ?: return null
+    val source = prefs.getString(query + SUFFIX_SOURCE, "YouTube") ?: "YouTube"
+    if (source == "YouTube" && networkHandle != null &&
+        prefs.getLong(query + SUFFIX_NETWORK, -1L) != networkHandle) return null
     val cachedTier = prefs.getString(query + SUFFIX_TIER, null)
     if (expectedTier != null && cachedTier != expectedTier) {
         return null
@@ -40,10 +45,10 @@ fun getCachedStream(
             .remove(query + SUFFIX_EXPIRES)
             .remove(query + SUFFIX_PROOF)
             .remove(query + SUFFIX_PROOF_EXPIRES)
+            .remove(query + SUFFIX_NETWORK)
             .apply()
         return null
     }
-    val source = prefs.getString(query + SUFFIX_SOURCE, "YouTube") ?: "YouTube"
     val quality = prefs.getString(query + SUFFIX_QUALITY, "") ?: ""
     return Triple(url, source, quality)
 }
@@ -52,11 +57,12 @@ fun getCachedStream(
 @Synchronized
 internal fun getVerifiedCachedStream(
     context: Context, query: String, tier: String, fingerprint: String,
+    networkHandle: Long?,
 ): Triple<String, String, String>? {
     val prefs = context.getSharedPreferences(PREF_STREAM_CACHE, Context.MODE_PRIVATE)
     if (prefs.getString(query + SUFFIX_PROOF, null) != fingerprint ||
         prefs.getLong(query + SUFFIX_PROOF_EXPIRES, 0L) <= System.currentTimeMillis()) return null
-    return getCachedStream(context, query, tier)?.takeIf { it.second == "YouTube" }
+    return getCachedStream(context, query, tier, networkHandle)?.takeIf { it.second == "YouTube" }
 }
 
 /**
@@ -75,6 +81,7 @@ fun setCachedStream(
     qualityTier: String = "",
     matchProof: String? = null,
     proofValidForMs: Long = 0L,
+    networkHandle: Long? = null,
 ) {
     if (url.isBlank() || expiresInSeconds <= 0) return
     val expiresAt = System.currentTimeMillis() + expiresInSeconds * 1000L
@@ -87,6 +94,7 @@ fun setCachedStream(
         .putLong(query + SUFFIX_EXPIRES, expiresAt)
         .putString(query + SUFFIX_PROOF, matchProof)
         .putLong(query + SUFFIX_PROOF_EXPIRES, minOf(expiresAt, System.currentTimeMillis() + proofValidForMs))
+        .putLong(query + SUFFIX_NETWORK, networkHandle ?: -1L)
         .apply()
 }
 
@@ -102,6 +110,7 @@ fun clearCachedStream(context: Context, query: String) {
         .remove(query + SUFFIX_EXPIRES)
         .remove(query + SUFFIX_PROOF)
         .remove(query + SUFFIX_PROOF_EXPIRES)
+        .remove(query + SUFFIX_NETWORK)
         .apply()
 }
 

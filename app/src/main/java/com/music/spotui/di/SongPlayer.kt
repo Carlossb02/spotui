@@ -762,8 +762,7 @@ object SongPlayer {
 
         val activeEdit=!reloadIfPlaying && ((songId!=null && songId!=0 && songId!=-1 && songId==boundState?.songId?.value) || boundState?.songUrl?.value==songUrl)
         invalidateResolvedStream(songUrl,preserveMedia=activeEdit)
-        streamResolutions.cancel(songUrl to null)
-        RecordingSelectorMode.entries.forEach { streamResolutions.cancel(songUrl to it) }
+        streamResolutions.cancelMatching { it.first == songUrl }
         // The exact query can be a Spotify synthetic search URI rather than a
         // Spotify ID. Map that URI to the same key the UI used to save the override.
         if (songId != null && songId != 0) {
@@ -942,10 +941,9 @@ object SongPlayer {
         mediaId: String? = null,
         isRecovery: Boolean = false,
         recoveryVideoId: String? = null,
-        recoveryDelayMs: Long = 0L,
     ) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            onPlayerThread { playSong(song, context.applicationContext, mediaId, isRecovery, recoveryVideoId, recoveryDelayMs) }
+            onPlayerThread { playSong(song, context.applicationContext, mediaId, isRecovery, recoveryVideoId) }
             return
         }
         if(isRecovery && com.music.spotui.sync.CloudPlayback.remotePlaying()!=null)return
@@ -1157,7 +1155,7 @@ object SongPlayer {
             try {
                 AudioStartupTrace.event("resolution_start")
                 val streamUrl = resolveForegroundAudio(
-                    song, appContext, requestWakeTag, isRecovery, recoveryVideoId, recoveryDelayMs,
+                    song, appContext, requestWakeTag, isRecovery, recoveryVideoId,
                 ) ?: run {
                     withContext(Dispatchers.Main) {
                         if (playbackGeneration.get() == requestGeneration) {
@@ -1576,11 +1574,13 @@ object SongPlayer {
 
     @Volatile private var startupTapAtMs = 0L
     private var measuredStartupGeneration = -1L
-    private val streamResolutions = com.music.spotui.util.SharedWork<Pair<String, RecordingSelectorMode?>, String?>(scope)
+    private val streamResolutions = com.music.spotui.util.SharedWork<Triple<String, RecordingSelectorMode?, Long?>, String?>(scope)
+
+    private fun playbackNetworkHandle(context: Context): Long? =
+        context.getSystemService(ConnectivityManager::class.java)?.activeNetwork?.networkHandle
 
     private suspend fun resolveForegroundAudio(
         song: String, context: Context, wakeTag: String, isRecovery: Boolean, recoveryVideoId: String?,
-        recoveryDelayMs: Long,
     ): String? {
         if (com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) ||
             song.startsWith("sync_pending:") || song.startsWith("file://") || song.startsWith("content://")) {
@@ -1590,54 +1590,50 @@ object SongPlayer {
             updateResolveStatus(true, "Esperando conexión…")
             releaseWakeLock(wakeTag)
             com.music.spotui.sync.ConnectionState.install(context)
-            val resume = combine(com.music.spotui.sync.ConnectionState.online, playbackRequested) { online, requested ->
-                when {
-                    !requested -> false
-                    online -> true
-                    else -> null
-                }
-            }.first { it != null }
+            val resume = withTimeoutOrNull(com.music.spotui.audio.PlaybackFailureRecovery.OFFLINE_WAIT_MS) {
+                combine(com.music.spotui.sync.ConnectionState.online, playbackRequested) { online, requested ->
+                    when {
+                        !requested -> false
+                        online -> true
+                        else -> null
+                    }
+                }.first { it != null }
+            }
             if (resume != true) return false
             acquireWakeLock(context, wakeTag, 60_000L)
             return true
         }
 
-        suspend fun waitToRetry(delayMs: Long): Boolean {
-            releaseWakeLock(wakeTag)
-            if (!isNetworkAvailable(context)) return waitForConnection()
-            updateResolveStatus(true, "Esperando audio…")
-            // End the wait immediately on Pause. Skip, Stop and task dismissal
-            // cancel the foreground job and its pending retries.
-            withTimeoutOrNull(delayMs) { playbackRequested.first { !it } }
-            if (!playWhenResolved) return false
-            if (!isNetworkAvailable(context)) return waitForConnection()
-            acquireWakeLock(context, wakeTag, 60_000L)
-            return true
-        }
-
-        if (recoveryDelayMs > 0) {
-            if (!waitToRetry(recoveryDelayMs)) return null
-        } else if (isRecovery && !isNetworkAvailable(context) && !waitForConnection()) return null
-        var failedAttempts = 0
-        while (true) {
-            val url = try {
-                resolveStreamUrl(
-                    song, context, forPlayback = true, recoveryVideoId = recoveryVideoId,
-                    useFullTransport = failedAttempts % 2 != 0 || recoveryDelayMs > 0,
-                )
+        suspend fun attempt(fullTransport: Boolean): String? {
+            suspend fun resolve() = resolveStreamUrl(
+                song, context, forPlayback = true, recoveryVideoId = recoveryVideoId,
+                useFullTransport = fullTransport,
+            )
+            return try {
+                if (fullTransport || isRecovery) {
+                    withTimeoutOrNull(com.music.spotui.audio.PlaybackFailureRecovery.RECOVERY_TIMEOUT_MS) { resolve() }
+                } else resolve()
             } catch (cancelled: CancellationException) {
                 // A shared preload can be invalidated while the request that joined it is still active.
                 currentCoroutineContext().ensureActive()
                 null
             } catch (failure: Exception) {
-                Log.w(TAG, "Music source lookup failed; keeping playback pending", failure)
+                Log.w(TAG, "Music source lookup failed", failure)
                 null
             }
-            if (url != null || !playWhenResolved || boundState?.resolveError?.value != null) return url
-            val retryDelay = com.music.spotui.audio.PlaybackFailureRecovery.retryDelayMs(failedAttempts)
-            if (failedAttempts < Int.MAX_VALUE) failedAttempts++
-            if (!waitToRetry(retryDelay)) return null
         }
+
+        if (isRecovery && !isNetworkAvailable(context) && !waitForConnection()) return null
+        val url = attempt(fullTransport = false)
+        if (url != null || !playWhenResolved || boundState?.resolveError?.value != null) return url
+        if (isNetworkAvailable(context)) {
+            withTimeoutOrNull(com.music.spotui.audio.PlaybackFailureRecovery.RESOLUTION_RETRY_DELAY_MS) {
+                playbackRequested.first { !it }
+            }
+        } else if (!waitForConnection()) return null
+        if (!playWhenResolved) return null
+        updateResolveStatus(true, "Renovando enlace de audio…")
+        return attempt(fullTransport = true)
     }
 
     internal suspend fun resolveStreamUrl(
@@ -1671,7 +1667,7 @@ object SongPlayer {
         }
         val startedAtMs = android.os.SystemClock.elapsedRealtime()
         val selector = if (song.startsWith("yt_ep:")) null else recordingSelectorMode(appContext)
-        val resolutionKey = song to selector
+        val resolutionKey = Triple(song, selector, if (selector != null) playbackNetworkHandle(appContext) else null)
         suspend fun resolve(): String? = withResolutionPreparation(
             prepare = { ensureSpotifyMatchMetadata(song, appContext) },
             warmup = {
@@ -1768,6 +1764,8 @@ object SongPlayer {
         recoveryVideoId: String?, useFullTransport: Boolean): String? {
 
         val quality = com.music.spotui.data.preferences.currentStreamingQuality(appContext)
+        val network = if (selector != null) playbackNetworkHandle(appContext) else null
+        val reuseSignedAudio = !useFullTransport && recoveryVideoId == null
         if (song.startsWith("yt_local:")) {
             val videoId = song.removePrefix("yt_local:")
             if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
@@ -1881,10 +1879,12 @@ object SongPlayer {
                     alt.value
                 }
                 alt.isYouTube -> {
-                    if (sourceCache[song] == "Alternative YouTube" && qualityTierCache[song] == expectedTier &&
+                    if (reuseSignedAudio && sourceCache[song] == "Alternative YouTube" && qualityTierCache[song] == expectedTier &&
                         (streamExpiresAt[song] ?: 0L) > System.currentTimeMillis() + 30_000L &&
                         StreamSelections.get(appContext, song)?.videoId == alt.value) {
-                        streamCache[song]?.let { cached ->
+                        streamCache[song]?.takeIf {
+                            network == null || YTPlayerUtils.networkForPlaybackUrl(it) == network
+                        }?.let { cached ->
                             if (forPlayback) {
                                 currentSource = "Alternative YouTube"
                                 currentQuality = qualityCache[song].orEmpty()
@@ -1944,6 +1944,12 @@ object SongPlayer {
 
         fun startingPlayback() = forPlayback || (currentRequest == song && playbackResolving)
         val networkAvailable = isNetworkAvailable(appContext)
+        val diskStreamBeforeVerification = if (reuseSignedAudio) {
+            com.music.spotui.data.preferences.getCachedStream(appContext, song, networkHandle = network)
+        } else null
+        fun reusableMusicUrl(url: String): Boolean = reuseSignedAudio &&
+            ((sourceCache[song] ?: "YouTube") != "YouTube" || network == null ||
+                YTPlayerUtils.networkForPlaybackUrl(url) == network || diskStreamBeforeVerification?.first == url)
         // A previously selected recording needs no new Spotify round trip just
         // because its metadata verification TTL elapsed. Edits, quality/content
         // changes, invalidation or an expiring URL all reject this fast path.
@@ -1955,7 +1961,7 @@ object SongPlayer {
         } }
         expectedTier = matchTier()
         preparedPlayback.get(song, preparedMatchInput(song, expectedTier), System.currentTimeMillis())?.let { url ->
-            if (streamCache[song] == url && sourceCache[song] == "YouTube") {
+            if (streamCache[song] == url && sourceCache[song] == "YouTube" && reusableMusicUrl(url)) {
                 if (forPlayback) {
                     currentSource = "YouTube"
                     currentQuality = qualityCache[song].orEmpty()
@@ -1965,9 +1971,9 @@ object SongPlayer {
                 return url
             }
         }
-        if (selector == RecordingSelectorMode.NEW && networkAvailable) {
+        if (reuseSignedAudio && selector == RecordingSelectorMode.NEW && networkAvailable) {
             val cached = persistentMatchFingerprint(song, expectedTier, appContext)?.let { proof ->
-                com.music.spotui.data.preferences.getVerifiedCachedStream(appContext, song, expectedTier, proof)
+                com.music.spotui.data.preferences.getVerifiedCachedStream(appContext, song, expectedTier, proof, network)
             }
             if (cached != null) {
                 val (url, source, cachedQuality) = cached
@@ -1989,11 +1995,12 @@ object SongPlayer {
         }
         // Older stored SongsModel records defaulted every GQL track to false.
         // Verify those snapshots before reusing either URL or candidate caches.
-        val diskStreamBeforeVerification = com.music.spotui.data.preferences.getCachedStream(appContext, song)
+        val reusableMemoryStream = streamCache[song]?.takeIf(::reusableMusicUrl)
         val reusableStream = if (selector == RecordingSelectorMode.NEW) {
-            (streamCache.containsKey(song) && qualityTierCache[song] == expectedTier) ||
-                com.music.spotui.data.preferences.getCachedStream(appContext, song, expectedTier) != null
-        } else streamCache.containsKey(song) || diskStreamBeforeVerification != null
+            (reusableMemoryStream != null && qualityTierCache[song] == expectedTier) ||
+                (diskStreamBeforeVerification != null &&
+                    com.music.spotui.data.preferences.getCachedStream(appContext, song, expectedTier, network) != null)
+        } else reusableMemoryStream != null || diskStreamBeforeVerification != null
         if (recoveryVideoId == null && networkAvailable && flacSpotifyId != null && reusableStream) {
             if (!hasRecentVerifiedMetadata(song)) metadataLookup()
             else ensureMatchingContentRating(song, flacSpotifyId, appContext)
@@ -2012,7 +2019,7 @@ object SongPlayer {
             qualityCache.remove(song)
             qualityTierCache.remove(song)
         }
-        streamCache[song]?.let { url ->
+        streamCache[song]?.takeIf(::reusableMusicUrl)?.let { url ->
             if (qualityTierCache[song] == expectedTier || (selector == null && qualityTierCache[song] == null && song !in editedMatchQueries)) {
                 if (startingPlayback() || !networkAvailable || hasCachedAudioPrefix(appContext, flacSpotifyId, url) ||
                     streamStillValid(song, url)) {
@@ -2045,7 +2052,8 @@ object SongPlayer {
         }
         diskStreamBeforeVerification?.let {
             com.music.spotui.data.preferences.getCachedStream(appContext, song,
-                expectedTier = if (selector != null || networkAvailable || song in editedMatchQueries) expectedTier else null)
+                expectedTier = if (selector != null || networkAvailable || song in editedMatchQueries) expectedTier else null,
+                networkHandle = network)
         }?.let { (url, source, cachedQuality) ->
             if (startingPlayback() || !networkAvailable || hasCachedAudioPrefix(appContext, flacSpotifyId, url) ||
                 streamStillValid(song, url)) {
@@ -2127,6 +2135,7 @@ object SongPlayer {
             appContext, song, playback.streamUrl, "YouTube", ytQuality,
             playback.streamExpiresInSeconds, qualityTier = expectedTier, matchProof = matchProof,
             proofValidForMs = if (matchProof != null) (VERIFIED_MATCH_TTL_MS - proofAge).coerceAtLeast(0L) else 0L,
+            networkHandle = YTPlayerUtils.networkForPlaybackUrl(playback.streamUrl),
         )
         return playback.streamUrl
     }

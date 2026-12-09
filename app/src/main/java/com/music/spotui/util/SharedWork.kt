@@ -46,6 +46,13 @@ internal class SharedWork<K, V>(private val scope: CoroutineScope) {
         job?.cancel()
     }
 
+    fun cancelMatching(matches: (K) -> Boolean) {
+        val jobs = synchronized(lock) {
+            entries.keys.filter(matches).mapNotNull { entries.remove(it)?.job }
+        }
+        jobs.forEach { it.cancel() }
+    }
+
     suspend fun cancelAllAndJoin() {
         val jobs = synchronized(lock) { entries.values.map { it.job }.also { entries.clear() } }
         jobs.forEach { it.cancel() }

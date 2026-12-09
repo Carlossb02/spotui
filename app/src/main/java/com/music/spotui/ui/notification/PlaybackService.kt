@@ -479,21 +479,17 @@ class PlaybackService : MediaLibraryService() {
             interruptedConnection, remoteAudio,
         )
         val position = SongPlayer.positionForStreamRecovery(songUrl)
-        val renewYoutubeAudio = expiredUrl ||
-            (recovery == PlaybackFailureRecovery.WAIT_FOR_SOURCE && youtubeCdn && !interruptedConnection)
+        val renewYoutubeAudio = youtubeCdn && recovery == PlaybackFailureRecovery.RESOLVE_SOURCE
         val videoId = if (renewYoutubeAudio) (mediaUri ?: httpFailure?.dataSpec?.uri)?.toString()?.let {
             SongPlayer.invalidateRejectedMusicUrl(songUrl, it, applicationContext)
         } else null
         when (recovery) {
-            PlaybackFailureRecovery.RESOLVE_SOURCE, PlaybackFailureRecovery.WAIT_FOR_SOURCE -> {
-                val wait = if (recovery == PlaybackFailureRecovery.WAIT_FOR_SOURCE) {
-                    PlaybackFailureRecovery.retryDelayMs(maxOf(2, musicSourceRefreshes))
-                } else 0L
-                if (musicSourceRefreshes < Int.MAX_VALUE) musicSourceRefreshes++
+            PlaybackFailureRecovery.RESOLVE_SOURCE -> {
+                musicSourceRefreshes++
                 if (position > 0) SongPlayer.setRestorePoint(songUrl, position)
                 SongPlayer.playSong(
                     songUrl, applicationContext, songId.takeIf { it != 0 }?.let { "song/$it" },
-                    isRecovery = true, recoveryVideoId = videoId, recoveryDelayMs = wait,
+                    isRecovery = true, recoveryVideoId = videoId,
                 )
                 return
             }
