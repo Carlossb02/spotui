@@ -29,7 +29,6 @@ class MyApplication : Application(){
     override fun onCreate() {
         super.onCreate()
         instance = this
-        com.music.spotui.audio.AudioStartupTrace.configure(this)
         // Remove jobs persisted by old APKs, including the retired periodic job.
         val scheduler = getSystemService(android.app.job.JobScheduler::class.java)
         listOf(231702, 231703, com.music.spotui.data.api.SpotifyPendingWrites.JOB_ID)
