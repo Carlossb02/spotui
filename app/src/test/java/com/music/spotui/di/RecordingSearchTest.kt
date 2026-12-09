@@ -69,9 +69,10 @@ class RecordingSearchTest {
         val target = Track("Midas", "Skott", "Always Live For Always", 246, false)
         val audio = Candidate("catalogue", "Midas", listOf("Skott"), "Midas", 247, false, Source.CATALOGUE)
         val unrelated = audio.copy(id = "other", artists = listOf("Different artist"))
+        val concert = audio.copy(id = "concert", album = "Live at the Theatre")
         val result = RecordingSearch.find("Skott Midas", false, false, emptySet(), hint = target,
             loadTrack = { target },
-            search = { phrase, _ -> if (phrase == "Midas Skott") listOf(unrelated, audio) else emptyList() })
+            search = { phrase, _ -> if (phrase == "Midas Skott") listOf(unrelated, concert, audio) else emptyList() })
         assertEquals(listOf("catalogue"), result.map { it.candidate.id })
     }
 

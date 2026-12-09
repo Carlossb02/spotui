@@ -68,6 +68,9 @@ internal object RecordingMatcher {
     private val trailingVersions = setOf(Version.EXTENDED, Version.EDIT, Version.FASTER, Version.SLOWER, Version.VOCALS_ONLY, Version.INSTRUMENTAL, Version.KARAOKE)
     private val durationEdition = setOf(Version.EDIT, Version.REMASTER)
     private val contextualAlbum = setOf(Version.EXTENDED, Version.KARAOKE, Version.INSTRUMENTAL, Version.VOCALS_ONLY, Version.LIVE, Version.REMASTER, Version.DEMO, Version.COVER)
+    private val liveAlbumLabel = Regex(
+        """\b(?:live(?:$| (?:at|in|from|on stage|album|recording|sessions?)\b)|en vivo|en directo|ao vivo|in concert|concert|unplugged)\b"""
+    )
     private val compilation = Regex("""\b(?:best of|greatest hits|anthology|collection|essential)\b""")
     private val ordinal = Regex("""\b([1-9]|10)\s*[ao]\b|\b(primer[oa]?|segund[oa]|tercer[oa]?|cuart[oa]|quint[oa]|sext[oa]|septim[oa]|octav[oa]|noven[oa]|decim[oa])\b""")
     private val ordinals = listOf("primer", "segund", "tercer", "cuart", "quint", "sext", "septim", "octav", "noven", "decim")
@@ -128,7 +131,12 @@ internal object RecordingMatcher {
     private fun albumVersions(album: String?, baseTitle: String): Set<Version> {
         val text = words(album.orEmpty())
         if (text.replace(" ", "") == baseTitle) return emptySet()
-        return versionWords.filter { (version, pattern) -> version in contextualAlbum && pattern.containsMatchIn(text) }
+        val liveLabel = liveAlbumLabel.containsMatchIn(text) ||
+            brackets.findAll(fold(album.orEmpty())).any { words(it.value) == "live" }
+        return versionWords.filter { (version, pattern) ->
+            version in contextualAlbum && pattern.containsMatchIn(text) &&
+                (version != Version.LIVE || liveLabel)
+        }
             .mapTo(linkedSetOf()) { it.first }
     }
 
