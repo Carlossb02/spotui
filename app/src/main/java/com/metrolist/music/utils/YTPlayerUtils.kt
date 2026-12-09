@@ -42,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -298,7 +299,7 @@ object YTPlayerUtils {
     )
     private data class PlaybackKey(val video: String, val playlist: String?, val quality: AudioQuality,
         val metered: Boolean, val locale: String, val cookie: String?, val visitor: String?,
-        val skipValidation: Boolean, val prioritizeMusicStartup: Boolean)
+        val skipValidation: Boolean, val prioritizeMusicStartup: Boolean, val optimizedMusicTransport: Boolean)
     private data class ReadyPlayback(val data: PlaybackData, val expiresAt: Long)
     private val playbackCache = com.music.spotui.util.ExpiringLruCache<PlaybackKey, ReadyPlayback>(16, 60_000L)
     private val playbackWork = com.music.spotui.util.SharedWork<Pair<Long, PlaybackKey>, Result<PlaybackData>>(extractionScope)
@@ -314,10 +315,11 @@ object YTPlayerUtils {
         videoId: String, playlistId: String? = null, audioQuality: AudioQuality,
         connectivityManager: ConnectivityManager, skipValidation: Boolean = false,
         prioritizeMusicStartup: Boolean = false,
+        optimizedMusicTransport: Boolean = false,
     ): Result<PlaybackData> {
         val epoch = extractionGeneration.get()
         val key = PlaybackKey(videoId, playlistId, audioQuality, connectivityManager.isActiveNetworkMetered,
-            YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation, prioritizeMusicStartup)
+            YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation, prioritizeMusicStartup, optimizedMusicTransport)
         fun cached(): PlaybackData? = playbackCache.get(key)?.takeIf {
             android.os.SystemClock.elapsedRealtime() < it.expiresAt && !wasRejected(it.data.streamUrl)
         }?.data
@@ -325,7 +327,7 @@ object YTPlayerUtils {
         return playbackWork.await(epoch to key) {
             cached()?.let { return@await Result.success(it) }
             playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality, connectivityManager, skipValidation,
-                prioritizeMusicStartup)
+                prioritizeMusicStartup, optimizedMusicTransport)
                 .onSuccess { data ->
                     val ttl = minOf(60_000L, (data.streamExpiresInSeconds.toLong() - 90L).coerceAtLeast(0L) * 1000L)
                     if (ttl > 0 && data.videoDetails?.videoId == videoId) synchronized(extractionGeneration) {
@@ -359,7 +361,7 @@ object YTPlayerUtils {
         isUploadedTrack: Boolean,
         poToken: PoTokenResult?,
         skipValidation: Boolean,
-        prioritizeMusicStartup: Boolean,
+        avoidRejectedUrls: Boolean,
         checkedMediaUrls: HashMap<String, Boolean>,
     ): ResolvedClientAudio? {
         // 1. Find target format and itag using InnerTube response (which has audioTrack metadata for language selection)
@@ -543,7 +545,7 @@ object YTPlayerUtils {
             Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
         }
         val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
-        if (prioritizeMusicStartup && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
+        if (avoidRejectedUrls && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
             !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
             return null
         }
@@ -640,22 +642,25 @@ object YTPlayerUtils {
         connectivityManager: ConnectivityManager,
         skipValidation: Boolean = false,
         prioritizeMusicStartup: Boolean = false,
+        optimizedMusicTransport: Boolean = false,
     ): Result<PlaybackData> = runCatching {
         val streamStartedAt = android.os.SystemClock.elapsedRealtime()
         // Same NewPipe extraction as before, now overlapping authentication and client metadata.
         // Results are used only where the old path used NewPipe; language/format guards stay intact.
         val warmStreams = extractionScope.async { extractedStreams(videoId) }
-        // The first anonymous client sends neither signatureTimestamp nor PoToken in InnerTube.
-        // Fetch its identical request during authentication; consume it only at its original turn.
+        // Independent clients can be contacted during authentication. The
+        // response is only consumed at that client's original turn, with the
+        // same session and confirmed video ID. Failures get the ordinary request.
         val earlyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         fun requestSession() = listOf(YouTube.cookie, YouTube.visitorData, YouTube.dataSyncId,
             YouTube.locale.toString(), YouTube.proxy.toString(), YouTube.proxyAuth)
         val earlySession = requestSession()
-        val firstClient = STREAM_FALLBACK_CLIENTS.first()
-        val earlyResponse = if (!firstClient.useSignatureTimestamp && !firstClient.useWebPoTokens &&
-            !firstClient.loginRequired && !firstClient.loginSupported) earlyScope.async {
-            YouTube.player(videoId, playlistId, firstClient, null, null).getOrNull()
-        } else null
+        val earlyResponses = STREAM_FALLBACK_CLIENTS.take(if (optimizedMusicTransport) 3 else 1)
+            .mapIndexedNotNull { index, client ->
+                if (client.useSignatureTimestamp || client.useWebPoTokens || client.loginRequired ||
+                    client.loginSupported) null
+                else index to earlyScope.async { YouTube.player(videoId, playlistId, client, null, null).getOrNull() }
+            }.toMap()
         try {
         Timber.tag(TAG).d("=== PLAYER RESPONSE FOR PLAYBACK ===")
         Timber.tag(TAG).d("videoId: $videoId")
@@ -788,8 +793,16 @@ object YTPlayerUtils {
             if (nextClient.loginRequired && !isLoggedIn && YouTube.cookie == null) return
             val clientPoToken = if (nextClient.useWebPoTokens) poToken?.playerRequestPoToken else null
             prefetchedResponses[index] = fallbackScope.async {
-                val early = if (index == 0 && requestSession() == earlySession) earlyResponse?.await() else null
-                val confirmed = early?.playabilityStatus?.status == "OK" && early.videoDetails?.videoId == videoId
+                val early = if (requestSession() == earlySession) {
+                    try {
+                        earlyResponses[index]?.await()
+                    } catch (_: Exception) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        null
+                    }
+                } else null
+                val confirmed = early?.playabilityStatus?.status == "OK" && early.videoDetails?.videoId == videoId &&
+                    (index == 0 || early.streamingData?.adaptiveFormats.orEmpty().any { it.isAudio })
                 val requiresLogin = prioritizeMusicStartup && early?.playabilityStatus?.status == "LOGIN_REQUIRED"
                 if ((confirmed || requiresLogin) && requestSession() == earlySession) early
                 else {
@@ -877,7 +890,8 @@ object YTPlayerUtils {
                     videoId, client, currentClient, streamPlayerResponse, audioQuality,
                     connectivityManager, wasOriginallyAgeRestricted, fastAnonymousMusic,
                     warmStreams, isUploadedTrack, poToken, skipValidation,
-                    prioritizeMusicStartup, checkedMediaUrls,
+                    avoidRejectedUrls = prioritizeMusicStartup || optimizedMusicTransport,
+                    checkedMediaUrls = checkedMediaUrls,
                 ) ?: continue
                 format = selected.format
                 val activeUrl = selected.url

@@ -1148,6 +1148,7 @@ object SongPlayer {
                     if (startAt > 0L) p.setMediaItem(mediaItem, startAt)
                     else p.setMediaItem(mediaItem)
                     p.prepare()
+                    Log.i("SpotidroidStartup", "tapToPrepare=${SystemClock.elapsedRealtime() - startupTapAtMs}ms source=$currentSource")
                     if (pendingSeekQuery == song) pendingSeekQuery = null
                     restoreQuery = null
                     // Lossless providers do their own (unseen) matching: hold playback until the
@@ -1524,7 +1525,7 @@ object SongPlayer {
 
     @Volatile private var startupTapAtMs = 0L
     private var measuredStartupGeneration = -1L
-    private val streamResolutions = com.music.spotui.util.SharedWork<Pair<String, RecordingSelectorMode?>, String?>(scope)
+    private val streamResolutions = PlaybackResolutionWork<Pair<String, RecordingSelectorMode?>, String>(scope)
 
     internal suspend fun resolveStreamUrl(song: String, appContext: Context, forPlayback: Boolean = false): String? {
         while (clearingPlaybackCache) delay(25L)
@@ -1573,8 +1574,10 @@ object SongPlayer {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val retry = attempt > 0
                 if (retry) acquireWakeLock(appContext, "spotui:retry_resolve", 15_000L)
+                val backoffMs = 1000L * attempt
+                val attemptStarted = SystemClock.elapsedRealtime()
                 val value = try {
-                    if (retry) delay(1000L * attempt)
+                    if (retry) delay(backoffMs)
                     doResolveStreamUrl(song, appContext, forPlayback, metadata, selector)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
@@ -1582,15 +1585,16 @@ object SongPlayer {
                     Log.w(TAG, "Stream resolution attempt failed", failure)
                     null
                 } finally { if (retry) releaseWakeLock("spotui:retry_resolve") }
+                if (forPlayback) Log.i("SpotidroidStartup",
+                    "resolution attempt=${attempt + 1}/$maxAttempts total=${SystemClock.elapsedRealtime() - attemptStarted}ms " +
+                        "backoff=${backoffMs}ms success=${value != null}")
                 if (value != null) return@withResolutionPreparation value
                 attempt++
             }
             null
         }
         try {
-            val shared = streamResolutions.result(resolutionKey) { resolve() }
-            // A foreground request may inherit a one-attempt speculative miss.
-            val value = shared.value ?: if (forPlayback && shared.reused) streamResolutions.await(resolutionKey) { resolve() } else null
+            val value = streamResolutions.resolve(resolutionKey, forPlayback) { resolve() }
             if (value != null && forPlayback && currentRequest == song) {
                 sourceCache[song]?.let { source ->
                     currentSource = source
@@ -3785,7 +3789,7 @@ object SongPlayer {
         val audioWarmup = PlaybackWarmup<String>(CoroutineScope(currentCoroutineContext())) { id ->
             withTimeoutOrNull(20_000L) {
                 YTPlayerUtils.playerResponseForPlayback(id, audioQuality = audioQuality,
-                    connectivityManager = connectivityManager).getOrNull()
+                    connectivityManager = connectivityManager, optimizedMusicTransport = optimized).getOrNull()
             }
         }
         val warmAudio: ((String) -> Unit)? =
@@ -3812,6 +3816,7 @@ object SongPlayer {
                                 audioQuality = audioQuality,
                                 connectivityManager = connectivityManager,
                                 skipValidation = skipValidation,
+                                optimizedMusicTransport = optimized && !skipValidation,
                             ).onFailure { error ->
                                 lastYtFailureReason = error.message ?: "Stream failed"
                                 Log.w(TAG, "stream failed for $videoId (${error.message}) — trying next candidate for: ${searchTextForPlayback(query)}")
