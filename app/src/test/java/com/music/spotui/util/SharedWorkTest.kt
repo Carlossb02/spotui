@@ -48,6 +48,23 @@ class SharedWorkTest {
    assertEquals(6,work.await("a"){6})
   } finally {scope.cancel()}
  }
+ @Test fun invalidatingOneSongCancelsItsWorkAcrossNetworks() = runBlocking {
+  val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+  try {
+   val work = SharedWork<Pair<String, Long>, Int>(scope)
+   val oldNetwork = async(start = CoroutineStart.UNDISPATCHED) { work.await("song" to 4L) { awaitCancellation() } }
+   val newNetwork = async(start = CoroutineStart.UNDISPATCHED) { work.await("song" to 5L) { awaitCancellation() } }
+   val otherSong = async(start = CoroutineStart.UNDISPATCHED) { work.await("next" to 5L) { awaitCancellation() } }
+   work.cancelMatching { it.first == "song" }
+   oldNetwork.join()
+   newNetwork.join()
+   assertTrue(oldNetwork.isCancelled)
+   assertTrue(newNetwork.isCancelled)
+   assertTrue(otherSong.isActive)
+   otherSong.cancelAndJoin()
+   assertEquals(9, work.await("song" to 5L) { 9 })
+  } finally { scope.cancel() }
+ }
  @Test fun oldCompletionCannotRemoveReplacement() = runBlocking {
   val scope=CoroutineScope(SupervisorJob()+Dispatchers.Unconfined)
   try {

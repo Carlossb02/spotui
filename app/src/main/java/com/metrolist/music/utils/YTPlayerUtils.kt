@@ -264,11 +264,11 @@ object YTPlayerUtils {
     private val extractionWork = com.music.spotui.util.SharedWork<String, List<Pair<Int, String>>>(extractionScope)
     private val extractionCache = com.music.spotui.util.ExpiringLruCache<String, List<Pair<Int, String>>>(16, 60_000L)
     private val extractionGeneration = java.util.concurrent.atomic.AtomicLong()
-    private fun extractionKey(videoId: String, audioOnly: Boolean) =
-        "${YouTube.locale}|${YouTube.proxy}|${YouTube.visitorData}|$videoId|$audioOnly"
-    private suspend fun extractedStreams(videoId: String, audioOnly: Boolean = false): List<Pair<Int, String>> {
+    private fun extractionKey(videoId: String, audioOnly: Boolean, network: Long?) =
+        "${YouTube.locale}|${YouTube.proxy}|${YouTube.visitorData}|$videoId|$audioOnly|$network"
+    private suspend fun extractedStreams(videoId: String, audioOnly: Boolean, network: Long?): List<Pair<Int, String>> {
         val epoch = extractionGeneration.get()
-        val key = extractionKey(videoId, audioOnly)
+        val key = extractionKey(videoId, audioOnly, network)
         extractionCache.get(key)?.let { return it }
         return extractionWork.await("$epoch|$key") {
             extractionCache.get(key) ?: kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
@@ -310,23 +310,25 @@ object YTPlayerUtils {
         val streamExpiresInSeconds: Int,
     )
     private data class PlaybackKey(val video: String, val playlist: String?, val quality: AudioQuality,
-        val metered: Boolean, val locale: String, val cookie: String?, val visitor: String?,
+        val metered: Boolean, val network: Long?, val locale: String, val cookie: String?, val visitor: String?,
         val skipValidation: Boolean, val prioritizeMusicStartup: Boolean, val verifyRecoveryUrl: Boolean)
     private data class ReadyPlayback(val data: PlaybackData, val expiresAt: Long)
     private val playbackCache = com.music.spotui.util.ExpiringLruCache<PlaybackKey, ReadyPlayback>(16, 60_000L)
     private val playbackWork = com.music.spotui.util.SharedWork<Pair<Long, PlaybackKey>, Result<PlaybackData>>(extractionScope)
     private val rejectedMediaUrls = com.music.spotui.util.ExpiringLruCache<String, Unit>(32, 90_000L)
-    private val videoByMediaUrl = com.music.spotui.util.ExpiringLruCache<String, String>(64, 21_600_000L)
+    private data class ResolvedVideo(val id: String, val network: Long?)
+    private val videoByMediaUrl = com.music.spotui.util.ExpiringLruCache<String, ResolvedVideo>(64, 21_600_000L)
 
-    internal fun videoForPlaybackUrl(url: String): String? = videoByMediaUrl.get(url)
+    internal fun videoForPlaybackUrl(url: String): String? = videoByMediaUrl.get(url)?.id
+    internal fun networkForPlaybackUrl(url: String): Long? = videoByMediaUrl.get(url)?.network
 
     internal fun rejectPlaybackUrl(url: String) {
         rejectedMediaUrls.put(url, Unit)
         // A fresh player response can otherwise inherit the expired NewPipe URLs.
         // Leave the extraction work for the rest of the queue intact.
-        videoByMediaUrl.get(url)?.let { videoId ->
-            extractionCache.remove(extractionKey(videoId, audioOnly = true))
-            extractionCache.remove(extractionKey(videoId, audioOnly = false))
+        videoByMediaUrl.get(url)?.let { resolved ->
+            extractionCache.remove(extractionKey(resolved.id, audioOnly = true, network = resolved.network))
+            extractionCache.remove(extractionKey(resolved.id, audioOnly = false, network = resolved.network))
         }
     }
 
@@ -340,6 +342,7 @@ object YTPlayerUtils {
     ): Result<PlaybackData> {
         val epoch = extractionGeneration.get()
         val key = PlaybackKey(videoId, playlistId, audioQuality, connectivityManager.isActiveNetworkMetered,
+            connectivityManager.activeNetwork?.networkHandle,
             YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation, prioritizeMusicStartup,
             verifyRecoveryUrl)
         fun cached(): PlaybackData? = playbackCache.get(key)?.takeIf {
@@ -351,11 +354,14 @@ object YTPlayerUtils {
             playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality, connectivityManager, skipValidation,
                 prioritizeMusicStartup, verifyRecoveryUrl)
                 .mapCatching { data ->
+                    check(connectivityManager.activeNetwork?.networkHandle == key.network) {
+                        "Network changed while resolving the audio URL"
+                    }
                     check(!wasRejected(data.streamUrl)) { "Audio URL rejected by the player" }
                     data
                 }
                 .onSuccess { data ->
-                    videoByMediaUrl.put(data.streamUrl, videoId)
+                    videoByMediaUrl.put(data.streamUrl, ResolvedVideo(videoId, key.network))
                     val ttl = minOf(60_000L, (data.streamExpiresInSeconds.toLong() - 90L).coerceAtLeast(0L) * 1000L)
                     if (ttl > 0 && data.videoDetails?.videoId == videoId) synchronized(extractionGeneration) {
                         if (epoch == extractionGeneration.get()) playbackCache.put(key,
@@ -503,10 +509,12 @@ object YTPlayerUtils {
         format = if (decodedUrl != null) urlFormat.copy(url = decodedUrl) else urlFormat
         val streamUrl = decodedUrl ?: findUrlOrNull(
             urlFormat, videoId, responseToUse,
-            skipNewPipe = wasOriginallyAgeRestricted || isMultiLangVideo,
+            skipNewPipe = wasOriginallyAgeRestricted || isMultiLangVideo || verifyRecoveryUrl,
+            network = connectivityManager.activeNetwork?.networkHandle,
         ) ?: findUrlOrNull(
             targetFormat, videoId, responseToUse,
-            skipNewPipe = wasOriginallyAgeRestricted,
+            skipNewPipe = wasOriginallyAgeRestricted || verifyRecoveryUrl,
+            network = connectivityManager.activeNetwork?.networkHandle,
         )
 
         if (streamUrl.isNullOrBlank()) {
@@ -687,19 +695,24 @@ object YTPlayerUtils {
         verifyRecoveryUrl: Boolean = false,
     ): Result<PlaybackData> = runCatching {
         val streamStartedAt = android.os.SystemClock.elapsedRealtime()
+        val extractionNetwork = connectivityManager.activeNetwork?.networkHandle
         AudioStartupTrace.event("youtube_start") { "video=$videoId" }
         val audioOnly = prioritizeMusicStartup && YouTube.cookie == null && !AudioStartupTrace.referenceResolver
         val warmStreams = extractionScope.async {
             suspend fun extract(onlyAudio: Boolean): List<Pair<Int, String>> = try {
-                extractedStreams(videoId, audioOnly = onlyAudio)
+                extractedStreams(videoId, audioOnly = onlyAudio, network = extractionNetwork)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 Timber.tag(TAG).w(failure, "Auxiliary extraction failed for %s", videoId)
                 emptyList()
             }
-            val audio = if (audioOnly) extract(true) else emptyList()
-            audio.ifEmpty { extract(false) }
+            suspend fun extractPreferred() =
+                (if (audioOnly) extract(true) else emptyList()).ifEmpty { extract(false) }
+            // A stalled auxiliary extractor must not block every fallback client
+            // during recovery. The fetched player responses can still supply audio.
+            if (verifyRecoveryUrl) withTimeoutOrNull(3_500L) { extractPreferred() }.orEmpty()
+            else extractPreferred()
         }
         // The first anonymous client sends neither signatureTimestamp nor PoToken in InnerTube.
         // Fetch its identical request during authentication; consume it only at its original turn.
@@ -1331,7 +1344,8 @@ object YTPlayerUtils {
         format: PlayerResponse.StreamingData.Format,
         videoId: String,
         playerResponse: PlayerResponse,
-        skipNewPipe: Boolean = false
+        skipNewPipe: Boolean = false,
+        network: Long? = null,
     ): String? {
         Timber.tag(logTag).d("Finding stream URL for format: ${format.mimeType}, videoId: $videoId, skipNewPipe: $skipNewPipe")
 
@@ -1369,7 +1383,7 @@ object YTPlayerUtils {
 
         // Fallback: try to get URL from StreamInfo
         Timber.tag(logTag).d("Trying StreamInfo fallback for URL")
-        val streamUrls = extractedStreams(videoId)
+        val streamUrls = extractedStreams(videoId, audioOnly = false, network = network)
         if (streamUrls.isNotEmpty()) {
             val wantedLang = normalizeLanguageCode(trackLang(format))
             val sameItag = streamUrls.filter { it.first == format.itag }
