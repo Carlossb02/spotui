@@ -56,13 +56,23 @@ class RecordingSearchTest {
     @Test fun recoversCatalogueAudioWhenAShortGuestCreditIsOnlyInTheTitle() = runBlocking {
         val target = Track("She Wolf (Falling to Pieces) (feat. Sia)", "David Guetta, Sia",
             "Nothing but the Beat 2.0", 222, false)
-        val catalogue = Candidate("catalogue", target.title, listOf("David Guetta"),
+        val catalogue = Candidate("catalogue", "She Wolf (Falling to Pieces) (con Sia)", listOf("David Guetta"),
             "Nothing but the Beat Ultimate", 223, false, Source.CATALOGUE)
-        val falseCredit = catalogue.copy(id = "different-guest", title = "She Wolf (Falling to Pieces) (feat. Sian)")
-        val karaoke = catalogue.copy(id = "karaoke", title = "She Wolf (Falling to Pieces) (feat. Sia) - Karaoke")
+        val falseCredit = catalogue.copy(id = "different-guest", title = "She Wolf (Falling to Pieces) (con Sian)")
+        val karaoke = catalogue.copy(id = "karaoke", title = "She Wolf (Falling to Pieces) (con Sia) - Karaoke")
         val expected = RecordingSearch.find("She Wolf David Guetta Sia", true, false, emptySet(),
             loadTrack = { target }, search = { _, _ -> listOf(falseCredit, karaoke, catalogue) })
         assertEquals(listOf("catalogue"), expected.map { it.candidate.id })
+    }
+
+    @Test fun triesAPlainTitleFirstSearchWhenAlbumAndDecoratedQueriesMiss() = runBlocking {
+        val target = Track("Midas", "Skott", "Always Live For Always", 246, false)
+        val audio = Candidate("catalogue", "Midas", listOf("Skott"), "Midas", 247, false, Source.CATALOGUE)
+        val unrelated = audio.copy(id = "other", artists = listOf("Different artist"))
+        val result = RecordingSearch.find("Skott Midas", false, false, emptySet(), hint = target,
+            loadTrack = { target },
+            search = { phrase, _ -> if (phrase == "Midas Skott") listOf(unrelated, audio) else emptyList() })
+        assertEquals(listOf("catalogue"), result.map { it.candidate.id })
     }
 
     @Test fun findsOfficialAudioForTheSameRecordingWhenTheCatalogueUploadIsUnavailable() = runBlocking {
@@ -84,7 +94,7 @@ class RecordingSearchTest {
         RecordingSearch.find("Performers Title", false, false, emptySet(),
             loadTrack = { track },
             search = { _, shelf -> shelves += shelf; emptyList() })
-        assertEquals(listOf(Shelf.SONGS, Shelf.SONGS, Shelf.SONGS), shelves)
+        assertEquals(listOf(Shelf.SONGS, Shelf.SONGS, Shelf.SONGS, Shelf.SONGS), shelves)
     }
 
     @Test fun usesAReleaseSpecificVideoQueryDuringMetadataLookup() = runBlocking {

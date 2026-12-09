@@ -41,7 +41,7 @@ internal object RecordingMatcher {
     private val performers = Regex("""\s*[,;&]\s*|\s+(?:and|feat\.?|ft\.?|featuring|x|y)\s+""")
     private val feature = Regex("""(?:^|\s)(?:feat|featuring|ft)\.?\s+.+$""")
     private val featuringDecoration = Regex("""(?:feat|featuring|ft|with|con)\s+.+""")
-    private val featuredArtistCredit = Regex("""^(?:feat|featuring|ft)\.?\s+(.+)$""")
+    private val featuredArtistCredit = Regex("""^(?:feat|featuring|ft|with|con)\.?\s+(.+)$""")
     private val channelSuffix = Regex("""\s*(?:-\s*topic|vevo|\bofficial)$""")
     private val tail = Regex("""\s+(?:official (?:music )?(?:audio|video|visualizer)|(?:music|lyrics?) video|with lyrics|explicit(?: version)?|uncensored|visualizer)$""")
     private val presentation = Regex("""(?:(?:official|music|lyric|lyrics|with|video|audio|visualizer|hd|hq|4k|explicit|uncensored|uncut|clean|version|original|album)(?:\s+|$))+""")
