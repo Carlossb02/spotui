@@ -945,12 +945,19 @@ object YTPlayerUtils {
                 } else {
                     STREAM_FALLBACK_CLIENTS[clientIndex]
                 }
-                val selected = resolveClientAudio(
-                    videoId, client, currentClient, streamPlayerResponse, audioQuality,
-                    connectivityManager, wasOriginallyAgeRestricted, fastAnonymousMusic,
-                    warmStreams, isUploadedTrack, poToken, skipValidation, verifyRecoveryUrl,
-                    checkedMediaUrls,
-                ) ?: continue
+                val selected = try {
+                    resolveClientAudio(
+                        videoId, client, currentClient, streamPlayerResponse, audioQuality,
+                        connectivityManager, wasOriginallyAgeRestricted, fastAnonymousMusic,
+                        warmStreams, isUploadedTrack, poToken, skipValidation, verifyRecoveryUrl,
+                        checkedMediaUrls,
+                    )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Timber.tag(TAG).w(failure, "Audio preparation failed for %s via %s", videoId, currentClient.clientName)
+                    null
+                } ?: continue
                 format = selected.format
                 val activeUrl = selected.url
                 streamUrl = activeUrl

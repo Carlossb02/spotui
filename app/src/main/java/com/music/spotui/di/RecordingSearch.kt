@@ -16,6 +16,7 @@ internal object RecordingSearch {
         loadTrack: suspend () -> RecordingMatcher.Track,
         search: suspend (String, Shelf) -> List<RecordingMatcher.Candidate>,
         onProvisional: ((String) -> Unit)? = null,
+        includeOfficialAudioVideos: Boolean = false,
     ): List<RecordingMatcher.Match> = coroutineScope {
         val metadata = async { loadTrack() }
         fun titleAndArtist(track: RecordingMatcher.Track) =
@@ -38,8 +39,8 @@ internal object RecordingSearch {
                     ?.takeIf { it.exact }?.candidate?.id?.let(onProvisional)
             }
             val track = metadata.await()
-            fun rank(candidates: List<RecordingMatcher.Candidate>) =
-                RecordingMatcher.rank(track, candidates.filterNot { it.id in excluded })
+            fun rank(candidates: List<RecordingMatcher.Candidate>, allowFeaturedCredits: Boolean = false) =
+                RecordingMatcher.rank(track, candidates.filterNot { it.id in excluded }, allowFeaturedCredits)
 
             val initialMatches = rank(initial)
             val leading = initialMatches.firstOrNull()
@@ -59,7 +60,12 @@ internal object RecordingSearch {
                 if (query.equals(seed, ignoreCase = true)) null else async { search(query, Shelf.VIDEOS) }
             } else null
 
-            rank(releases + albumSearch?.await().orEmpty() + videoSearch?.await().orEmpty())
+            val audioVideos = if (includeOfficialAudioVideos && useVideo) async {
+                search("${titleAndArtist(track)} official audio", Shelf.VIDEOS)
+            } else null
+            val candidates = releases + albumSearch?.await().orEmpty() +
+                videoSearch?.await().orEmpty() + audioVideos?.await().orEmpty()
+            rank(candidates).ifEmpty { rank(candidates, allowFeaturedCredits = true) }
         } finally {
             releaseAudio.cancel()
             releaseVideos?.cancel()

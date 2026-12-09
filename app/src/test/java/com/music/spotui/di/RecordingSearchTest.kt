@@ -53,6 +53,32 @@ class RecordingSearchTest {
         assertEquals(listOf("video", "longer"), result.map { it.candidate.id })
     }
 
+    @Test fun recoversCatalogueAudioWhenAShortGuestCreditIsOnlyInTheTitle() = runBlocking {
+        val target = Track("She Wolf (Falling to Pieces) (feat. Sia)", "David Guetta, Sia",
+            "Nothing but the Beat 2.0", 222, false)
+        val catalogue = Candidate("catalogue", target.title, listOf("David Guetta"),
+            "Nothing but the Beat Ultimate", 223, false, Source.CATALOGUE)
+        val falseCredit = catalogue.copy(id = "different-guest", title = "She Wolf (Falling to Pieces) (feat. Sian)")
+        val karaoke = catalogue.copy(id = "karaoke", title = "She Wolf (Falling to Pieces) (feat. Sia) - Karaoke")
+        val expected = RecordingSearch.find("She Wolf David Guetta Sia", true, false, emptySet(),
+            loadTrack = { target }, search = { _, _ -> listOf(falseCredit, karaoke, catalogue) })
+        assertEquals(listOf("catalogue"), expected.map { it.candidate.id })
+    }
+
+    @Test fun findsOfficialAudioForTheSameRecordingWhenTheCatalogueUploadIsUnavailable() = runBlocking {
+        val target = Track("Midas", "Skott", "Midas", 247, false)
+        val catalogue = Candidate("catalogue", "Midas", listOf("Skott"), "Midas", 247, false, Source.CATALOGUE)
+        val audio = catalogue.copy(id = "official-audio", duration = 248, source = Source.OFFICIAL_VIDEO)
+        val result = RecordingSearch.find("Midas Skott", true, true, setOf(catalogue.id),
+            loadTrack = { target },
+            search = { phrase, shelf ->
+                if (shelf == Shelf.VIDEOS && phrase == "Midas Skott official audio") listOf(audio)
+                else listOf(catalogue)
+            },
+            includeOfficialAudioVideos = true)
+        assertEquals(listOf("official-audio"), result.map { it.candidate.id })
+    }
+
     @Test fun doesNotSearchVideosWhenDisabled() = runBlocking {
         val shelves = mutableListOf<Shelf>()
         RecordingSearch.find("Performers Title", false, false, emptySet(),
