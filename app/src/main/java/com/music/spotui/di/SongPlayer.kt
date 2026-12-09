@@ -1785,8 +1785,8 @@ object SongPlayer {
         }
         val matcherVersion = when (selector) {
             null -> "audio-v5-uncensored"
-            RecordingSelectorMode.CLASSIC -> "audio-v8-recording"
-            RecordingSelectorMode.NEW -> "audio-v1-identity"
+            RecordingSelectorMode.CLASSIC -> "audio-v9-recording"
+            RecordingSelectorMode.NEW -> "audio-v2-identity"
         }
         fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
             matchCacheVersion(song)
@@ -3283,7 +3283,7 @@ object SongPlayer {
         val initial = recordingTarget(query)
         val seed = if (initial.explicit == true) "$base explicit" else base
         val useVideo = com.music.spotui.data.preferences.isVideoFallbackEnabled(context)
-        val cacheKey = "$query|new-recording-v2|$useVideo|${initial.explicit}|${initial.duration}|${initial.title}|${initial.artist}|${initial.album}${matchCacheVersion(query)}"
+        val cacheKey = "$query|new-recording-v3|$useVideo|${initial.explicit}|${initial.duration}|${initial.title}|${initial.artist}|${initial.album}${matchCacheVersion(query)}"
         val canCache = !bypassCache && !fullSearch && initial.hasIdentity() && query !in editedMatchQueries
         val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
         if (canCache) {
@@ -4023,14 +4023,23 @@ object SongPlayer {
                                 verifyRecoveryUrl = useFullTransport,
                             )
                             val response = if (useFullTransport && !skipValidation) {
-                                withTimeoutOrNull(if (videoId == recoveryVideoId) 4_000L else 6_000L) { fetchAudio() }
+                                withTimeoutOrNull(if (videoId == recoveryVideoId) 8_000L else 10_000L) {
+                                    withTimeoutOrNull(5_000L) {
+                                        YTPlayerUtils.recoverRecordingAudio(videoId, audioQuality, connectivityManager)
+                                    }?.let { Result.success(it) } ?: fetchAudio()
+                                }
                             } else fetchAudio()
                             response?.onFailure { error ->
                                 Log.w(TAG, "stream failed for $videoId (${error.message}) — trying next candidate for: ${searchTextForPlayback(query)}")
                             }?.getOrNull()?.let { playback ->
-                                val resolvedTitle = playback.videoDetails?.title.orEmpty()
+                                val resolvedTitle = playback.recordingTitle.orEmpty()
                                 val target = metadataRegistry[query]
                                 val recordedTitle = StreamSelections.candidateInfo(query, videoId)?.title.orEmpty()
+                                val wrongDuration = !skipValidation && query !in approxDurationQueries &&
+                                    query !in editedMatchQueries &&
+                                    !RecordingMatcher.compatibleAudioDuration(
+                                        recordingTarget(query).duration, playback.recordingDurationSeconds,
+                                    )
                                 val wrongEdition = !skipValidation && resolvedTitle.isNotBlank() &&
                                     when (selector) {
                                         RecordingSelectorMode.NEW ->
@@ -4040,9 +4049,12 @@ object SongPlayer {
                                                 target.title, target.album, recordedTitle, resolvedTitle, explicitRegistry[query],
                                             )
                                     }
-                                if (wrongEdition) {
+                                if (wrongEdition || wrongDuration) {
                                     rejectedRecordings.add(videoId)
-                                    if (forPlayback) logResolution("Rejected $videoId: YouTube returned a different recording label: $resolvedTitle")
+                                    if (forPlayback) logResolution(
+                                        if (wrongDuration) "Rejected $videoId: incompatible audio duration (${playback.recordingDurationSeconds}s)"
+                                        else "Rejected $videoId: YouTube returned a different recording label: $resolvedTitle"
+                                    )
                                     null
                                 } else videoId to playback
                             }
