@@ -308,6 +308,8 @@ object YTPlayerUtils {
         val format: PlayerResponse.StreamingData.Format,
         val streamUrl: String,
         val streamExpiresInSeconds: Int,
+        val recordingTitle: String? = videoDetails?.title,
+        val recordingDurationSeconds: Int? = videoDetails?.lengthSeconds?.toIntOrNull(),
     )
     private data class PlaybackKey(val video: String, val playlist: String?, val quality: AudioQuality,
         val metered: Boolean, val network: Long?, val locale: String, val cookie: String?, val visitor: String?,
@@ -321,6 +323,46 @@ object YTPlayerUtils {
 
     internal fun videoForPlaybackUrl(url: String): String? = videoByMediaUrl.get(url)?.id
     internal fun networkForPlaybackUrl(url: String): Long? = videoByMediaUrl.get(url)?.network
+
+    /**
+     * The full extractor can return valid audio for the same video even when
+     * the player endpoint does not expose a compatible format.
+     */
+    internal suspend fun recoverRecordingAudio(
+        videoId: String,
+        audioQuality: AudioQuality,
+        connectivityManager: ConnectivityManager,
+    ): PlaybackData? {
+        val network = connectivityManager.activeNetwork?.networkHandle
+        val recording = try {
+            kotlinx.coroutines.runInterruptible(Dispatchers.IO) { NewPipeExtractor.recordingAudio(videoId) }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Timber.tag(TAG).w("Full recording extraction failed for %s: %s", videoId, failure.javaClass.simpleName)
+            null
+        } ?: return null
+        val formats = recording.formats.sortedByDescending {
+            com.music.spotui.audio.AudioFormatPreference.score(it.bitrate, it.mimeType, audioQuality == AudioQuality.LOW)
+        }
+        for (format in formats.take(2)) {
+            val url = format.url ?: continue
+            if (wasRejected(url)) continue
+            val available = try {
+                kotlinx.coroutines.runInterruptible(Dispatchers.IO) { playbackRangeStatus(url, timeoutMs = 1_800) in 200..299 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { false }
+            if (!available || connectivityManager.activeNetwork?.networkHandle != network) continue
+            val expiresAt = Uri.parse(url).getQueryParameter("expire")?.toLongOrNull() ?: continue
+            val remainingSeconds = (expiresAt - System.currentTimeMillis() / 1000L).coerceIn(0L, 21_600L)
+            if (remainingSeconds <= 90L) continue
+            videoByMediaUrl.put(url, ResolvedVideo(videoId, network))
+            return PlaybackData(null, null, null, format, url, remainingSeconds.toInt(),
+                recordingTitle = recording.title, recordingDurationSeconds = recording.durationSeconds.toInt())
+        }
+        return null
+    }
 
     internal fun rejectPlaybackUrl(url: String) {
         rejectedMediaUrls.put(url, Unit)
@@ -509,11 +551,11 @@ object YTPlayerUtils {
         format = if (decodedUrl != null) urlFormat.copy(url = decodedUrl) else urlFormat
         val streamUrl = decodedUrl ?: findUrlOrNull(
             urlFormat, videoId, responseToUse,
-            skipNewPipe = wasOriginallyAgeRestricted || isMultiLangVideo || verifyRecoveryUrl,
+            skipNewPipe = wasOriginallyAgeRestricted || isMultiLangVideo,
             network = connectivityManager.activeNetwork?.networkHandle,
         ) ?: findUrlOrNull(
             targetFormat, videoId, responseToUse,
-            skipNewPipe = wasOriginallyAgeRestricted || verifyRecoveryUrl,
+            skipNewPipe = wasOriginallyAgeRestricted || isMultiLangVideo,
             network = connectivityManager.activeNetwork?.networkHandle,
         )
 
@@ -542,7 +584,8 @@ object YTPlayerUtils {
 
         // Apply n-transform and PoToken for web clients OR for private tracks (including TVHTML5)
         val hasNParam = activeUrl.contains(Regex("[?&]n="))
-        val needsNTransform = !directVerified && (hasNParam || currentClient.useWebPoTokens ||
+        val alreadyDecoded = extracted.any { it.first == format.itag && it.second == activeUrl }
+        val needsNTransform = !directVerified && !alreadyDecoded && (hasNParam || currentClient.useWebPoTokens ||
                 currentClient.clientName in listOf("WEB", "WEB_REMIX", "WEB_CREATOR", "TVHTML5", "TVHTML5_SIMPLY_EMBEDDED_PLAYER") ||
                 isPrivatelyOwnedTrack)
 
@@ -1262,7 +1305,7 @@ object YTPlayerUtils {
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun playbackRangeStatus(url: String): Int {
+    private fun playbackRangeStatus(url: String, timeoutMs: Int = 500): Int {
         val started = android.os.SystemClock.elapsedRealtime()
         // Use the same HTTP stack, redirect policy and headers as the audio
         // player. Reading the entire one-byte response allows the player's
@@ -1270,8 +1313,8 @@ object YTPlayerUtils {
         val dataSource = androidx.media3.datasource.DefaultHttpDataSource.Factory()
             .setUserAgent(PLAYBACK_USER_AGENT)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(500)
-            .setReadTimeoutMs(500)
+            .setConnectTimeoutMs(timeoutMs)
+            .setReadTimeoutMs(timeoutMs)
             .createDataSource()
         val request = androidx.media3.datasource.DataSpec.Builder()
             .setUri(url).setLength(1L).build()

@@ -135,6 +135,12 @@ internal object RecordingMatcher {
     private fun editionRank(track: Track, item: Candidate): Int =
         ContentEditionPolicy.rank(track.explicit, item.explicit, item.title, item.album, track.title, track.album)
 
+    fun compatibleAudioDuration(expected: Int?, actual: Int?): Boolean {
+        if (expected == null || actual == null || expected <= 0 || actual <= 0) return true
+        // A long intro/outro in a music video does not belong to the requested audio edition.
+        return abs(expected - actual) <= (expected / 14).coerceIn(8, 18)
+    }
+
     fun rank(
         track: Track,
         candidates: List<Candidate>,
@@ -211,6 +217,7 @@ internal object RecordingMatcher {
             val limit = if (trusted && exactCredits) maxOf(12, (duration ?: 0) * 15 / 100)
                 else maxOf(6, (duration ?: 0) * 4 / 100)
             if (difference != null && difference > limit) return@mapNotNull null
+            if (source != Source.CATALOGUE && !compatibleAudioDuration(duration, item.duration)) return@mapNotNull null
 
             val edition = editionRank(track, item)
             if (edition == ContentEditionPolicy.REJECT_CLEAN) return@mapNotNull null

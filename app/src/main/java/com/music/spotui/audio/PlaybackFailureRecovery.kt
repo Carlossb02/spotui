@@ -5,7 +5,7 @@ internal enum class PlaybackFailureRecovery {
 
     companion object {
         const val RESOLUTION_RETRY_DELAY_MS = 200L
-        const val RECOVERY_TIMEOUT_MS = 15_000L
+        const val RECOVERY_TIMEOUT_MS = 26_000L
         const val OFFLINE_WAIT_MS = 15_000L
 
         fun forMusic(

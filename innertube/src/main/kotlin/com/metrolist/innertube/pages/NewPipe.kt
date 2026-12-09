@@ -14,6 +14,7 @@ import org.schabi.newpipe.extractor.exceptions.ParsingException
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import java.io.IOException
 import java.net.Proxy
 
@@ -180,5 +181,38 @@ object NewPipeExtractor {
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    data class RecordingAudio(
+        val title: String,
+        val durationSeconds: Long,
+        val formats: List<PlayerResponse.StreamingData.Format>,
+    )
+
+    /** Full extraction for a video already accepted by the recording selector. */
+    fun recordingAudio(videoId: String): RecordingAudio? {
+        init()
+        val info = StreamInfo.getInfo(NewPipe.getService(0), "https://www.youtube.com/watch?v=$videoId")
+        if (info.id != videoId || info.duration <= 0L || info.name.isNullOrBlank()) return null
+        val streams = info.audioStreams
+        val original = streams.filter { it.audioTrackType == AudioTrackType.ORIGINAL }
+        val eligible = original.ifEmpty {
+            if (streams.any { it.audioTrackType != null } ||
+                streams.mapNotNull { it.audioTrackId }.distinct().size > 1) emptyList() else streams
+        }
+        val formats = eligible.mapNotNull { audio ->
+            val url = audio.content.takeIf { it.startsWith("https://") } ?: return@mapNotNull null
+            val mime = audio.format?.mimeType?.takeIf { it.startsWith("audio/") } ?: return@mapNotNull null
+            val bitrate = audio.averageBitrate.takeIf { it > 0 }?.times(1_000) ?: return@mapNotNull null
+            PlayerResponse.StreamingData.Format(
+                itag = audio.itag, url = url, mimeType = mime, bitrate = bitrate,
+                width = null, height = null, contentLength = null, quality = audio.quality.orEmpty(),
+                fps = null, qualityLabel = null, averageBitrate = bitrate, audioQuality = null,
+                approxDurationMs = (info.duration * 1_000).toString(), audioSampleRate = null,
+                audioChannels = null, loudnessDb = null, lastModified = null, signatureCipher = null,
+                cipher = null, audioTrack = null,
+            )
+        }
+        return formats.takeIf { it.isNotEmpty() }?.let { RecordingAudio(info.name, info.duration, it) }
     }
 }

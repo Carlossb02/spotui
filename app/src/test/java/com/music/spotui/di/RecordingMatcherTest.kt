@@ -105,6 +105,18 @@ class RecordingMatcherTest {
         assertTrue(match.exact)
     }
 
+    @Test fun doesNotUseALongerVideoWhenTheOriginalRecordingCannotOpen() {
+        val track = Track("Hotline Bling", "Drake", "Views", 267, false)
+        val albumAudio = candidate("album", "Hotline Bling", "Drake", 267, "Views")
+        val lengthyVideo = candidate("video", "Drake - Hotline Bling (Official Video)",
+            "Drake", 295, source = Source.OFFICIAL_VIDEO)
+        assertEquals(listOf("album"), RecordingMatcher.rank(track, listOf(lengthyVideo, albumAudio))
+            .map { it.candidate.id })
+        assertTrue(RecordingMatcher.rank(track, listOf(lengthyVideo)).isEmpty())
+        assertFalse(RecordingMatcher.compatibleAudioDuration(track.duration, 295))
+        assertTrue(RecordingMatcher.compatibleAudioDuration(track.duration, 268))
+    }
+
     @Test fun uploaderNameAloneDoesNotEstablishArtistIdentity() {
         val track = Track("Title", "Performer", "Album", 190, false)
         val uncredited = candidate("uncredited", "Title", "Performer Archive", 190, source = Source.OTHER)
