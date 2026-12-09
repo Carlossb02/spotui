@@ -3275,6 +3275,7 @@ object SongPlayer {
         metadataLookup: suspend () -> TrackMatchMetadata?,
         fullSearch: Boolean = false, bypassCache: Boolean = false,
         rejected: Set<String> = emptySet(), warmAudio: ((String) -> Unit)? = null,
+        includeOfficialAudioVideos: Boolean = false,
     ): List<String> {
         val started = SystemClock.elapsedRealtime()
         AudioStartupTrace.event("selector_start")
@@ -3322,6 +3323,7 @@ object SongPlayer {
                 }
             },
             onProvisional = warmAudio,
+            includeOfficialAudioVideos = includeOfficialAudioVideos,
         )
         ranked.forEach { match ->
             val item = match.candidate
@@ -3990,7 +3992,9 @@ object SongPlayer {
             }
         }
         val warmAudio: ((String) -> Unit)? =
-            if (forPlayback || currentRequest == query && playbackResolving) audioWarmup::start else null
+            if (!useFullTransport && (forPlayback || currentRequest == query && playbackResolving)) {
+                audioWarmup::start
+            } else null
         val tried = mutableSetOf<String>()
         val rejectedRecordings = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         suspend fun tryIds(ids: List<String>, skipValidation: Boolean = false): YTPlayerUtils.PlaybackData? {
@@ -4010,16 +4014,20 @@ object SongPlayer {
                             withTimeoutOrNull(1_200L) { primaryFinished.await() }
                         } else if (!foreground && index == 2 && slots == 3) delay(250L)
                         try {
-                            YTPlayerUtils.playerResponseForPlayback(
+                            suspend fun fetchAudio() = YTPlayerUtils.playerResponseForPlayback(
                                 videoId = videoId,
                                 audioQuality = audioQuality,
                                 connectivityManager = connectivityManager,
                                 skipValidation = skipValidation,
                                 prioritizeMusicStartup = prioritizeMusic && !skipValidation,
                                 verifyRecoveryUrl = useFullTransport,
-                            ).onFailure { error ->
+                            )
+                            val response = if (useFullTransport && !skipValidation) {
+                                withTimeoutOrNull(if (videoId == recoveryVideoId) 4_000L else 6_000L) { fetchAudio() }
+                            } else fetchAudio()
+                            response?.onFailure { error ->
                                 Log.w(TAG, "stream failed for $videoId (${error.message}) — trying next candidate for: ${searchTextForPlayback(query)}")
-                            }.getOrNull()?.let { playback ->
+                            }?.getOrNull()?.let { playback ->
                                 val resolvedTitle = playback.videoDetails?.title.orEmpty()
                                 val target = metadataRegistry[query]
                                 val recordedTitle = StreamSelections.candidateInfo(query, videoId)?.title.orEmpty()
@@ -4092,13 +4100,25 @@ object SongPlayer {
 
         val metadata = metadataLookup ?: { ensureSpotifyMatchMetadata(query, appContext) }
         try {
-            if (recoveryVideoId != null) return tryIds(listOf(recoveryVideoId))
+            if (recoveryVideoId != null) {
+                tryIds(listOf(recoveryVideoId))?.let { return it }
+                // A failed CDN link can belong to a catalogue upload which is no
+                // longer playable. Only the automatic selector may look for
+                // another upload, and it must still pass every identity check.
+                if (!useFullTransport) return null
+            }
             if (selector == RecordingSelectorMode.NEW) {
                 tryIds(selectRecording(query, appContext, forPlayback, metadata, warmAudio = warmAudio).take(4))
                     ?.let { return it }
                 // Retry the same selector with the full search window and skip rejected URLs.
-                return tryIds(selectRecording(query, appContext, forPlayback, metadata, fullSearch = true,
-                    rejected = tried.toSet(), warmAudio = warmAudio).take(4))
+                val candidates = selectRecording(query, appContext, forPlayback, metadata, fullSearch = true,
+                    rejected = tried.toSet(), warmAudio = warmAudio, includeOfficialAudioVideos = useFullTransport)
+                return tryIds(candidates.take(4)).also {
+                    if (it == null && forPlayback && currentRequest == query) {
+                        logResolution(if (tried.isEmpty()) "No recording passed the identity checks."
+                        else "YouTube audio could not be opened for ${tried.size} checked recordings.")
+                    }
+                }
             }
             tryIds(resolveVideoCandidates(query, forPlayback = forPlayback, metadataLookup = metadata,
                 warmAudio = warmAudio).take(3))?.let { return it }

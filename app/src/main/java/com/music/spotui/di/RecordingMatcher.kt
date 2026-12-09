@@ -41,6 +41,7 @@ internal object RecordingMatcher {
     private val performers = Regex("""\s*[,;&]\s*|\s+(?:and|feat\.?|ft\.?|featuring|x|y)\s+""")
     private val feature = Regex("""(?:^|\s)(?:feat|featuring|ft)\.?\s+.+$""")
     private val featuringDecoration = Regex("""(?:feat|featuring|ft|with|con)\s+.+""")
+    private val featuredArtistCredit = Regex("""^(?:feat|featuring|ft)\.?\s+(.+)$""")
     private val channelSuffix = Regex("""\s*(?:-\s*topic|vevo|\bofficial)$""")
     private val tail = Regex("""\s+(?:official (?:music )?(?:audio|video|visualizer)|(?:music|lyrics?) video|with lyrics|explicit(?: version)?|uncensored|visualizer)$""")
     private val presentation = Regex("""(?:(?:official|music|lyric|lyrics|with|video|audio|visualizer|hd|hq|4k|explicit|uncensored|uncut|clean|version|original|album)(?:\s+|$))+""")
@@ -134,7 +135,11 @@ internal object RecordingMatcher {
     private fun editionRank(track: Track, item: Candidate): Int =
         ContentEditionPolicy.rank(track.explicit, item.explicit, item.title, item.album, track.title, track.album)
 
-    fun rank(track: Track, candidates: List<Candidate>): List<Match> {
+    fun rank(
+        track: Track,
+        candidates: List<Candidate>,
+        allowFeaturedCredits: Boolean = false,
+    ): List<Match> {
         val expected = track.artist.split(',').map(::artistKey).filter(String::isNotBlank).toSet()
         val target = titleName(track.title, expected)
         if (expected.isEmpty() || target.title.isEmpty()) return emptyList()
@@ -150,9 +155,21 @@ internal object RecordingMatcher {
             val rawTitle = key(item.title)
             val combinedArtistNames = item.artists.flatMap { it.split(performers) }.map(::artistKey).toSet()
             val performerMatches = expected.count { it in credited || it in combinedArtistNames }
-            val combinedCredits = expected.count { it in credited || it in combinedArtistNames || it.length >= 4 && rawTitle.contains(it) }
             val difference = if (item.duration != null && duration != null) abs(item.duration - duration) else null
             val tight = difference != null && difference <= 3
+            // Some catalogue rows omit a guest from the artist list and credit
+            // them only in "(feat. …)". Match full names in that credit, not
+            // short substrings in the song title.
+            val featured = if (allowFeaturedCredits && tight && performerMatches > 0) {
+                brackets.findAll(fold(item.title)).flatMap { bracket ->
+                    val credit = bracket.groups[1]?.value ?: bracket.groups[2]?.value.orEmpty()
+                    val names = featuredArtistCredit.matchEntire(credit.trim())?.groupValues?.get(1)
+                    names?.split(performers).orEmpty().asSequence().map(::artistKey)
+                }.toSet()
+            } else emptySet()
+            val combinedCredits = expected.count {
+                it in credited || it in combinedArtistNames || it in featured || it.length >= 4 && rawTitle.contains(it)
+            }
             val matchingAlbum = albumKey.isNotEmpty() && key(item.album.orEmpty()) == albumKey
             val creditedPrefix = delimiter.split(fold(item.title), limit = 2).takeIf { it.size == 2 }
                 ?.firstOrNull()?.let { prefix ->
