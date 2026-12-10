@@ -421,14 +421,7 @@ class PlaybackService : MediaLibraryService() {
                 // Preserve an arbitrary seek, even if the failed source never reached READY.
                 val seekPosition = SongPlayer.positionForStreamRecovery(songUrl)
                 if (seekPosition > 0L) SongPlayer.setRestorePoint(songUrl, seekPosition)
-                val denied = generateSequence(error.cause) { it.cause }
-                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
-                    .firstOrNull { it.responseCode == 403 || it.responseCode == 410 }
-                if (denied == null || !SongPlayer.invalidateRejectedMusicUrl(
-                        songUrl, denied.dataSpec.uri.toString(), applicationContext,
-                    )) {
-                    SongPlayer.invalidateResolvedStream(songUrl)
-                }
+                SongPlayer.invalidateResolvedStream(songUrl)
                 val mediaId = selected?.id?.let { "song/$it" }
                     ?: currentSongState.songId.value.takeIf { it != 0 }?.let { "song/$it" }
                 SongPlayer.playSong(songUrl, applicationContext, mediaId, isRecovery = true)
