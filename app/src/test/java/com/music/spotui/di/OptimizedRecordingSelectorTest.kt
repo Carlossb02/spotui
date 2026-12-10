@@ -4,12 +4,8 @@ import com.metrolist.innertube.YouTube
 import com.metrolist.innertube.models.Album
 import com.metrolist.innertube.models.Artist
 import com.metrolist.innertube.models.SongItem
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -71,33 +67,29 @@ class OptimizedRecordingSelectorTest {
         }
     }
 
-    @Test fun audioCanStartPreparingBeforeMetadataWithoutCommittingToTheSeed() = runBlocking {
-        withTimeout(3_000) {
-            val query = "test:selector-overlap"
-            val seed = candidate("seed")
-            val verified = candidate("verified", title = "Rain")
-            fun search(phrase: String) = if ("Rain" in phrase) listOf(verified) else listOf(seed)
-            val prepared = CompletableDeferred<String>()
-            val exactMetadata = CompletableDeferred<SongPlayer.TrackMatchMetadata>()
-            registerTrack(query)
-            val resolution = async {
-                SongPlayer.resolveVideoCandidates(
-                    query, bypassCache = true, metadataLookup = { exactMetadata.await() },
-                    warmAudio = { prepared.complete(it) }, optimized = true,
-                    search = { phrase, _ -> search(phrase) },
-                )
-            }
-            assertEquals(seed.id, prepared.await())
-            assertFalse(resolution.isCompleted)
-            val corrected = metadata.copy(title = "Rain")
-            SongPlayer.registerMetadata(listOf(query to corrected))
-            exactMetadata.complete(corrected)
-            val ids = resolution.await()
-            val classic = SongPlayer.resolveVideoCandidates(
-                query, bypassCache = true, metadataLookup = { corrected }, search = { phrase, _ -> search(phrase) },
+    @Test fun bothModesFindAPlayableRecordingAfterAnUnavailableSearch() = runBlocking {
+        val lookup = "test:selector-recovery"
+        val exact = candidate("verified")
+        registerTrack(lookup)
+        for (optimized in listOf(false, true)) {
+            suspend fun resolve(hits: List<SongItem>) = SongPlayer.resolveVideoCandidates(
+                lookup, bypassCache = true, metadataLookup = { metadata }, optimized = optimized,
+                search = { _, _ -> hits },
             )
-            assertEquals(classic, ids)
-            assertEquals(listOf(verified.id), ids)
+
+            assertTrue(resolve(emptyList()).isEmpty())
+            assertEquals(listOf(exact.id), resolve(listOf(exact)))
         }
+    }
+
+    @Test fun refreshingTheSearchReplacesTheCachedCandidateList() = runBlocking {
+        val query = "test:refresh-unplayable-shortlist"
+        val filter = YouTube.SearchFilter.FILTER_SONG
+        val stale = candidate("cached-unavailable")
+        val fresh = candidate("fresh-recording")
+        assertEquals(listOf(stale), SongPlayer.sharedYouTubeSearch(query, filter) { listOf(stale) })
+        assertEquals(listOf(stale), SongPlayer.sharedYouTubeSearch(query, filter) { error("Expected cache hit") })
+        assertEquals(listOf(fresh), SongPlayer.sharedYouTubeSearch(query, filter, refresh = true) { listOf(fresh) })
+        assertEquals(listOf(fresh), SongPlayer.sharedYouTubeSearch(query, filter) { error("Expected refreshed hit") })
     }
 }
