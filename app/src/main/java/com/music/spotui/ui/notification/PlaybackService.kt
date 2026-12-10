@@ -414,6 +414,12 @@ class PlaybackService : MediaLibraryService() {
                     error.message?.contains("Source error", ignoreCase = true) == true ||
                     error.errorCode in 2000..3999
 
+            val rejectedLink = generateSequence(error.cause) { it.cause }
+                .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+                .any { it.responseCode == 403 || it.responseCode == 404 || it.responseCode == 410 }
+            if (rejectedLink || isIoOrSourceError && retries > 0 && com.music.spotui.sync.ConnectionState.online.value) {
+                SongPlayer.onPlaybackLinkFailed(songUrl, applicationContext)
+            }
             val isPodcastEpisode = com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(songUrl)
             if (retries < 2 && isIoOrSourceError && songUrl.isNotBlank()) {
                 errorRetryCounts[songUrl] = retries + 1

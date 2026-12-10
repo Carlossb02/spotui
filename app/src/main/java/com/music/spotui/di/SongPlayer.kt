@@ -13,6 +13,9 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.metrolist.innertube.YouTube
 import com.metrolist.innertube.models.SongItem
 import com.metrolist.innertube.utils.YouTubeUrlParser
+import com.music.spotui.sync.SharedSongLinks
+import com.music.spotui.sync.SongLinkEdit
+import com.music.spotui.sync.SongLinkTrack
 import com.metrolist.music.constants.AudioQuality
 import com.metrolist.music.utils.YTPlayerUtils
 import com.music.spotui.data.api.LyricsApi
@@ -695,14 +698,57 @@ object SongPlayer {
         }
     }
 
+    private val ignoredDriveLinks = java.util.concurrent.ConcurrentHashMap<String, SongLinkEdit>()
+    private val failedDriveOverrides = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private fun driveLinkKey(query: String, spotifyId: String? = trackIdRegistry[query] ?: spotifyTrackIdForPlayback(query)): String? =
+        SharedSongLinks.key(if (query in editedMatchQueries) "edited:$query" else query,
+            spotifyId.takeUnless { query in editedMatchQueries })
+
+    private fun driveLink(query: String): SongLinkEdit? {
+        val link = SharedSongLinks.get(driveLinkKey(query))
+        val ignored = ignoredDriveLinks[query] ?: return link
+        if (ignored == link) return null
+        ignoredDriveLinks.remove(query, ignored)
+        return link
+    }
+
+    private fun forgetDriveLink(query: String, key: String?, link: SongLinkEdit? = SharedSongLinks.get(key)) {
+        if (link != null) ignoredDriveLinks[query] = link
+        SharedSongLinks.invalidate(key, link)
+    }
+
+    internal fun onPlaybackLinkFailed(query: String, context: Context) {
+        val key = driveLinkKey(query)
+        val saved = SharedSongLinks.get(key) ?: return
+        if (StreamSelections.get(context, query)?.videoId == saved.videoId) {
+            saved.videoId?.takeIf { saved.manual }?.let { failedDriveOverrides[query] = it }
+            forgetDriveLink(query, key, saved)
+        }
+    }
+
     fun invalidateSongCache(
         song: com.music.spotui.data.entity.SongsModel,
         context: Context,
         reloadIfPlaying: Boolean = true,
         clearAltStream: Boolean = true,
+        refreshLink: Boolean = false,
     ) {
         com.music.spotui.data.api.ResolvedSongArtwork.invalidate(context,song)
         StreamSelections.clear(context,song.url)
+        failedDriveOverrides.remove(song.url)
+        val key = driveLinkKey(song.url, song.spotifyTrackId.ifBlank {
+            trackIdRegistry[song.url] ?: spotifyTrackIdForPlayback(song.url).orEmpty()
+        })
+        val alternative = com.music.spotui.data.preferences.getAlternativeStream(
+            context, com.music.spotui.data.preferences.alternativeStreamKey(song),
+        )
+        if (key != null && !refreshLink && !clearAltStream && alternative?.isYouTube == true) {
+            SharedSongLinks.get(key)?.let { ignoredDriveLinks[song.url] = it }
+            SharedSongLinks.record(SongLinkTrack(key, song.title, song.singer), alternative.value, manual = true)
+        } else {
+            forgetDriveLink(song.url, key)
+        }
         invalidateSongCacheByUrl(
             songUrl = song.url,
             context = context,
@@ -990,7 +1036,7 @@ object SongPlayer {
             // silence the old engine before the ExoPlayer version starts.
             SpotifyWebPlayer.pause()
         }
-        val immediateDownloadedPath = com.music.spotui.data.preferences.downloadedPathForQuery(
+        val immediateDownloadedPath = if (sharedManualLink(song, appContext)) null else com.music.spotui.data.preferences.downloadedPathForQuery(
             appContext, song, matchTrack?.id, matchTrack?.spotifyTrackId.orEmpty())
         if (immediateDownloadedPath != null && java.io.File(immediateDownloadedPath).isFile) {
             com.music.spotui.ui.screens.PodcastVideoSession.stopIfDifferent(null)
@@ -1510,8 +1556,8 @@ object SongPlayer {
 
     internal suspend fun resolveStreamUrl(song: String, appContext: Context, forPlayback: Boolean = false): String? {
         while (clearingPlaybackCache) delay(25L)
-        com.music.spotui.data.preferences.downloadedPathForQuery(appContext, song,
-            spotifyTrackId = trackIdRegistry[song].orEmpty())?.let { path ->
+        (if (sharedManualLink(song, appContext)) null else com.music.spotui.data.preferences.downloadedPathForQuery(appContext, song,
+            spotifyTrackId = trackIdRegistry[song].orEmpty()))?.let { path ->
             if (forPlayback) {
                 currentSource = "Downloaded"
                 currentQuality = java.io.File(path).extension.uppercase()
@@ -1620,14 +1666,21 @@ object SongPlayer {
     }
 
     private suspend fun doResolveStreamUrl(song: String, appContext: Context, forPlayback: Boolean,
-        metadataLookup: suspend () -> TrackMatchMetadata?): String? {
+        metadataLookup: suspend () -> TrackMatchMetadata?, failedManualVideo: String? = null): String? {
 
         val quality = com.music.spotui.data.preferences.currentStreamingQuality(appContext)
         if (song.startsWith("yt_local:")) {
-            val videoId = song.removePrefix("yt_local:")
-            if (!videoId.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
-            val playback = resolveYtPlayback("https://www.youtube.com/watch?v=$videoId", quality.audioQuality, appContext, forPlayback)
-                ?: return null
+            val originalVideo = song.removePrefix("yt_local:")
+            if (!originalVideo.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
+            val shared = driveLink(song)
+            val videoId = shared?.videoId ?: originalVideo
+            val selected = resolveYtPlayback("https://www.youtube.com/watch?v=$videoId", quality.audioQuality, appContext, forPlayback)
+            val playback = if (selected == null && videoId != originalVideo) {
+                if (isNetworkAvailable(appContext)) forgetDriveLink(song, driveLinkKey(song), shared)
+                resolveYtPlayback("https://www.youtube.com/watch?v=$originalVideo", quality.audioQuality, appContext, forPlayback)
+            } else selected
+            playback ?: return null
+            StreamSelections.resolved(appContext, song, if (selected == null) originalVideo else videoId)
             rememberYouTubeGain(appContext, song, playback.streamUrl,
                 playback.audioConfig?.loudnessDb ?: playback.format.loudnessDb,
                 playback.audioConfig?.perceptualLoudnessDb)
@@ -1637,9 +1690,10 @@ object SongPlayer {
             }
             return playback.streamUrl
         }
+        val savedLink = driveLink(song)?.takeUnless { it.videoId == failedManualVideo }
         val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v9-recording-duration"
         fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
-            matchCacheVersion(song)
+            matchCacheVersion(song) + (savedLink?.videoId?.let { "|drive:$it" } ?: "")
         var expectedTier = matchTier()
 
         val meta = metadataRegistry[song]
@@ -1707,7 +1761,15 @@ object SongPlayer {
 
         // User overrides and provider caches apply to music only, never a
         // yt_ep: recording whose YouTube video ID is already authoritative.
-        alternativeStreamForPlayback(song, appContext)?.let { alt ->
+        val originalAlternative = localAlternativeStreamForPlayback(song, appContext)
+            ?.takeUnless { it.isYouTube && (it.value == failedManualVideo || it.value == failedDriveOverrides[song]) }
+        val sharedOverride = savedLink?.takeIf { it.manual && originalAlternative?.isLocal != true }
+        val alternative = sharedOverride?.videoId?.let {
+            com.music.spotui.data.preferences.AlternativeStream(
+                com.music.spotui.data.preferences.AlternativeStream.TYPE_YOUTUBE, it, "Google Drive",
+            )
+        } ?: originalAlternative
+        alternative?.let { alt ->
             return when {
                 alt.isLocal -> {
                     if (alt.value.startsWith("sync_pending:")) {
@@ -1748,6 +1810,12 @@ object SongPlayer {
                         logResolution("Resolving user alternative YouTube link...")
                     }
                     val playback = resolveYtPlayback("https://www.youtube.com/watch?v=${alt.value}", quality.audioQuality, appContext, forPlayback = forPlayback) ?: run {
+                        if (sharedOverride != null && isNetworkAvailable(appContext)) {
+                            failedDriveOverrides[song] = alt.value
+                            forgetDriveLink(song, driveLinkKey(song), sharedOverride)
+                            return doResolveStreamUrl(song, appContext, forPlayback, metadataLookup,
+                                failedManualVideo = alt.value)
+                        }
                         if (forPlayback) updateResolveStatus(false)
                         return null
                     }
@@ -1917,7 +1985,7 @@ object SongPlayer {
         }
 
         val playback = resolveYtPlayback(song, quality.audioQuality, appContext, forPlayback = forPlayback,
-            metadataLookup = metadataLookup)
+            metadataLookup = metadataLookup, savedLink = savedLink?.takeUnless { it.manual })
         if (playback == null) {
             if (forPlayback) {
                 val cacheKey = videoCandidateCacheKey(song,YouTube.SearchFilter.FILTER_SONG)
@@ -1964,7 +2032,23 @@ object SongPlayer {
         return playback.streamUrl
     }
 
+    private fun sharedManualLink(song: String, context: Context): Boolean =
+        isNetworkAvailable(context) && driveLink(song)?.manual == true &&
+            localAlternativeStreamForPlayback(song, context)?.isLocal != true
+
     private fun alternativeStreamForPlayback(
+        song: String,
+        context: Context,
+    ): com.music.spotui.data.preferences.AlternativeStream? {
+        val local = localAlternativeStreamForPlayback(song, context)
+        if (local?.isLocal == true) return local
+        val manual = driveLink(song)?.takeIf { it.manual }?.videoId
+        return manual?.let { com.music.spotui.data.preferences.AlternativeStream(
+            com.music.spotui.data.preferences.AlternativeStream.TYPE_YOUTUBE, it, "Google Drive",
+        ) } ?: local?.takeUnless { it.isYouTube && it.value == failedDriveOverrides[song] }
+    }
+
+    private fun localAlternativeStreamForPlayback(
         song: String,
         appContext: Context,
     ): com.music.spotui.data.preferences.AlternativeStream? {
@@ -3723,6 +3807,7 @@ object SongPlayer {
         appContext: Context,
         forPlayback: Boolean = false,
         metadataLookup: (suspend () -> TrackMatchMetadata?)? = null,
+        savedLink: SongLinkEdit? = null,
     ): YTPlayerUtils.PlaybackData? {
         lastYtFailureReason = null
         val connectivityManager =
@@ -3885,6 +3970,11 @@ object SongPlayer {
             return commitChoice(exact ?: resolved, "Automatic", reference)
         }
         try {
+            val savedVideo = savedLink?.videoId
+            if (savedVideo != null) {
+                tryIds(listOf(savedVideo))?.let { return commitChoice(it, "Google Drive", expectedDurationMs(query)) }
+                if (isNetworkAvailable(appContext)) forgetDriveLink(query, driveLinkKey(query), savedLink)
+            }
             tryIds(resolveVideoCandidates(query, forPlayback = forPlayback, metadataLookup = metadata,
                 warmAudio = warmAudio).take(3))?.let { return selectPlayable(it) }
             if (!allowVideos) {
@@ -3994,11 +4084,29 @@ object SongPlayer {
                 if (isPlaying && p === player && loadedQuery == currentRequest &&
                     startupTapAtMs > 0L && measuredStartupGeneration != generation) {
                     measuredStartupGeneration = generation
+                    recordPlayedDriveLink(currentRequest, metaTitle, metaArtist)
                     Log.i("SpotidroidStartup", "tapToAudio=${android.os.SystemClock.elapsedRealtime() - startupTapAtMs}ms source=$currentSource")
                 }
             }
         })
         return PlayerAudioComponents(p, filter, equalizer, normalizer)
+    }
+
+    private fun recordPlayedDriveLink(query: String, title: String, artist: String) {
+        val ctx = appCtx ?: return
+        val owner = com.music.spotui.sync.GoogleDeviceSync.status.value.uid
+        if (owner.isBlank()) return
+        val key = driveLinkKey(query) ?: return
+        val manual = currentSource == "Alternative YouTube"
+        val failed = ignoredDriveLinks[query]
+        val saved = SharedSongLinks.get(key)
+        if (!currentSource.startsWith("YouTube") && !manual || saved != null && saved != failed) return
+        val track = SongLinkTrack(key, title, artist)
+        scope.launch {
+            StreamSelections.get(ctx, query)?.videoId?.let {
+                SharedSongLinks.record(track, it, manual = manual, owner = owner, replaceFailed = failed)
+            }
+        }
     }
 
     private fun ensurePlayer(context: Context) {
@@ -5376,6 +5484,7 @@ object SongPlayer {
             }?.takeIf { path -> incoming.currentMediaItem?.localConfiguration?.uri == android.net.Uri.fromFile(java.io.File(path)) }
             currentSource = if (localDownload != null) "Downloaded" else sourceCache[nextSong.url] ?: currentSource
             currentQuality = if (localDownload != null) java.io.File(localDownload).extension.uppercase() else qualityCache[nextSong.url] ?: currentQuality
+            if (incoming.isPlaying) recordPlayedDriveLink(nextSong.url, nextSong.title, nextSong.singer)
             playWhenResolved = true
             playbackGeneration.incrementAndGet()
             lastEndPrefetchKey = ""

@@ -260,7 +260,7 @@ private val uiLanguagePairs: List<Pair<String, String>> = listOf(
     "Devices" to "Dispositivos",
     "Enabled" to "Activado",
     "Reset" to "Restablecer",
-    "Invalidate cache" to "Invalidar caché",
+    "Refresh link" to "Actualizar enlace",
     "Go to album" to "Ir al álbum",
     "Go to artist" to "Ir al artista",
     "Clear search" to "Borrar búsqueda",

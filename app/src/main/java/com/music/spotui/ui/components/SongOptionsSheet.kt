@@ -451,10 +451,10 @@ fun SongOptionsSheet(
             }
             SongMenuRow(
                 icon = Icons.Outlined.Refresh,
-                label = uiLocalized("Invalidate cache"),
+                label = uiLocalized("Refresh link"),
             ) {
                 onDismiss()
-                com.music.spotui.di.SongPlayer.invalidateSongCache(song, context, reloadIfPlaying = true, clearAltStream = false)
+                com.music.spotui.di.SongPlayer.invalidateSongCache(song, context, reloadIfPlaying = true, clearAltStream = false, refreshLink = true)
             }
             extraActions?.invoke()
             Spacer(modifier = Modifier.padding(20.dp))
