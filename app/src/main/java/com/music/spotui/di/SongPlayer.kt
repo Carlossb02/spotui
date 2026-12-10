@@ -1637,7 +1637,7 @@ object SongPlayer {
             }
             return playback.streamUrl
         }
-        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v8-recording"
+        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v9-recording-duration"
         fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
             matchCacheVersion(song)
         var expectedTier = matchTier()
@@ -3082,6 +3082,8 @@ object SongPlayer {
         metadataLookup: (suspend () -> TrackMatchMetadata?)? = null,
         excludedVideos: Set<String> = emptySet(),
         warmAudio: ((String) -> Unit)? = null,
+        requireTrustedAlternative: Boolean = false,
+        maxEditionRank: Int = ContentEditionPolicy.UNKNOWN,
     ): List<String> {
         var cacheKey = videoCandidateCacheKey(query,filter)
         val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
@@ -3354,7 +3356,13 @@ object SongPlayer {
                 // by a channel that is not either artist) never counted as crediting "Kali J". A video
                 // with official-source evidence and the primary artist prefix may credit all performers
                 // in the title even when its uploader is the label. Other uploads need the relaxed pass.
-                val artistsCreditedInTitle = expectedArtistsList.isNotEmpty() && (
+                val exactUploadCredits = requireTrustedAlternative && expectedArtistsList.isNotEmpty() &&
+                    facts.hasPrimaryArtistPrefix && item.artists.none { coverArtistRegex.containsMatchIn(it.name.lowercase()) } &&
+                    expectedArtistsList.drop(1).all { expected ->
+                        candArtistKeys.any { sameArtist(it, expected) } ||
+                            (expected.length >= 4 && fullTitleKey.contains(expected))
+                    }
+                val artistsCreditedInTitle = exactUploadCredits || expectedArtistsList.isNotEmpty() && (
                         expectedArtistsList.all { expected ->
                             expected.length >= 4 && titleArtistKey.contains(expected)
                         } || ((relaxArtistRequirement || facts.officialVideo && facts.hasPrimaryArtistPrefix) &&
@@ -3543,8 +3551,14 @@ object SongPlayer {
                         score,stage,item.explicit,
                         "Title=$titleEq; artist=$artistOk; album=$albumEq; recording flags=$recordingFlagsEq; " +
                             "duration=${itemDur}s (target=${wantSec}s, difference=${durDiff}s); edition rank=$editionRank; Spotify explicit=$wantExplicit"))
-                    val trustedRecording = artistOk && cand.baseKey == target.baseKey && recordingFlagsEq &&
+                    val officialIdentity = artistOk && cand.baseKey == target.baseKey && recordingFlagsEq &&
                         strongAlbumEq && officialLooseOk && (isOfficialMusicType || facts.officialVideo)
+                    val corroboratedUpload = requireTrustedAlternative &&
+                        RecordingSelectionPolicy.corroboratesDurationAlternative(
+                            artistOk && cand.baseKey == target.baseKey, recordingFlagsEq && strongAlbumEq,
+                            facts.unknownDecoration, durDiff,
+                        )
+                    val trustedRecording = officialIdentity || corroboratedUpload
                     val weakExplicit = !item.explicit && !isOfficialMusicType && !facts.officialVideo &&
                         candAlbumName.isNullOrBlank() &&
                         RecordingSelectionPolicy.weakExplicitLabel(item.title)
@@ -3557,10 +3571,13 @@ object SongPlayer {
 
             if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "--------------------------------------------------")
 
-            val ranked = rankedStage(scored)
+            val eligible = if (requireTrustedAlternative) scored.filter {
+                it.evidence.trustedRecording && it.evidence.editionRank <= maxEditionRank
+            } else scored
+            val ranked = rankedStage(eligible)
             val original = ranked.firstOrNull()
             if (original != null) {
-                val chosen = if (original.evidence.weakExplicit) rankedStage(scored.filter {
+                val chosen = if (original.evidence.weakExplicit) rankedStage(eligible.filter {
                     RecordingSelectionPolicy.canReplace(original.evidence, it.evidence, wideTol, it.officialVideo)
                 }).ifEmpty { ranked } else ranked
                 val best = chosen.first()
@@ -3570,7 +3587,7 @@ object SongPlayer {
                 if (VERBOSE_MATCH_DIAGNOSTICS) Log.d(TAG, "==================================================")
 
                 val ids = if (best === original) chosen else chosen.take(2) + ranked
-                return Evaluation(ids.map { it.item.id }.distinct(), null, best.item.id in exactCandidates, best, scored)
+                return Evaluation(ids.map { it.item.id }.distinct(), null, best.item.id in exactCandidates, best, eligible)
             }
 
             if (record && forPlayback) logResolution("YouTube: no candidate matched (${hits.size} hits, want ${wantSec}s, album '${targetAlbum ?: ""}')")
@@ -3620,7 +3637,7 @@ object SongPlayer {
                 return cacheAndReturn(primary.ids)
             }
 
-            val videoHits = if (combined) {
+            val videoHits = if (combined && (!requireTrustedAlternative || videoFallbackEnabled)) {
                 // Search video alternatives after a miss or ambiguous explicit-edition metadata.
                 plan.videoQueries.forEach { q -> videoSearches.getValue(q).start() }
                 val orderedHits = LinkedHashMap<String, SongItem>()
@@ -3673,6 +3690,8 @@ object SongPlayer {
             } else Evaluation(emptyList(), null)
             if (relaxed.ids.isNotEmpty()) return cacheAndReturn(relaxed.ids)
 
+            if (requireTrustedAlternative) return emptyList()
+
             val last = video.loose ?: primary.loose
             ?: if (ALLOW_BLIND_LAST_RESORT) (hits+videoHits).firstOrNull {
                 val facts = candidateFacts.getOrPut(it) { CandidateFacts(it) }
@@ -3718,12 +3737,21 @@ object SongPlayer {
             if (forPlayback || currentRequest == query && playbackResolving) audioWarmup::start else null
         val tried = mutableSetOf<String>()
         val rejectedRecordings = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-        suspend fun tryIds(ids: List<String>, skipValidation: Boolean = false): YTPlayerUtils.PlaybackData? {
-            val uniqueIds = ids.filter { it.isNotBlank() }.distinct().filter { tried.add(it) }
+        fun streamDurationMs(playback: YTPlayerUtils.PlaybackData): Long? =
+            playback.format.approxDurationMs?.toLongOrNull()?.takeIf { it > 0 }
+                ?: playback.videoDetails?.lengthSeconds?.toLongOrNull()?.takeIf { it > 0 }?.times(1_000L)
+
+        suspend fun tryIds(
+            ids: List<String>,
+            skipValidation: Boolean = false,
+            requiredDurationMs: Long? = null,
+            seen: MutableSet<String> = tried,
+        ): Pair<String, YTPlayerUtils.PlaybackData>? {
+            val uniqueIds = ids.filter { it.isNotBlank() }.distinct().filter { seen.add(it) }
             if (uniqueIds.isEmpty()) return null
             audioWarmup.retain(uniqueIds)
             val slots = if (skipValidation || warmAudio == null) 2 else 3
-            val resolved = orderedFirstNotNull(uniqueIds, parallelism = slots) { videoId, index ->
+            return orderedFirstNotNull(uniqueIds, parallelism = slots) { videoId, index ->
                         if (index == 2 && slots == 3) delay(250L)
                         if (forPlayback) {
                             updateResolveStatus(true, "Resolving YouTube stream ${index + 1}/${uniqueIds.size}...")
@@ -3748,6 +3776,9 @@ object SongPlayer {
                                     rejectedRecordings.add(videoId)
                                     if (forPlayback) logResolution("Rejected $videoId: YouTube returned a different recording label: $resolvedTitle")
                                     null
+                                } else if (requiredDurationMs != null &&
+                                    !RecordingSelectionPolicy.matchesAudioDuration(requiredDurationMs, streamDurationMs(playback))) {
+                                    null
                                 } else videoId to playback
                             }
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -3757,10 +3788,18 @@ object SongPlayer {
                             Log.w(TAG, "stream failed for $videoId (${error.message}) — trying next candidate for: ${searchTextForPlayback(query)}", error)
                             null
                         }
-            } ?: return null
-            resolved.second.format.contentLength?.let {resolvedLengths[query]=it}
-            StreamSelections.resolved(appContext,query,resolved.first,
-                if(skipValidation)"Exact YouTube link / episode" else "Automatic")
+            }
+        }
+
+        fun commitChoice(
+            resolved: Pair<String, YTPlayerUtils.PlaybackData>,
+            mode: String,
+            referenceDurationMs: Long? = null,
+        ): YTPlayerUtils.PlaybackData {
+            resolved.second.format.contentLength?.let { resolvedLengths[query] = it }
+            StreamSelections.resolved(appContext, query, resolved.first, mode,
+                referenceDurationMs = referenceDurationMs,
+                streamDurationMs = referenceDurationMs?.let { streamDurationMs(resolved.second) })
             return resolved.second
         }
         val isPodcast = query.startsWith("yt_ep:")
@@ -3777,7 +3816,7 @@ object SongPlayer {
             }
             val result = tryIds(listOf(epVideoId), skipValidation = true)
             if (result == null) lastYtFailureReason = "Podcast audio unavailable for $epVideoId"
-            return result
+            return result?.let { commitChoice(it, "Exact YouTube link / episode") }
         }
 
         // An explicit YouTube URL (including watch URLs with list/index parameters) is a
@@ -3798,33 +3837,73 @@ object SongPlayer {
             Log.d(TAG, "Resolving explicit YouTube link directly: videoId=$directVideoId")
             // Explicit user choice: do not reject the video because it differs
             // from Spotify's automatically matched title/duration.
-            tryIds(listOf(directVideoId), skipValidation = true)?.let { return it }
+            tryIds(listOf(directVideoId), skipValidation = true)?.let { return commitChoice(it, "Exact YouTube link / episode") }
             lastYtFailureReason = lastYtFailureReason ?: "Couldn't resolve the stream for linked video $directVideoId"
             Log.e(TAG, "Explicit YouTube video failed to resolve; not substituting another video: $directVideoId")
             return null
         }
 
         val metadata = metadataLookup ?: { ensureSpotifyMatchMetadata(query, appContext) }
+        val allowVideos = com.music.spotui.data.preferences.isVideoFallbackEnabled(appContext)
+
+        suspend fun selectPlayable(resolved: Pair<String, YTPlayerUtils.PlaybackData>): YTPlayerUtils.PlaybackData {
+            val reference = if ((trackIdRegistry[query] ?: spotifyTrackIdForPlayback(query)) != null &&
+                query !in approxDurationQueries && query !in editedMatchQueries
+            ) expectedDurationMs(query) else null
+            val actual = streamDurationMs(resolved.second)
+            if (reference == null || !RecordingSelectionPolicy.hasExtraAudio(reference, actual)) {
+                return commitChoice(resolved, "Automatic", reference)
+            }
+
+            if (forPlayback) logResolution("Checking for the same recording without extra audio: ${actual}ms vs ${reference}ms")
+            val chosenInfo = StreamSelections.candidateInfo(query, resolved.first)
+            val chosenEdition = ContentEditionPolicy.rank(
+                explicitRegistry[query], chosenInfo?.explicit == true,
+                chosenInfo?.title ?: resolved.second.videoDetails?.title.orEmpty(), null,
+                metadataRegistry[query]?.title.orEmpty(), metadataRegistry[query]?.album,
+            )
+            val checked = mutableSetOf(resolved.first)
+            suspend fun findMatchingDuration(filter: YouTube.SearchFilter): Pair<String, YTPlayerUtils.PlaybackData>? = tryIds(
+                resolveVideoCandidates(query, filter, forPlayback = forPlayback,
+                    bypassCache = true, metadataLookup = metadata,
+                    excludedVideos = checked + rejectedRecordings, warmAudio = null,
+                    requireTrustedAlternative = true, maxEditionRank = chosenEdition).take(3),
+                requiredDurationMs = reference, seen = checked,
+            )
+
+            val exact = try {
+                withTimeoutOrNull(6_000L) {
+                    findMatchingDuration(YouTube.SearchFilter.FILTER_SONG)
+                        ?: if (allowVideos) findMatchingDuration(YouTube.SearchFilter.FILTER_VIDEO) else null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w(TAG, "Duration comparison search failed; keeping playable recording", failure)
+                null
+            }
+            return commitChoice(exact ?: resolved, "Automatic", reference)
+        }
         try {
             tryIds(resolveVideoCandidates(query, forPlayback = forPlayback, metadataLookup = metadata,
-                warmAudio = warmAudio).take(3))?.let { return it }
-            if (!com.music.spotui.data.preferences.isVideoFallbackEnabled(appContext)) {
+                warmAudio = warmAudio).take(3))?.let { return selectPlayable(it) }
+            if (!allowVideos) {
                 Log.w(TAG, "song candidates exhausted and video fallback disabled for: ${searchTextForPlayback(query)}")
                 return null
             }
             Log.w(TAG, "song candidates exhausted, trying video search for: ${searchTextForPlayback(query)}")
-            suspend fun tryVideoSearch(bypassCache: Boolean): YTPlayerUtils.PlaybackData? = tryIds(
+            suspend fun tryVideoSearch(bypassCache: Boolean): Pair<String, YTPlayerUtils.PlaybackData>? = tryIds(
                 resolveVideoCandidates(query, YouTube.SearchFilter.FILTER_VIDEO, forPlayback = forPlayback,
                     bypassCache = bypassCache, metadataLookup = metadata, excludedVideos = rejectedRecordings,
                     warmAudio = warmAudio).take(3),
             )
 
             val excludedBeforeVideoSearch = rejectedRecordings.size
-            tryVideoSearch(bypassCache = excludedBeforeVideoSearch > 0)?.let { return it }
+            tryVideoSearch(bypassCache = excludedBeforeVideoSearch > 0)?.let { return selectPlayable(it) }
             if (rejectedRecordings.size > excludedBeforeVideoSearch) {
                 // Search responses can hide edition labels. Re-rank once with the
                 // rejected recordings removed to reveal the legitimate lower stages.
-                tryVideoSearch(bypassCache = true)?.let { return it }
+                tryVideoSearch(bypassCache = true)?.let { return selectPlayable(it) }
             }
             Log.e(TAG, "All YouTube candidates failed for: ${searchTextForPlayback(query)}")
             return null
