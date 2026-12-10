@@ -5,6 +5,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RecordingSelectionPolicyTest {
+    @Test fun preservesDurationCheckOnTheResolvedRecording() {
+        assertFalse(RecordingSelectionPolicy.compatibleAudioDuration(267, 295))
+        assertTrue(RecordingSelectionPolicy.compatibleAudioDuration(267, 268))
+        assertTrue(RecordingSelectionPolicy.compatibleAudioDuration(267, null))
+    }
+
     @Test fun excludesVocalSubstitutesEvenWithoutBracketsOrFromKaraokeChannel() {
         val vocals = RecordingSelectionPolicy.VocalVersions("A Different Night", "Midnight Lights")
         assertTrue(vocals.rejects("A Different Night (Versión Karaoke)", null, "Artist"))
