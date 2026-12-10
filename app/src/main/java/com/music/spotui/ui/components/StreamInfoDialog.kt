@@ -36,9 +36,20 @@ internal fun StreamInfoDialog(song:SongsModel,onDismiss:()->Unit) {
                 Text("${uiLocalized("Score")}: ${info.score?.toString() ?: uiLocalized("Unavailable")}\n"+
                     "${uiLocalized("Matching stage")}: ${info.stage?.toString() ?: uiLocalized("Unavailable")}\n"+
                     "${uiLocalized("Explicit content")}: ${info.explicit?.toString() ?: uiLocalized("Unknown")}")
+                val referenceDuration = info.referenceDurationMs
+                val streamDuration = info.streamDurationMs
+                if (referenceDuration != null && streamDuration != null) {
+                    Text("${uiLocalized("Spotify duration")}: ${formatStreamDuration(referenceDuration)}\n" +
+                        "${uiLocalized("Audio duration")}: ${formatStreamDuration(streamDuration)}")
+                }
                 Text(uiLocalized("Selection criteria"))
                 Text(info.criteria)
                 Text(uiLocalized("The score compares candidates; it is not a percentage or an analysis of the sung words."))
             }
         }}},confirmButton={TextButton(onClick=onDismiss){Text(uiLocalized("Close"))}})
+}
+
+private fun formatStreamDuration(durationMs: Long): String {
+    val seconds = durationMs / 1_000L
+    return "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
 }

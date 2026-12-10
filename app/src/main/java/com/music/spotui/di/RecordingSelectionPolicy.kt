@@ -81,6 +81,23 @@ internal object RecordingSelectionPolicy {
     fun sameOrdinalArtist(left: String, right: String): Boolean =
         ordinalArtistKey(left)?.let { it == ordinalArtistKey(right) } ?: false
 
+    private fun durationToleranceMs(referenceMs: Long): Long =
+        (referenceMs / 50).coerceIn(4_000L, 6_000L)
+
+    fun hasExtraAudio(referenceMs: Long?, actualMs: Long?): Boolean =
+        referenceMs != null && referenceMs > 0 && actualMs != null &&
+            actualMs - referenceMs > durationToleranceMs(referenceMs)
+
+    fun matchesAudioDuration(referenceMs: Long, actualMs: Long?): Boolean =
+        referenceMs > 0 && actualMs != null && actualMs > 0 &&
+            kotlin.math.abs(actualMs - referenceMs) <= durationToleranceMs(referenceMs)
+
+    fun corroboratesDurationAlternative(
+        exactCreditsAndTitle: Boolean, sameEdition: Boolean, unknownDecoration: Boolean,
+        durationDifferenceSeconds: Int?,
+    ): Boolean = exactCreditsAndTitle && sameEdition && !unknownDecoration &&
+        durationDifferenceSeconds?.let { it in 0..2 } == true
+
     data class Evidence(
         val durationDifference: Int?,
         val editionRank: Int,
