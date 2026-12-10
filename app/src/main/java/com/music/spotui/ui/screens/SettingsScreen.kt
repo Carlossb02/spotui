@@ -218,7 +218,10 @@ fun SettingsScreen(navController: NavController) {
         ) {
             item(key = "google_sync") {
                 SettingsSection("Cuenta de Google") {
-                    GoogleAccountSettings(onOpenDetails = { navController.navigate(Routes.DeviceSync.route) })
+                    GoogleAccountSettings(
+                        onOpenDetails = { navController.navigate(Routes.DeviceSync.route) },
+                        onOpenLinks = { navController.navigate(Routes.DriveSongLinks.route) },
+                    )
                 }
             }
             item(key = "general") {

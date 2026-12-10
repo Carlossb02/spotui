@@ -38,12 +38,16 @@ internal class DriveSyncStore(context:Context,private val uid:String,private val
     fun markMigrated(pointers:Map<String,JSONObject>) {
         check(migration.edit().putString(importKey,JSONObject(pointers).toString()).commit())
     }
-    suspend fun replicas(token:String):Map<String,JSONObject> = lock.withLock {
+    suspend fun replicas(token: String): Map<String, JSONObject> = catalogue(token, "replica")
+
+    suspend fun songLinkReplicas(token: String): Map<String, JSONObject> = catalogue(token, "song-links")
+
+    private suspend fun catalogue(token: String, kind: String): Map<String, JSONObject> = lock.withLock {
         val result=mutableMapOf<String,JSONObject>();var page=""
         do {
             val url="https://www.googleapis.com/drive/v3/files".toHttpUrl().newBuilder()
                 .addQueryParameter("spaces","appDataFolder")
-                .addQueryParameter("q","trashed = false and appProperties has { key='spotuiKind' and value='replica' }")
+                .addQueryParameter("q","trashed = false and appProperties has { key='spotuiKind' and value='$kind' }")
                 .addQueryParameter("fields","nextPageToken,files(id,appProperties)").addQueryParameter("pageSize","100")
                 .apply {if(page.isNotBlank())addQueryParameter("pageToken",page)}.build()
             val body=JSONObject(String(execute(request(url.toString(),token).get().build()),Charsets.UTF_8))
@@ -52,7 +56,9 @@ internal class DriveSyncStore(context:Context,private val uid:String,private val
                 val row=rows.getJSONObject(i);val props=row.optJSONObject("appProperties")?:continue
                 val actor=props.optString("spotuiActor");val revision=props.optString("spotuiRevision")
                 val id=row.getString("id")
-                if(actor.isNotBlank() && revision.isNotBlank() && id.matches(Regex("[A-Za-z0-9_-]+")))result[actor]=JSONObject().put("id",id).put("rev",revision)
+                if (actor.isNotBlank() && revision.isNotBlank() && id.matches(Regex("[A-Za-z0-9_-]+"))) {
+                    result[if (kind == "replica") actor else id] = JSONObject().put("id", id).put("rev", revision)
+                }
             }
             page=body.optString("nextPageToken")
         }while(page.isNotBlank())
@@ -97,6 +103,11 @@ internal class DriveSyncStore(context:Context,private val uid:String,private val
         val content=JSONObject(value.toString())
         val key=SyncTree.digest("$uid:$purpose")
         val cached=files.optJSONObject(key)
+        val kind = when {
+            purpose.startsWith("replica:") -> "replica"
+            purpose.startsWith("song-links:") -> "song-links"
+            else -> null
+        }
         var id=cached?.optString("id").orEmpty()
         val name="spotui-text-$key.json.gz"
         if(id.isBlank()) {
@@ -116,13 +127,13 @@ internal class DriveSyncStore(context:Context,private val uid:String,private val
             oldDocs?.keys()?.forEach {key->if(!SyncOptions.allows(key))docs.put(key,oldDocs.get(key))}
         }
         val raw=content.toString();val revision=SyncTree.digest(raw)
-        if(cached?.optString("rev")==revision && (!purpose.startsWith("replica:") || cached.optBoolean("catalogued")))return@withLock JSONObject(cached.toString())
+        if(cached?.optString("rev")==revision && (kind == null || cached.optBoolean("catalogued")))return@withLock JSONObject(cached.toString())
         val bytes=ByteArrayOutputStream().also {out->GZIPOutputStream(out).use {it.write(raw.toByteArray(Charsets.UTF_8))}}.toByteArray()
         val creating=id.isBlank()
         val metadata=JSONObject()
         if(creating)metadata.put("name",name).put("parents",org.json.JSONArray().put("appDataFolder"))
-        if(purpose.startsWith("replica:"))metadata.put("appProperties",JSONObject().put("spotuiKind","replica")
-            .put("spotuiActor",purpose.removePrefix("replica:")).put("spotuiRevision",revision))
+        if(kind != null) metadata.put("appProperties",JSONObject().put("spotuiKind",kind)
+            .put("spotuiActor",purpose.substringAfter(':')).put("spotuiRevision",revision))
         val body=MultipartBody.Builder().setType("multipart/related".toMediaType())
             .addPart(metadata.toString().toRequestBody("application/json; charset=UTF-8".toMediaType()))
             .addPart(bytes.toRequestBody("application/gzip".toMediaType())).build()
@@ -131,7 +142,7 @@ internal class DriveSyncStore(context:Context,private val uid:String,private val
         val uploaded=execute(request(url,token).apply {if(creating)post(body)else patch(body)}.build())
         if(creating)id=JSONObject(String(uploaded,Charsets.UTF_8)).getString("id")
         require(id.matches(Regex("[A-Za-z0-9_-]+")))
-        val pointer=JSONObject().put("id",id).put("rev",revision).also {if(purpose.startsWith("replica:"))it.put("catalogued",true)}
+        val pointer=JSONObject().put("id",id).put("rev",revision).also {if(kind != null)it.put("catalogued",true)}
         files.put(key,pointer);index.write(files)
         File(directory,"$id.json").writeText(raw)
         pointer

@@ -45,7 +45,7 @@ private fun Context.syncActivity(): Activity? = when (this) {
 /** End-user account controls, reused directly in Settings. No developer configuration is exposed. */
 @OptIn(ExperimentalGlideComposeApi::class)
 @Composable
-fun GoogleAccountSettings(onOpenDetails: (() -> Unit)? = null) {
+fun GoogleAccountSettings(onOpenDetails: (() -> Unit)? = null, onOpenLinks: (() -> Unit)? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val status by GoogleDeviceSync.status.collectAsState()
@@ -150,6 +150,9 @@ fun GoogleAccountSettings(onOpenDetails: (() -> Unit)? = null) {
             }
             if (!status.authorized && status.uid.isNotBlank()) {
                 SelectionContainer { Text("UID: ${status.uid}", color = secondary, style = MaterialTheme.typography.bodySmall) }
+            }
+            if (onOpenLinks != null && status.uid.isNotBlank()) {
+                TextButton(onClick = onOpenLinks) { Text("Gestionar enlaces de YouTube", color = green) }
             }
             if (onOpenDetails != null) {
                 TextButton(onClick = onOpenDetails) { Text("Ver sincronización", color = green) }

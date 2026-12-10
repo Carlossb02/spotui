@@ -134,6 +134,7 @@ fun MyNavHost(
         }
 
         composable(Routes.DeviceSync.route) { com.music.spotui.ui.screens.DeviceSyncScreen(navHostController) }
+        composable(Routes.DriveSongLinks.route) { com.music.spotui.ui.screens.DriveSongLinksScreen(navHostController) }
 
         composable(Routes.History.route){
             HistoryScreen(navHostController)

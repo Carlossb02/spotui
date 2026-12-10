@@ -25,6 +25,7 @@ sealed class Routes(
     object Login : Routes(0, "Login", "login")
     object Settings : Routes(0, "Settings", "settings")
     object DeviceSync : Routes(0, "DeviceSync", "device_sync")
+    object DriveSongLinks : Routes(0, "DriveSongLinks", "drive_song_links")
     object History : Routes(0, "History", "history")
     object LocalFiles : Routes(0, "LocalFiles", "localfiles")
     object DeezerIntro : Routes(0, "DeezerIntro", "deezerintro")

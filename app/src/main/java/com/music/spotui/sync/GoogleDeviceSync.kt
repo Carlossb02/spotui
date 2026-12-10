@@ -27,7 +27,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.tasks.await
 import org.json.JSONObject
 import java.io.File
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -62,6 +61,7 @@ object GoogleDeviceSync {
         if(installed)return
         installed=true;context=app.applicationContext
         SyncOptions.install(context)
+        SharedSongLinks.install(context)
         ConnectionState.install(context);OwnLibraryChanges.install(context)
         scope.launch {
             runCatching {ensureGoogleReady()}.onSuccess {
@@ -130,7 +130,7 @@ object GoogleDeviceSync {
         val requested=mutable.value.needsDrive
         accessToken=result.accessToken?:throw DriveConsentRequired();tokenAt=System.currentTimeMillis()
         mutable.update {it.copy(needsDrive=false,driveBlocked=false,error=null)}
-        session?.driveGranted();requestSync();if(requested)CloudPlayback.driveAvailable()
+        session?.driveGranted();requestSync();SharedSongLinks.requestSync();if(requested)CloudPlayback.driveAvailable()
     }
     fun acceptDriveIntent(data:Intent,expectedUid:String=status.value.uid)=acceptDriveAuthorization(Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data),expectedUid)
     internal suspend fun driveToken():String=tokenMutex.withLock {
@@ -173,7 +173,7 @@ object GoogleDeviceSync {
     fun retryDriveConnection() {
         if(!status.value.authorized || !status.value.driveBlocked)return
         mutable.update {it.copy(driveBlocked=false,error=null)}
-        session?.driveGranted();requestSync();CloudPlayback.driveAvailable()
+        session?.driveGranted();requestSync();SharedSongLinks.requestSync();CloudPlayback.driveAvailable()
     }
     suspend fun signOut()=withContext(Dispatchers.IO) {
         context.getSharedPreferences("google_device_sync_config",0).edit().putBoolean("enabled",false).commit()
@@ -275,6 +275,7 @@ object GoogleDeviceSync {
     }
     internal fun runtimeChanged(active:Boolean) {scope.launch {synchronized(this@GoogleDeviceSync) {
         runtimeActive=active
+        SharedSongLinks.runtimeChanged(active)
         if(!installed || config==null)return@synchronized
         if(active) {
             if(session==null)restoreAccount()
@@ -294,7 +295,7 @@ object GoogleDeviceSync {
         if(visible)visibleLibraries.add(token)else visibleLibraries.remove(token)
         if(visible)libraryOpened()
     }
-    fun onForeground() {uiForeground=true;SyncRuntime.visible(true);scope.launch {synchronized(this@GoogleDeviceSync) {
+    fun onForeground() {uiForeground=true;SharedSongLinks.requestSync();SyncRuntime.visible(true);scope.launch {synchronized(this@GoogleDeviceSync) {
         if(mutable.value.authorized && session?.blockedByRules()==true) {
             val user=auth?.currentUser?:return@synchronized
             session?.close();session=null;start(user.uid,user.email.orEmpty(),user.photoUrl?.toString().orEmpty())
@@ -306,7 +307,7 @@ object GoogleDeviceSync {
         private val work=CoroutineScope(SupervisorJob()+Dispatchers.IO)
         private val firebase=FirebaseDatabase.getInstance(cfg.firebase(context),cfg.databaseUrl)
         private val root=firebase.reference.child("users").child(uid)
-        private val actor=context.getSharedPreferences("google_device_sync_config",0).let { p->p.getString("device",null)?:UUID.randomUUID().toString().also { p.edit().putString("device",it).commit() } }
+        private val actor=SyncDeviceIdentity.id(context)
         private val presence=FirebaseDevicePresence(root.child("devices").child(actor),android.os.Build.MODEL,
             if(context.resources.configuration.smallestScreenWidthDp>=600)"tablet" else "phone") { !closed && connected && runtimeActive }
 
@@ -436,7 +437,7 @@ object GoogleDeviceSync {
             }
             valueListener(root.child("devices")){ s->
                 val devices=s.children.map {row->Device(row.child("name").getValue(String::class.java)?:"Dispositivo",row.child("online").getValue(Boolean::class.java)==true,(row.child("lastSeen").value as? Number)?.toLong()?:0L,row.key.orEmpty(),row.child("kind").getValue(String::class.java).orEmpty())}
-                mutable.update {it.copy(devices=devices)}
+                mutable.update {it.copy(devices=SyncDeviceIdentity.visibleDevices(devices))}
                 updatePeerConnection()
             }
             if(legacyRead)ready=true else root.child("documents").addListenerForSingleValueEvent(object:ValueEventListener {
