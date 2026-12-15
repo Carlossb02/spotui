@@ -48,8 +48,11 @@ class AnnualWrappedTest {
         val artists = listOf(WrappedArtist("Ana", listOf("dance"), ""))
         val mixes = wrapped.mixes(artists)
         assertEquals(listOf("Uno", "Dos"), mixes.first().tracks.map { it.title })
-        assertEquals("Uno", mixes.single { it.name == "Tu año en dance" }.tracks.single().title)
+        assertEquals(1, mixes.size)
         val pages = wrapped.stories(artists)
+        assertEquals("two", pages.single { it.title == "TU MES MÁS MUSICAL" }.audio?.spotifyTrackId)
+        assertEquals("one", pages.single { it.title == "TUS GÉNEROS" }.audio?.spotifyTrackId)
+        assertEquals(listOf("Uno", "Dos"), pages.last().topSongs)
         val song = pages.single { it.title == "TU CANCIÓN N.º 1" }
         assertEquals("one", song.audio?.spotifyTrackId)
         assertTrue(song.caption.contains("dance"))
@@ -57,6 +60,17 @@ class AnnualWrappedTest {
         assertEquals(12, chart.size)
         assertEquals(4, chart[2])
         assertEquals(3, chart[3])
+    }
+
+    @Test fun annualMixBalancesMonthsAndUsesTheRequestedYear() {
+        val history = (1..100).map { i ->
+            entry(if (i <= 95) "2027-01-01" else "2027-12-01", 101-i)
+                .copy(url = "url$i", spotifyTrackId = "id$i", title = "Song $i")
+        }
+        val mixes = AnnualWrapped(history, 2027, zone).mixes(emptyList())
+        val annual = mixes.single { it.name == "El 2027 en música" }.tracks
+        assertEquals(60, annual.distinctBy { it.url }.size)
+        assertEquals("Song 100", annual.last().title)
     }
 
     @Test fun noMusicNoStories() {
