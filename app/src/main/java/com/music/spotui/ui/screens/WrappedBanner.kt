@@ -19,6 +19,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -193,19 +194,38 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
     val dragging by pager.interactionSource.collectIsDraggedAsState()
     val stopped = paused || held || dragging
     var muted by remember { mutableStateOf(false) }
-    fun soundtrack(page: Int) = pages.getOrNull(page)?.let { story ->
-        story.audio?.takeIf { it.url.isNotBlank() } ?: queue.getOrNull(page % count.coerceAtLeast(1))
-    }
-    val current = soundtrack(index)
-    val playing = WrappedAudio(current, soundtrack(index + 1), muted, stopped)
+    val current = pages[index].audio?.takeIf { it.url.isNotBlank() }
+    val next = pages.drop(index + 1).firstNotNullOfOrNull { it.audio?.takeIf { s -> s.url.isNotBlank() && s.url != current?.url } }
+    val playing = WrappedAudio(current, next, muted, stopped)
+    var started by remember { mutableStateOf(false) }
     val audible by rememberUpdatedState(playing)
     val silent by rememberUpdatedState(muted)
+    LaunchedEffect(Unit) {
+        if (current != null) withTimeoutOrNull(11000L) { snapshotFlow { audible || silent }.first { it } }
+        started = true
+    }
+    if (!started) {
+        Box(Modifier.fillMaxSize().background(ink), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                PlayingBars()
+                Text("Preparando tu Wrapped", color = paper, modifier = Modifier.padding(16.dp))
+                TextButton({ muted = true }) { Text("Continuar sin sonido", color = paper) }
+            }
+            IconButton(close, Modifier.align(Alignment.TopEnd).safeDrawingPadding()) {
+                Icon(Icons.Default.Close, "Cerrar", tint = paper)
+            }
+        }
+        return
+    }
+    val recap by produceState<android.graphics.Bitmap?>(null, pages.last(), index >= pages.lastIndex - 1) {
+        if (index >= pages.lastIndex - 1) value = recapBitmap(context, year, pages.last())
+    }
     val entrance = remember(index) { Animatable(0f) }
     LaunchedEffect(index) { entrance.animateTo(1f, tween(1900, easing = FastOutSlowInEasing)) }
     LaunchedEffect(index, stopped, lifecycle, last) {
         if (stopped || last) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            if (progress.value == 0f && current != null) withTimeoutOrNull(if (index == 0) 11000L else 4000L) {
+            if (index != 0 && progress.value == 0f && current != null) withTimeoutOrNull(4000L) {
                 snapshotFlow { audible || silent }.first { it }
             }
             val millis = if (index == 0) 7000 else if (pages[index].rows.isEmpty()) 9500 else 12500
@@ -238,8 +258,31 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
                         scaleY = scaleX
                     }.contours(accent.copy(.55f), page + 1))
                     Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(base.copy(.15f), base, base, base.copy(.3f)))))
+                    Canvas(Modifier.matchParentSize()) {
+                        val t = if (page == index) progress.value else 0f
+                        val radius = size.minDimension * .52f
+                        val pole = Offset(size.width * (.3f + .4f*t), size.height * if (page % 2 == 0) .16f else .85f)
+                        drawCircle(Brush.radialGradient(listOf(accent.copy(.22f), Color.Transparent), pole, radius), radius, pole)
+                        repeat(24) { n ->
+                            rotate(n * 7.5f + t * 90f, pole) {
+                                val ry = radius * (.22f + .10f*sin(t*6.28f + n*.25f))
+                                drawOval(accent.copy(.27f), pole - Offset(radius, ry),
+                                    androidx.compose.ui.geometry.Size(radius*2, ry*2), style = Stroke(1.3.dp.toPx()))
+                            }
+                        }
+                    }
                     Box(Modifier.align(Alignment.Center).width(width).fillMaxHeight()) {
-                        StoryBody(pages[page], accent, page == pages.lastIndex, if (page == index) entrance else null)
+                        if (page == pages.lastIndex) {
+                            val card = recap
+                            if (card == null) CircularProgressIndicator(Modifier.align(Alignment.Center))
+                            else Image(card.asImageBitmap(), "Tu resumen de Wrapped", Modifier.fillMaxSize()
+                                .safeDrawingPadding().padding(top = 70.dp, bottom = 82.dp).graphicsLayer {
+                                    val t = if (last) entrance.value else 0f
+                                    rotationZ = 11f * (1f - t)
+                                    scaleX = .65f + .35f*t + .12f*sin(t*PI.toFloat())
+                                    scaleY = scaleX
+                                })
+                        } else StoryBody(pages[page], accent, page == pages.lastIndex, if (page == index) entrance else null)
                     }
                 }
             }
@@ -268,20 +311,6 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
                     if (!last) IconButton({ paused = !paused }) {
                         Icon(if (paused) Icons.Default.PlayArrow else Icons.Default.Pause, if (paused) "Continuar" else "Pausar", tint = Color.White)
                     }
-                    if (last) IconButton(enabled = !exporting, onClick = {
-                        exporting = true
-                        scope.launch {
-                            try {
-                                shareWrapped(context, year, pages.last())
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (_: Exception) {
-                                android.widget.Toast.makeText(context, "No se pudo compartir el resumen", android.widget.Toast.LENGTH_SHORT).show()
-                            } finally {
-                                exporting = false
-                            }
-                        }
-                    }) { Icon(Icons.Default.Share, "Compartir resumen", tint = Color.White) }
                     IconButton(close) { Icon(Icons.Default.Close, "Cerrar", tint = Color.White) }
                 }
             }
@@ -289,9 +318,21 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button({ paused = false; scope.launch { pager.scrollToPage(0) } },
                     colors = ButtonDefaults.buttonColors(containerColor = ink, contentColor = paper)) { Text("Repetir") }
-                if (count > 0) Button(play, colors = ButtonDefaults.buttonColors(containerColor = paper, contentColor = ink)) {
-                    Text("Escuchar mi top $count", fontWeight = FontWeight.Bold)
+                Button(enabled = recap != null && !exporting, onClick = {
+                    val card = recap ?: return@Button
+                    exporting = true
+                    scope.launch {
+                        try { shareWrapped(context, year, card) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) {
+                            android.widget.Toast.makeText(context, "No se pudo compartir el resumen", android.widget.Toast.LENGTH_SHORT).show()
+                        } finally { exporting = false }
+                    }
+                }, colors = ButtonDefaults.buttonColors(containerColor = paper, contentColor = ink)) {
+                    Icon(Icons.Default.Share, null, Modifier.size(18.dp))
+                    Text(" Compartir", fontWeight = FontWeight.Bold)
                 }
+                if (count > 0) IconButton(play) { Icon(Icons.Default.PlayArrow, "Escuchar mi top $count", tint = Color.White) }
             }
         }
     }
@@ -319,7 +360,14 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically)) {
         Text(story.title, color = accent, fontSize = 13.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold)
         if (story.image.isNotBlank()) {
-            GlideImage(story.image, null, Modifier.align(Alignment.CenterHorizontally).widthIn(max = 280.dp)
+            val artistCard = story.title.startsWith("TU ARTISTA")
+            Box(Modifier.align(Alignment.CenterHorizontally)) {
+            if (artistCard) repeat(2) { i ->
+                Box(Modifier.matchParentSize().graphicsLayer {
+                    rotationZ = (if (i == 0) -14f else 10f) * (entrance?.value ?: 0f)
+                }.background(if (i == 0) Color(0xFFD8FF77) else Color(0xFFAB91FF), RoundedCornerShape(14.dp)))
+            }
+            GlideImage(story.image, null, Modifier.widthIn(max = 280.dp)
                 .fillMaxWidth(.86f).aspectRatio(1f).graphicsLayer {
                     val t = entrance?.value ?: 0f
                     rotationZ = -4f + 52f * (1f - t)
@@ -329,7 +377,15 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
                     scaleX = .4f + .6f*t + .14f*sin(t * PI.toFloat())
                     scaleY = scaleX
                 }
+                .clip(RoundedCornerShape(if (artistCard) 14.dp else 2.dp))
                 .background(paper).padding(7.dp), contentScale = ContentScale.Crop)
+            if (artistCard) Text("#1", fontWeight = FontWeight.Black, fontSize = 42.sp, color = ink,
+                modifier = Modifier.align(Alignment.BottomEnd).graphicsLayer {
+                    rotationZ = -9f
+                    scaleX = entrance?.value ?: 0f
+                    scaleY = scaleX
+                }.background(Color(0xFFD8FF77)).padding(horizontal = 10.dp))
+            }
         }
         val font = when {
             story.headline.length > 23 -> 32
@@ -370,7 +426,23 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
         }
         Text(story.caption, color = accent, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold)
         if (story.trend.isNotEmpty()) {
-            Canvas(Modifier.fillMaxWidth().height(64.dp)) {
+            Canvas(Modifier.fillMaxWidth().height(106.dp)) {
+                if (story.title.contains("MES A MES")) {
+                    val peak = story.trend.max().coerceAtLeast(1)
+                    val points = story.trend.mapIndexed { i, n ->
+                        Offset(size.width * (i+.5f)/12f, size.height*(.9f-.8f*n/peak))
+                    }
+                    val cursor = (entrance?.value ?: 0f) * points.lastIndex
+                    points.zipWithNext().forEachIndexed { i, (a,b) ->
+                        if (cursor >= i) {
+                            val end = a + (b-a) * (cursor-i).coerceIn(0f,1f)
+                            drawLine(accent, a, end, 3.dp.toPx(), StrokeCap.Round)
+                            drawCircle(accent, 4.dp.toPx(), a)
+                            if (cursor <= i+1) drawCircle(accent, 8.dp.toPx(), end)
+                        }
+                    }
+                    return@Canvas
+                }
                 val slot = size.width / story.trend.size
                 val peak = story.trend.max().coerceAtLeast(1)
                 story.trend.forEachIndexed { i, n ->

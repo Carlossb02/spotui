@@ -18,6 +18,23 @@ import kotlinx.coroutines.*
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 internal fun WrappedAudio(song: SongsModel?, next: SongsModel?, muted: Boolean, stopped: Boolean): Boolean {
+    DisposableEffect(Unit) {
+        val restore = SongPlayer.pauseForCollectionStories()
+        onDispose { restore() }
+    }
+    var playing = false
+    // A prepared player follows its URL when the next page becomes current.
+    for (track in listOfNotNull(song, next).distinctBy { it.url }) {
+        val current = track.url == song?.url
+        val audible = key(track.url) { WrappedClip(track, current && !muted && !stopped) }
+        if (current) playing = audible
+    }
+    return playing
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+private fun WrappedClip(song: SongsModel, requested: Boolean): Boolean {
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val player = remember {
@@ -28,47 +45,34 @@ internal fun WrappedAudio(song: SongsModel?, next: SongsModel?, muted: Boolean, 
             repeatMode = Player.REPEAT_MODE_ONE
         }
     }
-    var ready by remember(song?.url) { mutableStateOf(false) }
+    var ready by remember(song.url) { mutableStateOf(false) }
     var active by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
-    val shouldPlay by rememberUpdatedState(active && !muted && !stopped)
-    val cache = remember { mutableMapOf<String, Deferred<String?>>() }
-    val scope = rememberCoroutineScope()
-    fun resolve(track: SongsModel) = cache.getOrPut(track.url) {
-        scope.async(Dispatchers.IO) {
-            try {
-                withTimeoutOrNull(10000L) { SongPlayer.resolveCollectionStory(track, context) }
-            } catch (e: CancellationException) { throw e }
-            catch (_: Exception) { null }
-        }
-    }
+    val shouldPlay by rememberUpdatedState(active && requested)
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             active = true
             try { awaitCancellation() } finally { active = false }
         }
     }
-    var attempt by remember(song?.url, active) { mutableIntStateOf(0) }
-    var failed by remember(song?.url, active) { mutableStateOf(false) }
-    LaunchedEffect(song?.url, active, failed) {
-        if (failed && active && song != null && attempt == 0) {
+    var attempt by remember(song.url, active) { mutableIntStateOf(0) }
+    var failed by remember(song.url, active) { mutableStateOf(false) }
+    LaunchedEffect(song.url, active, failed) {
+        if (failed && active && attempt == 0) {
             delay(350)
-            cache.remove(song.url)
             attempt++
         }
     }
-    LaunchedEffect(song?.url, active, attempt) {
+    LaunchedEffect(song.url, active, attempt) {
         failed = false
         player.stop()
         player.clearMediaItems()
         ready = false
-        if (!active || song == null) {
-            cache.values.forEach { it.cancel() }
-            cache.clear()
-            return@LaunchedEffect
-        }
-        cache.keys.toList().filter { it != song.url && it != next?.url && cache[it]?.isActive == true }
-            .forEach { cache.remove(it)?.cancel() }
-        val url = resolve(song).await() ?: run { cache.remove(song.url); failed = true; return@LaunchedEffect }
+        if (!active) return@LaunchedEffect
+        val url = withContext(Dispatchers.IO) {
+            try { withTimeoutOrNull(10000L) { SongPlayer.resolveCollectionStory(song, context) } }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
+        } ?: run { failed = true; return@LaunchedEffect }
         val factory = withContext(Dispatchers.IO) { ProgressiveMediaSource.Factory(StoryMediaCache.factory(context, false)) }
         val start = storyStartPosition(song.durationMs.toLong())
         val source = factory.createMediaSource(MediaItem.fromUri(url))
@@ -79,17 +83,12 @@ internal fun WrappedAudio(song: SongsModel?, next: SongsModel?, muted: Boolean, 
         player.prepare()
         ready = true
     }
-    LaunchedEffect(ready, active, muted, stopped, next?.url) {
+    LaunchedEffect(ready, active, requested) {
         if (ready) player.playWhenReady = shouldPlay
-        if (ready && shouldPlay && next != null && next.url != song?.url) {
-            delay(650)
-            resolve(next)
-        }
     }
     var playing by remember { mutableStateOf(false) }
     val onFailure by rememberUpdatedState({ failed = true })
     DisposableEffect(player) {
-        val restore = SongPlayer.pauseForCollectionStories()
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) { onFailure() }
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
@@ -98,7 +97,6 @@ internal fun WrappedAudio(song: SongsModel?, next: SongsModel?, muted: Boolean, 
         onDispose {
             player.removeListener(listener)
             player.release()
-            restore()
         }
     }
     return playing

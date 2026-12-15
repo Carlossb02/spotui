@@ -53,7 +53,9 @@ internal fun WrappedLanding(year: Int, mixes: List<com.music.spotui.data.prefere
                                     .background(Color(0xFF292929)).clickable {
                                         open(link.chapter)
                                     }, verticalAlignment = Alignment.CenterVertically) {
-                                    CoverTile(art, link.symbol, shortcuts.indexOf(link), Modifier.size(52.dp))
+                                    val mix = mixes.firstOrNull { it.name == link.chapter }
+                                    if (mix == null) CoverTile(art, link.symbol, 0, Modifier.size(52.dp))
+                                    else MixCover(mix, year, Modifier.size(56.dp), small = true)
                                     Text(link.name, color = Color.White, fontWeight = FontWeight.Bold,
                                         fontSize = 13.sp, lineHeight = 16.sp, maxLines = 3, overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(horizontal = 8.dp))
@@ -75,8 +77,8 @@ internal fun WrappedLanding(year: Int, mixes: List<com.music.spotui.data.prefere
                     val cards = mixes.map { Shortcut(it.name, "♪", it.name) }
                     items(cards.size) { index ->
                         val card = cards[index]
-                        CoverTile(art, card.name, index + 1, Modifier.size(158.dp).clip(RoundedCornerShape(7.dp))
-                            .clickable { open(card.chapter) }, large = true)
+                        MixCover(mixes[index], year, Modifier.size(158.dp).clip(RoundedCornerShape(7.dp))
+                            .clickable { open(card.chapter) })
                     }
                 }
             }
@@ -95,6 +97,35 @@ private fun CoverTile(art: ImageBitmap?, label: String, index: Int, modifier: Mo
         Text(label, color = iridescent[index % iridescent.size], fontWeight = FontWeight.Black,
             textAlign = TextAlign.Center, fontSize = if (large) 19.sp else if (label.length > 1) 15.sp else 25.sp,
             lineHeight = 21.sp, modifier = Modifier.padding(if (large) 10.dp else 2.dp))
+    }
+}
+
+@OptIn(com.bumptech.glide.integration.compose.ExperimentalGlideComposeApi::class)
+@Composable
+internal fun MixCover(mix: com.music.spotui.data.preferences.WrappedMix, year: Int, modifier: Modifier, small: Boolean = false) {
+    val tint = iridescent[(mix.name.hashCode() and Int.MAX_VALUE) % iridescent.size]
+    val covers = remember(mix) {
+        mix.tracks.map { it.coverUri }.filter(String::isNotBlank).distinct()
+            .shuffled(kotlin.random.Random(mix.name.hashCode())).take(4)
+    }
+    BoxWithConstraints(modifier.background(tint)) {
+        if (covers.isNotEmpty()) Column(Modifier.fillMaxSize()) {
+            repeat(2) { row ->
+                Row(Modifier.fillMaxWidth().weight(1f)) {
+                    repeat(2) { col ->
+                        com.bumptech.glide.integration.compose.GlideImage(covers[(row*2+col) % covers.size], null,
+                            Modifier.weight(1f).fillMaxHeight(), contentScale = ContentScale.Crop)
+                    }
+                }
+            }
+        }
+        Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.94f)))))
+        Text(year.toString(), color = Color.Black, fontWeight = FontWeight.Black,
+            modifier = Modifier.padding(if (small) 3.dp else 9.dp).background(tint).padding(horizontal = 4.dp),
+            fontSize = if (small) 9.sp else 15.sp)
+        if (!small) Text(mix.name, color = Color.White, fontWeight = FontWeight.Black, fontSize = (maxWidth.value*.115f).sp,
+            lineHeight = (maxWidth.value*.12f).sp, maxLines = 4, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.align(Alignment.BottomStart).padding(10.dp))
     }
 }
 

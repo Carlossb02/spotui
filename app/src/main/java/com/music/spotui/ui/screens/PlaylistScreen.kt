@@ -658,7 +658,11 @@ fun PlaylistScreen(navController: NavController, playlistId: String, playlistNam
                                 contentAlignment = Alignment.Center
                             ) {
                                 androidx.compose.runtime.key(playlistId, visualCover) {
-                                    GlideImage(
+                                    val mix = wrappedMix
+                                    if (mix != null) MixCover(mix, playlistId.split("_")[1].toInt(),
+                                        Modifier.size(com.music.spotui.ui.components.collectionCoverSize())
+                                            .shadow(16.dp, RoundedCornerShape(18.dp)).clip(RoundedCornerShape(18.dp)))
+                                    else GlideImage(
                                         modifier = Modifier
                                             .size(com.music.spotui.ui.components.collectionCoverSize())
                                             .shadow(16.dp, RoundedCornerShape(18.dp)).clip(RoundedCornerShape(18.dp)),
