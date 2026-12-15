@@ -13,6 +13,9 @@ import kotlinx.coroutines.flow.first
 
 import android.annotation.SuppressLint
 import android.os.Build
+import android.view.MotionEvent
+import androidx.compose.ui.input.pointer.motionEventSpy
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.annotation.RequiresApi
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -51,6 +54,7 @@ import com.music.spotui.ui.navigation.MyNavHost
 import com.music.spotui.ui.navigation.Routes
 
 
+@OptIn(ExperimentalComposeUiApi::class)
 @RequiresApi(Build.VERSION_CODES.S)
 @SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
 @Composable
@@ -154,8 +158,20 @@ fun App() {
             tabletPlayerExpanded && playerState.isNotBlank() && currentRoute != Routes.Player.route
         if (isWideTablet && currentRoute != Routes.Login.route) {
             val showPlayerPanel = showTabletPlayerPanel
+            var playerLast by rememberSaveable { mutableStateOf(false) }
+            fun collapsePanel() {
+                playerLast = false
+                setTabletPanelExpanded(false)
+            }
+            // Registered before NavHost so destination handlers (search, filters,
+            // edit mode) and the navigation stack get first refusal at Back.
+            BackHandler(enabled = showPlayerPanel && !playerLast) { collapsePanel() }
             Row(modifier = Modifier.fillMaxSize().background(Color(0xFF080808))) {
-                Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+                Box(modifier = Modifier.weight(1f).fillMaxSize().motionEventSpy { event ->
+                    // Only completed gestures count. System Back cancels the touch
+                    // stream and must never transfer focus to the pane under it.
+                    if (showPlayerPanel && event.actionMasked == MotionEvent.ACTION_UP) playerLast = false
+                }) {
                     Scaffold(
                         modifier = Modifier.fillMaxSize(),
                         containerColor = Color(0xFF080808),
@@ -168,7 +184,7 @@ fun App() {
                                 tabletInlineMiniPlayer = true,
                                 showMiniPlayer = !showPlayerPanel,
                                 onExpandTabletPlayer = if (!showPlayerPanel && playerState.isNotBlank()) {
-                                    { setTabletPanelExpanded(true) }
+                                    { playerLast = true; setTabletPanelExpanded(true) }
                                 } else null
                             )
                         }
@@ -194,14 +210,18 @@ fun App() {
                 ) {
                     TabletNowPlayingPanel(
                         navController = navController,
-                        modifier = Modifier.width(panelWidth).fillMaxHeight(),
-                        onCollapse = { setTabletPanelExpanded(false) },
+                        modifier = Modifier.width(panelWidth).fillMaxHeight().motionEventSpy { event ->
+                            if (showPlayerPanel && event.actionMasked == MotionEvent.ACTION_UP) playerLast = true
+                        },
+                        onCollapse = { collapsePanel() },
                         playerViewModel = playerViewModel
                     )
                 }
             }
-            BackHandler(enabled = showTabletPlayerPanel) {
-                setTabletPanelExpanded(false)
+            // Install on interaction so the priority callback is newer than the
+            // active destination, including destinations subcomposed by Scaffold.
+            if (showPlayerPanel && playerLast) {
+                BackHandler { collapsePanel() }
             }
         } else {
             Scaffold(
