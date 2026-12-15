@@ -37,6 +37,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -131,13 +132,13 @@ fun SumUpSearchScreen(
     val context = LocalContext.current
 
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
-    var text by remember {
+    var text by rememberSaveable {
         mutableStateOf("")
     }
     // Recents are the *items opened from results* (songs/artists/albums), not the
     // typed queries, and only appear once the user taps into the search bar.
     var isTextFieldFocused by remember { mutableStateOf(false) }
-    var searchActive by remember { mutableStateOf(false) }
+    var searchActive by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(isTextFieldFocused) {
         if (isTextFieldFocused) {
@@ -172,15 +173,16 @@ fun SumUpSearchScreen(
         com.music.spotui.data.preferences.addRecentItem(context, item)
         recents = com.music.spotui.data.preferences.getRecentItems(context)
     }
-    var selectedCategory by remember { mutableStateOf("All") }
+    var selectedCategory by rememberSaveable { mutableStateOf("All") }
     val includePodcasts = selectedCategory == "All" || selectedCategory == "Podcasts"
     LaunchedEffect(selectedCategory) { searchViewModel.search(text, includePodcasts) }
 
     // Live Spotify search results for the current query.
-    val searchedList = results.songs
+
     // One relevance-mixed list (shows, episodes, songs, artists, albums interleaved)
     // exactly like Spotify search.
     val mixed = remember(results, text) { mixSearchResults(results, text) }
+    val searchedList = remember(mixed) { mixed.mapNotNull { (it as? SearchRow.Song)?.song } }
     val filteredMixed = remember(mixed, selectedCategory) {
         when (selectedCategory) {
             "Podcasts" -> mixed.filter { it is SearchRow.Show || it is SearchRow.Episode }
@@ -406,6 +408,7 @@ fun SumUpSearchScreen(
 
                         is SearchRow.Song -> SearchSongRow(
                             song = row.song,
+                            lyricMatch = row.song.spotifyTrackId in results.lyricIds,
                             songList = searchedList,
                             searchViewModel = searchViewModel,
                             onPlayed = {
@@ -479,18 +482,18 @@ sealed class SearchRow {
     data class Playlist(val playlist: com.music.spotui.data.entity.LibraryEntry) : SearchRow()
 }
 
-/** Exact/prefix/token similarity first, then a small artist/track boost. Playlists compete
- * for their actual rank instead of being appended below all albums and episodes. */
-internal fun searchSimilarity(query: String, title: String, categoryBoost: Int): Int {
-    fun normalized(text: String): String = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}+"), "")
-        .lowercase(java.util.Locale.ROOT)
-        .replace(Regex("[^a-z0-9]+"), " ").trim()
-    val q = normalized(query)
+
+private val accents = Regex("\\p{M}+")
+private val separators = Regex("[^\\p{L}\\p{N}]+")
+private fun normalized(text: String): String = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
+    .replace(accents, "").lowercase(java.util.Locale.ROOT).replace(separators, " ").trim()
+
+private fun searchSimilarity(q: String, title: String, categoryBoost: Int): Int {
     val t = normalized(title)
     if (q.isEmpty() || t.isEmpty()) return categoryBoost
-    val tokens = q.split(' ').filter { it.isNotBlank() }
-    val matches = tokens.count { token -> t.split(' ').any { it == token || it.startsWith(token) } }
+    val tokens = q.split(" ")
+    val words = t.split(" ")
+    val matches = tokens.count { token -> words.any { it.startsWith(token) } }
     val quality = when {
         t == q -> 200
         t.startsWith("$q ") || t.startsWith(q) -> 164
@@ -502,7 +505,8 @@ internal fun searchSimilarity(query: String, title: String, categoryBoost: Int):
     return quality + categoryBoost
 }
 
-private fun mixSearchResults(results: SearchResults, query: String): List<SearchRow> {
+internal fun mixSearchResults(results: SearchResults, rawQuery: String): List<SearchRow> {
+    val query = normalized(rawQuery)
     val scored = buildList {
         results.artists.forEach { add(SearchRow.Artist(it)) }
         results.songs.forEach { add(SearchRow.Song(it)) }
@@ -511,18 +515,25 @@ private fun mixSearchResults(results: SearchResults, query: String): List<Search
         results.shows.forEach { add(SearchRow.Show(it)) }
         results.episodes.forEach { add(SearchRow.Episode(it)) }
     }
-    return scored.withIndex().sortedWith(
-        compareByDescending<IndexedValue<SearchRow>> { indexed ->
-            when (val r = indexed.value) {
-                is SearchRow.Artist -> searchSimilarity(query, r.artist.name, 36)
-                is SearchRow.Song -> searchSimilarity(query, r.song.title, 32)
-                is SearchRow.Album -> searchSimilarity(query, r.album.name, 18)
-                is SearchRow.Playlist -> searchSimilarity(query, r.playlist.name, 10)
-                is SearchRow.Show -> searchSimilarity(query, r.show.name, 16)
-                is SearchRow.Episode -> searchSimilarity(query, r.episode.title, 12)
-            }
-        }.thenBy { it.index }
-    ).map { it.value }
+
+    val positions = mutableMapOf<Class<*>, Int>()
+    return scored.map { row ->
+        val rank = positions.getOrDefault(row.javaClass, 0)
+        positions[row.javaClass] = rank + 1
+        val (id, name, credits) = when (row) {
+            is SearchRow.Artist -> Triple(row.artist.id, row.artist.name, "")
+            is SearchRow.Song -> Triple(row.song.spotifyTrackId, row.song.title, row.song.singer)
+            is SearchRow.Album -> Triple(row.album.spotifyAlbumId, row.album.name, row.album.artists)
+            is SearchRow.Playlist -> Triple(row.playlist.spotifyId, row.playlist.name, "")
+            is SearchRow.Show -> Triple(row.show.id, row.show.name, row.show.publisher)
+            is SearchRow.Episode -> Triple(row.episode.spotifyTrackId, row.episode.title, row.episode.singer)
+        }
+        val top = results.topIds.indexOf(id.substringAfterLast(":"))
+        val score = maxOf(searchSimilarity(query, name, 0),
+            if (credits.isBlank()) 0 else searchSimilarity(query, "$name $credits", -4),
+            if (row is SearchRow.Song && id in results.lyricIds) 188 else 0)
+        row to (score + (if (top >= 0) 28 - top * 3 else 0) - rank.coerceAtMost(20))
+    }.sortedByDescending { it.second }.map { it.first }
 }
 
 @OptIn(ExperimentalGlideComposeApi::class)
@@ -645,6 +656,7 @@ fun RecentItemRow(
 fun SearchSongRow(
     song: SongsModel,
     songList: List<SongsModel>,
+    lyricMatch: Boolean = false,
     searchViewModel: SearchViewModel,
     onPlayed: () -> Unit = {},
     onLongClick: () -> Unit = {},
@@ -741,7 +753,7 @@ fun SearchSongRow(
                         com.music.spotui.ui.components.DownloadedSongIndicator(song.id)
                         com.music.spotui.ui.components.SongExplicitBadge(song)
                         Text(
-                            text = "Song • ${song.singer}",
+                            text = if (lyricMatch) "Coincidencia en la letra · ${song.singer}" else "Canción · ${song.singer}",
                             color = Color.Gray,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,

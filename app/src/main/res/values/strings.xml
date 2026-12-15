@@ -109,7 +109,7 @@
     <string name="playlist_name">Playlist name</string>
 
     <!-- Search Screen -->
-    <string name="search_placeholder">What do you want to listen to?</string>
+    <string name="search_placeholder">Songs, artists or lyrics</string>
     <string name="browse_all">Browse all</string>
     <string name="recent_searches">Recent searches</string>
     <string name="clear_search_history">Clear search history</string>

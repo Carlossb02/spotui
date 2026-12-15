@@ -1327,6 +1327,13 @@ object SongPlayer {
         val work = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 previousResolution?.await()
+                // Recheck actual disk coverage after eviction, not just the last progress event.
+                val ready = preloadStates.value[song]
+                val cachedUrl = streamCache[song]
+                if (ready?.state == "Ready" && ready.target > 0 && cachedUrl != null) {
+                    val key = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(trackIdRegistry[song], cachedUrl)
+                    if (withContext(Dispatchers.IO) { mediaCache(appContext).isCached(key, 0, ready.target) }) return@launch
+                }
                 preloadPipeline.prepare(resolve = {
                     if (listed && song !in prefetchTargets) return@prepare null
                     // Prioritize the current track. Prefetch is never allowed to
@@ -1353,14 +1360,14 @@ object SongPlayer {
                         releaseWakeLock("spotui:prefetch")
                     }
                 }, onResolved = { resolved.complete(Unit) }, beforeCompleteCache = {
-                    song != currentRequest && (!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 10_000)
+                    song != currentRequest && (!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 35_000)
                 }, completeCache = { url ->
                     if (song != currentRequest && (!listed || song in prefetchTargets)) {
-                        cacheIntro(url, appContext, song, position = 256 * 1024L)
+                        cacheIntro(url, appContext, song, position = 0L)
                     }
                 }, cache = { url ->
-                    if ((!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 2_000)) {
-                        cacheIntro(url, appContext, song, byteLimit = 256 * 1024L)
+                    if ((!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 8_000)) {
+                        cacheIntro(url, appContext, song, byteLimit = 512 * 1024L)
                     }
                 })
             } finally { resolved.complete(Unit) }
@@ -1389,7 +1396,7 @@ object SongPlayer {
                     com.music.spotui.audio.PlaybackLoadingPolicy.canPreload(
                         playbackResolving, hasActiveMedia, state == androidx.media3.common.Player.STATE_READY
                     ) && (p==null || p.bufferedPosition-p.currentPosition>=headroomMs ||
-                        p.duration>0 && p.duration-p.currentPosition<=headroomMs)
+                        p.duration>0 && p.bufferedPosition >= p.duration - 500L)
                 }
                 if (ready) return@withTimeoutOrNull true
                 delay(200L)
@@ -1399,8 +1406,8 @@ object SongPlayer {
         } ?: false
 
     fun prefetchList(songs: List<String>, context: Context, count: Int = 5) {
-        val targetSongs = songs.filter {it.isNotBlank() && it!=currentRequest}.distinct()
-            .take(com.music.spotui.data.preferences.getPreloadSongCount(context).coerceAtMost(count))
+        val targetSongs = songs.asSequence().filter {it.isNotBlank() && it!=currentRequest}.distinct()
+            .take(com.music.spotui.data.preferences.getPreloadSongCount(context).coerceAtMost(count)).toList()
         val oldTargets = prefetchTargets
         prefetchTargets = targetSongs.toSet()
         preloadStates.value=preloadStates.value.filterKeys {it in prefetchTargets}
@@ -1531,6 +1538,8 @@ object SongPlayer {
             val writer = androidx.media3.datasource.cache.CacheWriter(ds, spec, null) {_,_,_->
                 val now=android.os.SystemClock.elapsedRealtime()
                 if(now-publishedAt>500){publishedAt=now
+                    if (byteLimit == null && (preloadPipeline.prefixWaiting || boundState?.isBuffering?.value == true))
+                        throw java.io.InterruptedIOException("Yield to playback or queued prefix")
                     val bytes=mediaCache(appContext).getCachedBytes(stableKey,0,target)
                     preloadStates.value=preloadStates.value+(query to PreloadStatus(bytes,target,"Loading"))
                 }
@@ -4047,8 +4056,9 @@ object SongPlayer {
                     ).build()
         }
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setPrioritizeTimeOverSizeThresholds(true)
             .setBufferDurationsMs(
-                20_000,
+                90_000,
                 600_000,
                 100, // Initial startup only; preserve the rebuffer threshold below.
                 2_500

@@ -324,6 +324,7 @@ fun HomeFeedContent(
                 HomeShortcutGrid(navController, section.items.take(8))
             }
         }
+        item(key = "annual_wrapped") { WrappedBanner() }
         items(carousels.size) { i ->
             HomeFeedSection(navController, carousels[i])
         }
@@ -1662,6 +1663,7 @@ fun SumUpHomeScreen(
         )
         Column(modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
         GreetingSection()
+        WrappedBanner()
 
         if (albums.isNotEmpty()) {
             HomePlaylistGrid(navController, albums)

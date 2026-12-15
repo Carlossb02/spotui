@@ -2,6 +2,8 @@ package com.music.spotui.data.entity
 
 /** Combined Spotify search results: tracks, albums, artists, podcasts + episodes. */
 data class SearchResults(
+    val lyricIds: Set<String> = emptySet(),
+    val topIds: List<String> = emptyList(),
     val songs: List<SongsModel> = emptyList(),
     val albums: List<AlbumsModel> = emptyList(),
     val artists: List<ArtistsModel> = emptyList(),

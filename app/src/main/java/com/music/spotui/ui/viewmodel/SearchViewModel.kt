@@ -109,7 +109,7 @@ class SearchViewModel @Inject constructor(private val repository: AppRepository,
                             // Don't cache empty/error-like responses or podcast-only partial failures.
                             val hasCatalogResults = data.songs.isNotEmpty() || data.albums.isNotEmpty() ||
                                 data.artists.isNotEmpty() || data.playlists.isNotEmpty()
-                            if (if (includePodcasts) data.shows.isNotEmpty() else hasCatalogResults) {
+                            if (hasCatalogResults || data.shows.isNotEmpty() || data.episodes.isNotEmpty()) {
                                 recentSearches.put(key, data)
                             }
                             Response.Success(data.songs)

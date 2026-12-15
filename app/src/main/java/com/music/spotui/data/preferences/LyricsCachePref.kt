@@ -5,6 +5,10 @@ import com.music.spotui.data.entity.LyricLine
 import com.music.spotui.data.entity.Lyrics
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlinx.coroutines.ensureActive
+
+internal fun containsLyricPhrase(text: String, phrase: String): Boolean =
+    (" " + com.music.spotui.lyrics.LyricsMatcher.normalize(text) + " ").contains(" $phrase ")
 
 private const val PREF_NAME = "LyricsCache"
 
@@ -19,6 +23,33 @@ private const val PREF_NAME = "LyricsCache"
  * Lyrics are static content and never expire.
  */
 object LyricsCachePref {
+
+    private val phraseCache by lazy { android.util.LruCache<String, Pair<String, String>>(128) }
+
+    // Only search completed lyrics. Keep the scan cancellable and off the UI thread.
+    internal suspend fun matchingTracks(context: Context, phrase: String): Set<String> {
+        val ids = linkedSetOf<String>()
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        val token = phrase.split(" ").maxByOrNull { it.length }.orEmpty()
+        for ((key, raw) in prefs.all) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            if (!key.startsWith("lyrics-v4|") || raw !is String) continue
+            val id = key.substringAfterLast("|")
+            if (id.length != 22) continue
+            // A cheap longest-word check avoids decoding the entire library per keystroke.
+            if (token.all { it in 'a'..'z' } && !raw.contains(token, true) && raw.all { it.code < 128 }) continue
+            val normalized = synchronized(phraseCache) { phraseCache[key]?.takeIf { it.first === raw }?.second }
+                ?: run {
+                    val lines = get(context, key)?.lines ?: return@run ""
+                    val text = " " + com.music.spotui.lyrics.LyricsMatcher.normalize(lines.joinToString(" ") { it.text }) + " "
+                    synchronized(phraseCache) { phraseCache.put(key, raw to text) }
+                    text
+                }
+            if (normalized.contains(" $phrase ")) ids += id
+            if (ids.size >= 8) break
+        }
+        return ids
+    }
 
     fun get(context: Context, key: String): Lyrics? {
         val json = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)

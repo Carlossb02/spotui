@@ -6,6 +6,21 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
+    @Test fun cancellingPrefixesReleasesPriority() = runBlocking {
+        val pipeline = PlaybackPreloadPipeline()
+        val first = launch(start = CoroutineStart.UNDISPATCHED) {
+            pipeline.prepare(resolve = { "first" }) { awaitCancellation() }
+        }
+        val next = launch(start = CoroutineStart.UNDISPATCHED) {
+            pipeline.prepare(resolve = { "second" }) { awaitCancellation() }
+        }
+        assertTrue(pipeline.prefixWaiting)
+        next.cancelAndJoin()
+        assertTrue(pipeline.prefixWaiting)
+        first.cancelAndJoin()
+        assertFalse(pipeline.prefixWaiting)
+    }
+
     @Test fun signalsResolutionBeforeDownloadingAudio() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
         val resolved = CompletableDeferred<Unit>()

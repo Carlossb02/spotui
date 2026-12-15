@@ -29,6 +29,8 @@ object LyricsApi {
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tracks = java.util.concurrent.ConcurrentHashMap<String, SongsModel>()
 
+    internal fun registeredSong(id: String): SongsModel? = tracks[id]
+
     fun registerTracks(songs: List<SongsModel>) {
         songs.filter { it.spotifyTrackId.matches(Regex("[A-Za-z0-9]{22}")) }
             .forEach { tracks[it.spotifyTrackId] = it }
