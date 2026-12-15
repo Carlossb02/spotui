@@ -435,42 +435,69 @@ class Api @Inject constructor(
                 }
             } else null
 
-            spotifyJob.join()
             val phrase = com.music.spotui.lyrics.LyricsMatcher.normalize(query)
-            if (phrase.length >= 8 && phrase.count { it == ' ' } >= 2) launch(kotlinx.coroutines.Dispatchers.IO) {
-                kotlinx.coroutines.delay(240)
-                val catalog = resultLock.withLock { currentResults.songs }
-                val local = com.music.spotui.data.preferences.LyricsCachePref.matchingTracks(context, phrase)
-                val known = catalog.map { it.spotifyTrackId }.toSet()
-                val registered = (local - known).mapNotNull(LyricsApi::registeredSong)
-                val missing = local - known - registered.map { it.spotifyTrackId }.toSet()
-                val extras = if (missing.isNotEmpty()) {
-                    com.music.spotui.data.preferences.getListeningHistory(context, limit = Int.MAX_VALUE)
-                        .filter { it.spotifyTrackId in missing && it.url.isNotBlank() && !it.isPodcast() }
-                        .distinctBy { it.spotifyTrackId }.map { it.asSong() }
-                } else emptyList()
+            if (phrase.count { it == ' ' } >= 2) launch(kotlinx.coroutines.Dispatchers.IO) {
+                // The UI already debounces typing by 150 ms. Do not delay normal results.
+                kotlinx.coroutines.delay(250)
+                spotifyJob.join()
+                val initial = resultLock.withLock { currentResults }
+                val catalog = initial.songs
                 suspend fun publish(ids: Set<String>, more: List<SongsModel>) {
                     if (ids.isEmpty()) return
                     resultLock.withLock {
-                        currentResults = currentResults.copy(songs = currentResults.songs + more,
+                        val existing = currentResults.songs.mapTo(hashSetOf()) { it.spotifyTrackId }
+                        currentResults = currentResults.copy(
+                            songs = currentResults.songs + more.filter { existing.add(it.spotifyTrackId) },
                             lyricIds = currentResults.lyricIds + ids)
                         send(Response.Loading(currentResults))
                     }
                 }
-                publish(local, registered + extras)
-                // Spotify can return a lyric match without exposing its match type.
-                if (spotifyAvailable && registered.isEmpty() && extras.isEmpty() && catalog.none { containsLyricPhrase(it.title + " " + it.singer, phrase) }) {
-                    catalog.take(3).filter { it.spotifyTrackId.length == 22 }.forEach { song ->
-                        launch lyricCheck@{
-                            val lines = withTimeoutOrNull(2200L) {
-                                Spotify.lyrics(song.spotifyTrackId).getOrNull()?.lines
-                            } ?: return@lyricCheck
-                            if (containsLyricPhrase(lines.joinToString(" ") { it.words }, phrase))
-                                publish(setOf(song.spotifyTrackId), emptyList())
-                        }
+                launch {
+                    val local = com.music.spotui.data.preferences.LyricsCachePref.matchingTracks(context, phrase)
+                    val known = catalog.map { it.spotifyTrackId }.toSet()
+                    val registered = (local - known).mapNotNull(LyricsApi::registeredSong)
+                    val missing = local - known - registered.map { it.spotifyTrackId }.toSet()
+                    val extras = if (missing.isNotEmpty()) {
+                        com.music.spotui.data.preferences.getListeningHistory(context, limit = Int.MAX_VALUE)
+                            .filter { it.spotifyTrackId in missing && it.url.isNotBlank() && !it.isPodcast() }
+                            .distinctBy { it.spotifyTrackId }.map { it.asSong() }
+                    } else emptyList()
+                    publish(local, registered + extras)
+                }
+                if (!spotifyAvailable || initial.lyricIds.isNotEmpty()) return@launch
+                // An exact title can also be a line from another song. Keep marked matches.
+                val exactName = catalog.any { com.music.spotui.lyrics.LyricsMatcher.normalize(it.title) == phrase } ||
+                    initial.artists.any { com.music.spotui.lyrics.LyricsMatcher.normalize(it.name) == phrase }
+                val remote = withTimeoutOrNull(2500L) {
+                    try {
+                        Spotify.searchByPhrase(query)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }.orEmpty()
+                val marked = remote.filter { it.second }.map { it.first.toSongModel() }
+                if (marked.isNotEmpty()) {
+                    publish(marked.map { it.spotifyTrackId }.toSet(), marked)
+                    return@launch
+                }
+                if (exactName) return@launch
+                // Older responses omit matchedFields. Verify only a bounded shortlist,
+                // including tracks that never appeared in the general search or history.
+                val candidates = (remote.take(3).map { it.first.toSongModel() } + catalog)
+                    .distinctBy { it.spotifyTrackId }.filter { it.spotifyTrackId.length == 22 }
+                candidates.take(3).forEach { song ->
+                    launch lyricCheck@{
+                        val lines = withTimeoutOrNull(1800L) {
+                            Spotify.lyrics(song.spotifyTrackId).getOrNull()?.lines
+                        } ?: return@lyricCheck
+                        if (containsLyricPhrase(lines.joinToString(" ") { it.words }, phrase))
+                            publish(setOf(song.spotifyTrackId), listOf(song))
                     }
                 }
             }
+            spotifyJob.join()
             podcastJob?.join()
         }
 
