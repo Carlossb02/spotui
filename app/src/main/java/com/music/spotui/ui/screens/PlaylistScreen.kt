@@ -152,15 +152,28 @@ fun PlaylistScreen(navController: NavController, playlistId: String, playlistNam
     // Trigger dinámico para refrescar la UI automáticamente cuando una descarga termina
     val downloadRefreshTrigger by com.music.spotui.data.preferences.downloadsVersion.collectAsState()
 
+    val generated = isWrappedList(playlistId)
+    var wrappedMix by remember(playlistId) { mutableStateOf<com.music.spotui.data.preferences.WrappedMix?>(null) }
+    LaunchedEffect(playlistId) {
+        if (generated) {
+            val mix = readWrappedMix(context, playlistId, playlistName)
+            if (mix == null) {
+                android.widget.Toast.makeText(context, "Vuelve a abrir la lista desde Wrapped", android.widget.Toast.LENGTH_SHORT).show()
+                navController.popBackStack()
+            } else {
+                com.music.spotui.di.SongPlayer.registerTracksForResolution(mix.tracks, context)
+                wrappedMix = mix
+            }
+        } else playlistViewModel.loadPlaylist(playlistId)
+    }
     val isLocalPlaylist = playlistId.startsWith("local_pl_")
     val linkedSpotifyId = if (isLocalPlaylist) {
         val links = remember(context, playlistId) { LocalPlaylistPref.observeSyncedSpotifyId(context, playlistId) }
         val link by links.collectAsState(initial = null)
         link
     } else null
-    val profilePlaylistId = if (isLocalPlaylist) linkedSpotifyId.orEmpty() else playlistId
+    val profilePlaylistId = if (generated) "" else if (isLocalPlaylist) linkedSpotifyId.orEmpty() else playlistId
     var playlistAccess by remember(profilePlaylistId) { mutableStateOf(PlaylistAccessInfo()) }
-    LaunchedEffect(playlistId) { playlistViewModel.loadPlaylist(playlistId) }
     var refreshProfile by remember(profilePlaylistId) { mutableStateOf(0) }
     var accessResolved by remember(profilePlaylistId) { mutableStateOf(false) }
     LaunchedEffect(context, profilePlaylistId, refreshProfile) {
@@ -177,13 +190,13 @@ fun PlaylistScreen(navController: NavController, playlistId: String, playlistNam
     val spotifyMirrorStatuses by com.music.spotui.data.api.LocalSpotifyMirror.statuses.collectAsState()
     val spotifyMirrorStatus = spotifyMirrorStatuses[playlistId]
     val canEditPlaylist = isLocalPlaylist || playlistAccess.canEdit
-    val belongsToPlaylist = playlistViewModel.snapshotBelongsTo(playlistId)
-    val songs=if (belongsToPlaylist) (songsResp as? Response.Success)?.data.orEmpty() else emptyList()
-    val basePlaylist = (playlistResp as? Response.Success)?.data?.takeIf { belongsToPlaylist }
+    val belongsToPlaylist = if (generated) wrappedMix != null else playlistViewModel.snapshotBelongsTo(playlistId)
+    val songs = wrappedMix?.tracks ?: if (belongsToPlaylist) (songsResp as? Response.Success)?.data.orEmpty() else emptyList()
+    val basePlaylist = (playlistResp as? Response.Success)?.data?.takeIf { !generated && belongsToPlaylist }
         ?: AlbumsModel(
             id = playlistId.hashCode() and 0x7fffffff,
-            artists = "",
-            coverUri = "",
+            artists = if (generated) "Spotidroid" else "",
+            coverUri = wrappedMix?.tracks?.firstOrNull()?.coverUri.orEmpty(),
             name = playlistName,
             time = "",
         )
@@ -506,7 +519,7 @@ fun PlaylistScreen(navController: NavController, playlistId: String, playlistNam
         color = Color.Transparent,
         modifier = Modifier.fillMaxSize().background(Color(AppBackground.toArgb()))
     ) {
-        if (songsResp is Response.Loading && playlistResp is Response.Loading) {
+        if (if (generated) wrappedMix == null else songsResp is Response.Loading && playlistResp is Response.Loading) {
             Loader()
             return@Surface
         }
@@ -680,7 +693,12 @@ fun PlaylistScreen(navController: NavController, playlistId: String, playlistNam
                                 modifier = Modifier.padding(horizontal = 20.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                if (isLocalPlaylist && linkedSpotifyId == "") {
+                                if (generated) {
+                                    GlideImage(model = context.applicationInfo.icon, contentDescription = null,
+                                        modifier = Modifier.size(29.dp).clip(CircleShape))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Spotidroid", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                } else if (isLocalPlaylist && linkedSpotifyId == "") {
                                     Icon(Icons.Default.PhoneAndroid, contentDescription = null,
                                         tint = Color(0xFF1ED760), modifier = Modifier.size(16.dp))
                                     Spacer(modifier = Modifier.width(5.dp))
@@ -758,7 +776,8 @@ com.music.spotui.ui.components.CollectionActionBar(
  onAdd = if (canEditPlaylist) ({ showAddMusic = true }) else null,
  onEdit = if (canEditPlaylist) ({ editingTracks = true }) else null,
  savedControl = {
-     if (remotePlaylistId != null) {
+     if (generated) wrappedMix?.let { WrappedSave(it, playlistId.substringAfter("_").substringBefore("_").toInt()) }
+     else if (remotePlaylistId != null) {
          com.music.spotui.ui.components.LibrarySaveIcon(
                           saved = playlistSaved == true,
                           enabled = playlistSaved != null && !playlistSaveBusy,

@@ -51,7 +51,7 @@ private fun read(file: File): Month {
     }.groupBy { it.track.recordingKey() }.values.map { group ->
         val latest = group.maxBy { it.track.ts }
         val duration = group.firstOrNull { it.track.durationMs > 0 }?.track?.durationMs ?: 0L
-        latest.copy(track = latest.track.copy(durationMs = duration, spotifyTrackId = latest.track.historySpotifyId(),explicit=group.any {it.track.explicit}),
+        latest.copy(track = latest.track.copy(mediaType = if (group.any { it.track.isPodcast() }) "podcast" else latest.track.mediaType, durationMs = duration, spotifyTrackId = latest.track.historySpotifyId(),explicit=group.any {it.track.explicit}),
             plays = group.sumOf { it.plays }, legacy = group.sumOf { it.legacy },
             qualifiedAt = group.maxOf { it.qualifiedAt }, legacyAt = group.maxOf { it.legacyAt },
             lastEvent = group.maxBy { it.qualifiedAt }.lastEvent)
@@ -132,7 +132,7 @@ fun getListeningHistory(context: Context, year: Int? = null, month: Int? = null,
         (year == null || period.year == year) && (month == null || period.monthValue == month)
     }?.take(limit)?.toList() ?: getDeviceListeningHistory(context, year, month, limit)
     PodcastResumeStore.ensureLoaded(context)
-    val knownEpisodes = PodcastResumeStore.entries.value.map { it.episode.url }.toMutableSet()
+    val knownEpisodes = PodcastResumeStore.entries.value.flatMap { listOf(it.episode.url, it.episode.spotifyTrackId) }.toMutableSet()
     context.getSharedPreferences("spotui_episode_show_map_v1", Context.MODE_PRIVATE).all.keys
         .forEach { knownEpisodes += "yt_ep:$it" }
     return repairLegacyPodcastHistory(rows, knownEpisodes)

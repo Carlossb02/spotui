@@ -29,7 +29,8 @@ internal fun WrappedAudio(song: SongsModel?, next: SongsModel?, muted: Boolean, 
         }
     }
     var ready by remember(song?.url) { mutableStateOf(false) }
-    var active by remember { mutableStateOf(false) }
+    var active by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    val shouldPlay by rememberUpdatedState(active && !muted && !stopped)
     val cache = remember { mutableMapOf<String, Deferred<String?>>() }
     val scope = rememberCoroutineScope()
     fun resolve(track: SongsModel) = cache.getOrPut(track.url) {
@@ -46,38 +47,51 @@ internal fun WrappedAudio(song: SongsModel?, next: SongsModel?, muted: Boolean, 
             try { awaitCancellation() } finally { active = false }
         }
     }
-    LaunchedEffect(song?.url, active, muted) {
+    var attempt by remember(song?.url, active) { mutableIntStateOf(0) }
+    var failed by remember(song?.url, active) { mutableStateOf(false) }
+    LaunchedEffect(song?.url, active, failed) {
+        if (failed && active && song != null && attempt == 0) {
+            delay(350)
+            cache.remove(song.url)
+            attempt++
+        }
+    }
+    LaunchedEffect(song?.url, active, attempt) {
+        failed = false
         player.stop()
         player.clearMediaItems()
         ready = false
-        if (!active || muted || song == null) {
+        if (!active || song == null) {
             cache.values.forEach { it.cancel() }
             cache.clear()
             return@LaunchedEffect
         }
         cache.keys.toList().filter { it != song.url && it != next?.url && cache[it]?.isActive == true }
             .forEach { cache.remove(it)?.cancel() }
-        val url = resolve(song).await() ?: run { cache.remove(song.url); return@LaunchedEffect }
+        val url = resolve(song).await() ?: run { cache.remove(song.url); failed = true; return@LaunchedEffect }
         val factory = withContext(Dispatchers.IO) { ProgressiveMediaSource.Factory(StoryMediaCache.factory(context, false)) }
         val start = storyStartPosition(song.durationMs.toLong())
         val source = factory.createMediaSource(MediaItem.fromUri(url))
         val media = if (start > 0) ClippingMediaSource.Builder(source)
             .setStartPositionMs(start).setEndPositionMs(start + STORY_DURATION_MS).build() else source
         player.setMediaSource(media)
+        player.playWhenReady = shouldPlay
         player.prepare()
         ready = true
     }
     LaunchedEffect(ready, active, muted, stopped, next?.url) {
-        player.playWhenReady = ready && active && !muted && !stopped
-        if (player.playWhenReady && next != null && next.url != song?.url) {
+        if (ready) player.playWhenReady = shouldPlay
+        if (ready && shouldPlay && next != null && next.url != song?.url) {
             delay(650)
             resolve(next)
         }
     }
     var playing by remember { mutableStateOf(false) }
+    val onFailure by rememberUpdatedState({ failed = true })
     DisposableEffect(player) {
         val restore = SongPlayer.pauseForCollectionStories()
         val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) { onFailure() }
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
         }
         player.addListener(listener)

@@ -182,7 +182,7 @@ fun HomeScreen(navController: NavController, initialFilter: String? = null){
                 Column(Modifier.fillMaxSize().background(Color(0xFF121212))) {
                     HomeHeaderRow(navController, selectedFilter, false, homeViewModel::setSelectedFilter,
                         homeViewModel::toggleFollowing, homeViewModel::resetFilters)
-                    WrappedHub(season)
+                    WrappedHub(season, navController)
                 }
             }
             "Music" -> {
@@ -618,11 +618,8 @@ private fun HomeHeaderRow(
             }
             if (season != null) item(key = "annual_wrapped") {
                 val selected = selectedFilter == "Wrapped"
-                Box(Modifier.releaseNewsBorder(!selected, Color(0xFF469DFF), wrapped = true)
+                Box(Modifier.releaseNewsBorder(true, Color(0xFF92CBFF), wrapped = true, filled = selected)
                     .clip(RoundedCornerShape(50))
-                    .then(if (selected) Modifier.background(Brush.linearGradient(listOf(
-                        Color(0xFF9372FF), Color(0xFFFFDC84), Color(0xFFBFA6FF), Color(0xFF83E6EF)
-                    ))) else Modifier)
                     .clickable { if (selected) onResetFilters() else onSelectFilter("Wrapped") }
                     .padding(horizontal = 16.dp, vertical = 8.dp)) {
                     Text("Wrapped", color = if (selected) Color.Black else Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)

@@ -1366,7 +1366,7 @@ object SongPlayer {
                         cacheIntro(url, appContext, song, position = 0L)
                     }
                 }, cache = { url ->
-                    if ((!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 8_000)) {
+                    if ((!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 15_000)) {
                         cacheIntro(url, appContext, song, byteLimit = 512 * 1024L)
                     }
                 })
@@ -1538,7 +1538,7 @@ object SongPlayer {
             val writer = androidx.media3.datasource.cache.CacheWriter(ds, spec, null) {_,_,_->
                 val now=android.os.SystemClock.elapsedRealtime()
                 if(now-publishedAt>500){publishedAt=now
-                    if (byteLimit == null && (preloadPipeline.prefixWaiting || boundState?.isBuffering?.value == true))
+                    if (boundState?.isBuffering?.value == true || (byteLimit == null && preloadPipeline.prefixWaiting))
                         throw java.io.InterruptedIOException("Yield to playback or queued prefix")
                     val bytes=mediaCache(appContext).getCachedBytes(stableKey,0,target)
                     preloadStates.value=preloadStates.value+(query to PreloadStatus(bytes,target,"Loading"))
@@ -4060,8 +4060,8 @@ object SongPlayer {
             .setBufferDurationsMs(
                 90_000,
                 600_000,
-                100, // Initial startup only; preserve the rebuffer threshold below.
-                2_500
+                650, // Keep a small reserve against jitter on the first network read.
+                5_000
             )
             .build()
 

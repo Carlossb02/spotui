@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ListeningHistoryStatsTest {
+    @Test fun syncedEpisodeRepairsOlderAliasesWithoutMatchingByTitle() {
+        val id = "1234567890123456789012"
+        val confirmed = entry(1, "AbCdEfGhI12").copy(mediaType = "episode", spotifyTrackId = id)
+        val rows = listOf(confirmed, entry(2, "yt_local:AbCdEfGhI12|title"),
+            entry(3, "spotify:track:$id|title"), entry(4, "abcdEfGhI12"))
+        val stats = ListeningHistoryStats(repairLegacyPodcastHistory(rows, emptySet()))
+        assertEquals(listOf(rows.last()), stats.music)
+        assertEquals(3, stats.podcastPlays)
+    }
+
     @Test fun staleMusicLabelCannotPromoteAnEpisodeIntoMusicRankings() {
         val podcast = entry(1, "yt_ep:episode|label", "Host").copy(mediaType = "music", playCount = 99)
         val music = entry(2).copy(playCount = 2)
