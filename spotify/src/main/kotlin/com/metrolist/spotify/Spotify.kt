@@ -1410,6 +1410,12 @@ object Spotify {
 
     // ── Top Artists (REST fallback — no GQL equivalent) ─────────────────
 
+    /** The Web Player overview does not include genre tags. */
+    suspend fun catalogArtist(id: String): Result<SpotifyArtist> = runCatching {
+        require(id.matches(Regex("[a-zA-Z0-9]{22}")))
+        authenticatedGet<SpotifyArtist>("artists/$id")
+    }
+
     suspend fun topArtists(
         timeRange: String = "medium_term",
         limit: Int = 50,
