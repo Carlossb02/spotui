@@ -1,5 +1,10 @@
 package com.music.spotui.data.preferences
 
+internal fun HistoryEntry.asSong() = com.music.spotui.data.entity.SongsModel(
+    songId, title, album, singer, image, url, spotifyTrackId, explicit,
+    durationMs.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
+)
+
 internal enum class HistoryKind { ALL, MUSIC, PODCASTS }
 /** An exact episode source overrides a stale music label in legacy/synced records. */
 internal fun HistoryEntry.isPodcast(): Boolean =

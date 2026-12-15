@@ -4,6 +4,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class SpotifySearchResult(
+    val topIds: List<String> = emptyList(),
+    val lyricIds: Set<String> = emptySet(),
     val tracks: SpotifyPaging<SpotifyTrack>? = null,
     val playlists: SpotifyPaging<SpotifyPlaylist>? = null,
     val albums: SpotifyPaging<SpotifyAlbum>? = null,

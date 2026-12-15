@@ -8,6 +8,8 @@ import kotlinx.coroutines.delay
 internal class PlaybackPreloadPipeline {
     private val resolutions = Semaphore(1)
     private val writes = Semaphore(1)
+    private val prefixes = java.util.concurrent.atomic.AtomicInteger()
+    val prefixWaiting: Boolean get() = prefixes.get() > 0
 
     suspend fun <T : Any> prepare(
         resolve: suspend () -> T?,
@@ -21,7 +23,12 @@ internal class PlaybackPreloadPipeline {
         } finally {
             onResolved()
         } ?: return
-        writes.withPermit { cache(value) }
+        prefixes.incrementAndGet()
+        try {
+            writes.withPermit { cache(value) }
+        } finally {
+            prefixes.decrementAndGet()
+        }
         if (completeCache != null) {
             delay(1_500)
             if (beforeCompleteCache()) writes.withPermit { completeCache(value) }

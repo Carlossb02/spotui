@@ -273,6 +273,7 @@ class PlaybackService : MediaLibraryService() {
     private val errorRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private val playerListener = object : Player.Listener {
+        private var bufferingSince = 0L
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             ensureCurrentArtwork()
         }
@@ -285,6 +286,15 @@ class PlaybackService : MediaLibraryService() {
             if(com.music.spotui.sync.CloudPlayback.remotePlaying()!=null)return
             scheduleMediaNotificationRefresh()
             currentSongState.updateBufferingState(playbackState == Player.STATE_BUFFERING)
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (playbackState == Player.STATE_BUFFERING) {
+                if (bufferingSince == 0L) bufferingSince = now
+            } else if (bufferingSince != 0L) {
+                val elapsed = now - bufferingSince
+                bufferingSince = 0L
+                if (elapsed >= 800L) PlaybackLifecycleDiagnostics.record(applicationContext,
+                    "buffering durationMs=$elapsed nextState=$playbackState")
+            }
             // ExoPlayer's WAKE_MODE_LOCAL is responsible for the CPU wake lock.
             // No 12-hour application-held wake locks are needed here.
             if (playbackState == Player.STATE_ENDED) {

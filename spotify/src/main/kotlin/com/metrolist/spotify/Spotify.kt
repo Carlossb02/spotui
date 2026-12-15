@@ -1641,7 +1641,21 @@ object Spotify {
                 parseGqlSearchEpisode(data)
             } ?: emptyList()
 
+            val topIds = searchData.obj("topResults")?.arr("items").orEmpty().mapNotNull { elem ->
+                val row = elem as? JsonObject ?: return@mapNotNull null
+                val item = row.obj("item") ?: row
+                (item.str("_uri") ?: item.str("uri") ?: item.obj("data")?.str("uri"))?.substringAfterLast(":")
+            }
+            val lyricIds = tracksSection?.arr("items").orEmpty().mapNotNull { elem ->
+                val row = elem as? JsonObject ?: return@mapNotNull null
+                val item = row.obj("item") ?: return@mapNotNull null
+                if (listOf("matchedFields", "matchingFields", "matchType").none { field ->
+                    row[field]?.toString()?.contains("lyric", true) == true
+                }) return@mapNotNull null
+                (item.str("_uri") ?: item.str("uri") ?: item.obj("data")?.str("uri"))?.substringAfterLast(":")
+            }.toSet()
             SpotifySearchResult(
+                topIds = topIds, lyricIds = lyricIds,
                 tracks =
                     SpotifyPaging(
                         items = trackItems,

@@ -248,7 +248,7 @@ fun HistoryScreen(navController: NavController) {
 
 }
 
-private fun HistoryEntry.asSong() = SongsModel(id = songId, title = title, album = album, singer = singer, coverUri = image, url = url, spotifyTrackId = spotifyTrackId, durationMs = durationMs.coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),explicit=explicit)
+
 
 @Composable
 private fun HistoryRecap(stats: ListeningHistoryStats, kind: HistoryKind) {
