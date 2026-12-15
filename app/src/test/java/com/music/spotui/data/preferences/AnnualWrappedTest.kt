@@ -73,6 +73,23 @@ class AnnualWrappedTest {
         assertEquals("Song 100", annual.last().title)
     }
 
+    @Test fun storiesRotateRecordingsAndMixesKeepDistinctArtwork() {
+        val history = (1..80).map { i ->
+            entry(if (i <= 40) "2027-01-01" else "2027-12-01", 81-i)
+                .copy(url = "url$i", spotifyTrackId = "id$i", title = "Song $i", image = "cover$i",
+                    singer = "Artist " + (i % 6), album = "Album " + (i % 2))
+        }
+        val wrapped = AnnualWrapped(history, 2027, zone)
+        val people = wrapped.portraitTargets.map { WrappedArtist(it.first, emptyList(), "photo" + it.first) }
+        val pages = wrapped.stories(people)
+        assertTrue(pages.mapNotNull { it.audio?.url }.distinct().size >= 8)
+        assertEquals("url1", pages.single { it.title == "TU CANCIÓN N.º 1" }.audio?.url)
+        assertTrue(pages.single { it.title == "TUS ARTISTAS" }.rows.all { it.image.startsWith("photo") })
+        val art = wrapped.mixes(people).map { it.artwork }.filter(String::isNotBlank)
+        assertTrue(art.size >= 2)
+        assertEquals(art.size, art.distinct().size)
+    }
+
     @Test fun noMusicNoStories() {
         assertTrue(AnnualWrapped(emptyList(), 2026, zone).stories(emptyList()).isEmpty())
     }

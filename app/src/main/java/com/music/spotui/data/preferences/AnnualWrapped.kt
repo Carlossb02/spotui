@@ -11,7 +11,7 @@ import java.util.Locale
 internal fun wrappedYear(date: LocalDate): Int? = date.year.takeIf { date.month == Month.DECEMBER }
 
 internal data class WrappedArtist(val name: String, val genres: List<String>, val image: String)
-internal data class WrappedMix(val name: String, val tracks: List<SongsModel>)
+internal data class WrappedMix(val name: String, val tracks: List<SongsModel>, val artwork: String = "")
 internal data class WrappedRow(val title: String, val detail: String, val image: String = "")
 internal data class WrappedStory(
     val title: String, val headline: String, val caption: String,
@@ -35,6 +35,9 @@ internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private
     private val artists = music.groupBy { it.singer.substringBefore(',').trim().lowercase(Locale.ROOT) }
         .filterKeys { it.isNotBlank() }.map { (_, rows) -> HistoryRanking(rows.first().singer.substringBefore(',').trim(), rows) }
         .sortedWith(compareByDescending<HistoryRanking> { it.plays }.thenBy { it.name })
+    val portraitTargets = artists.take(5).map { artist ->
+        artist.name to artist.entries.map { it.historySpotifyId() }.firstOrNull { it.length == 22 }.orEmpty()
+    }
     private val months = music.groupBy(::month).mapValues { (_, rows) -> rows.sumOf { it.playCount } }
     private fun Month.label() = getDisplayName(TextStyle.FULL, Locale.forLanguageTag("es")).replaceFirstChar { it.uppercase() }
     private fun times(count: Int) = if (count == 1) "1 vez" else "$count veces"
@@ -43,6 +46,7 @@ internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private
     private fun HistoryRanking.playable() = entries.filter { it.url.isNotBlank() }.maxByOrNull { it.ts }?.asSong()
 
     fun mixes(profiles: List<WrappedArtist>): List<WrappedMix> = buildList<WrappedMix> {
+        val covers = mutableSetOf<String>()
         fun mix(name: String, source: List<HistoryRanking>) {
             val tracks = source.asSequence().mapNotNull { it.playable() }.distinctBy { it.url }.take(100).toList()
             if (tracks.isEmpty()) return
@@ -54,7 +58,11 @@ internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private
                     shared * 5 >= 4 * (ids.size + other.tracks.size - shared)
                 }) return
             }
-            add(WrappedMix(name, tracks))
+            val graphical = name.startsWith("El ") || name.startsWith("Tus canciones")
+            val art = if (graphical) "" else tracks.firstOrNull {
+                it.coverUri.isNotBlank() && covers.add(it.coverUri.substringBefore('?'))
+            }?.coverUri.orEmpty()
+            add(WrappedMix(name, tracks, art))
         }
         if (queue.isEmpty()) return@buildList
         mix("Tus canciones más escuchadas en $year", songs)
@@ -100,6 +108,18 @@ internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private
     }
     fun stories(profiles: List<WrappedArtist>): List<WrappedStory> = buildList {
         val first = songs.firstOrNull() ?: return@buildList
+        // Keep number one for its reveal. For each theme prefer a new recording, then
+        // the least recently played relevant one if the matching pool is exhausted.
+        val used = mutableMapOf<String, Int>()
+        var turn = 0
+        fun pick(pool: List<HistoryRanking>): SongsModel? {
+            val candidates = pool.ifEmpty { songs }.filter { it.entries.any { e -> e.url.isNotBlank() } }
+            val track = candidates.minByOrNull {
+                used[it.latest.recordingKey()] ?: if (it === first) -1 else -2
+            } ?: return null
+            used[track.latest.recordingKey()] = turn++
+            return track.playable()
+        }
         val byName = profiles.groupBy { it.name.trim().lowercase(Locale.ROOT) }.mapValues { it.value.singleOrNull() }
         fun profile(artist: HistoryRanking) = byName[artist.name.lowercase(Locale.ROOT)]
         fun genreOf(song: HistoryRanking) = byName[artistName(song.latest)]?.genres.orEmpty()
@@ -110,19 +130,19 @@ internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private
                 .filter { it.isNotBlank() }.forEach { genres[it] = (genres[it] ?: 0) + artist.plays }
         }
         val ordered = genres.entries.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
-        add(WrappedStory("TU AÑO EN MÚSICA", "Wrapped\n$year", "Toca los lados para avanzar o volver. Mantén pulsado para pausar.", audio = first.playable()))
+        add(WrappedStory("TU AÑO EN MÚSICA", "Wrapped\n$year", "Toca los lados para avanzar o volver. Mantén pulsado para pausar.", audio = pick(songs.take(10).reversed())))
         if (stats.musicMinutes > 0) add(WrappedStory("TIEMPO DE ESCUCHA", "%,d".format(Locale.forLanguageTag("es-ES"), stats.musicMinutes),
-            "Minutos estimados a partir de las reproducciones con duración conocida.", audio = songs.maxByOrNull { it.latest.durationMs * it.plays }?.playable()))
+            "Minutos estimados a partir de las reproducciones con duración conocida.", audio = pick(songs.filter { it.latest.durationMs > 0 }.sortedByDescending { it.latest.durationMs * it.plays }.take(10))))
         val peak = months.maxBy { it.value }
         add(WrappedStory("TU MES MÁS MUSICAL", peak.key.label(),
             "${peak.value} de tus ${stats.musicPlays} reproducciones fueron en ${peak.key.label().lowercase()}.",
-            audio = songs.maxByOrNull { track -> track.entries.filter { month(it) == peak.key }.sumOf { it.playCount } }?.playable(),
+            audio = pick(songs.filter { track -> track.entries.any { month(it) == peak.key } }.sortedByDescending { track -> track.entries.filter { month(it) == peak.key }.sumOf { it.playCount } }.take(5)),
             trend = Month.values().map { months[it] ?: 0 },
             rows = months.entries.sortedByDescending { it.value }.take(3).map { WrappedRow(it.key.label(), times(it.value)) }))
         add(WrappedStory("TU CANCIÓN N.º 1", first.name,
             "${first.latest.singer} · La escuchaste ${times(first.plays)}." +
                 genreOf(first).let { if (it.isBlank()) "" else "\nGéneros del artista · $it" },
-            first.latest.image, audio = first.playable()))
+            first.latest.image, audio = pick(listOf(first))))
         val journey = first.entries.groupBy(::month).mapValues { (_, rows) -> rows.sumOf { it.playCount } }
         if (journey.size > 1) {
             val peakSong = journey.maxBy { it.value }
@@ -132,39 +152,39 @@ internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private
                 rows = journey.entries.sortedByDescending { it.value }.take(4).map { WrappedRow(it.key.label(), times(it.value)) }))
         }
         add(WrappedStory("TUS CANCIONES", "${songs.size} ${if (songs.size == 1) "canción" else "canciones"}",
-            "Estas fueron las que más repetiste.", audio = first.playable(), rows = songs.take(5).map {
+            "Estas fueron las que más repetiste.", audio = pick(songs.take(5)), rows = songs.take(5).map {
                 WrappedRow(it.name, listOf(it.latest.singer, times(it.plays), genreOf(it)).filter(String::isNotBlank).joinToString(" · "), it.latest.image)
             }))
         artists.firstOrNull()?.let { artist ->
             val favorite = artist.entries.groupBy { it.recordingKey() }.values.maxBy { rows -> rows.sumOf { it.playCount } }.first()
             add(WrappedStory("TU ARTISTA N.º 1", artist.name,
-                "${artist.plays} reproducciones como artista principal. Tu tema favorito fue «${favorite.title}».", profile(artist)?.image.orEmpty(), audio = favorite.asSong()))
+                "${artist.plays} reproducciones como artista principal. Tu tema favorito fue «${favorite.title}».", profile(artist)?.image.orEmpty(), audio = pick(songs.filter { artistName(it.latest) == artist.name.lowercase(Locale.ROOT) })))
             add(WrappedStory("TUS ARTISTAS", "${artists.size} ${if (artists.size == 1) "artista" else "artistas"}",
-                "Por reproducciones como artista principal.", audio = favorite.asSong(), rows = artists.take(5).map {
+                "Por reproducciones como artista principal.", audio = pick(songs.filter { song -> artists.take(5).any { it.name.equals(artistName(song.latest), true) } }), rows = artists.take(5).map {
                     WrappedRow(it.name, times(it.plays), profile(it)?.image.orEmpty())
                 }))
         }
         if (ordered.isNotEmpty()) add(WrappedStory("TUS GÉNEROS", ordered.first().key.replaceFirstChar { it.uppercase() },
             "Estimación según los géneros de tus artistas identificados en Spotify. Un tema puede contar en varios géneros.",
-            audio = songs.firstOrNull { track -> byName[artistName(track.latest)]?.genres.orEmpty()
-                .any { it.trim().equals(ordered.first().key, true) } }?.playable(),
+            audio = pick(songs.filter { track -> byName[artistName(track.latest)]?.genres.orEmpty()
+                .any { it.trim().equals(ordered.first().key, true) } }),
             rows = ordered.take(5).map { WrappedRow(it.key, times(it.value)) }))
         val repeats = songs.count { it.plays > 1 }
         if (repeats > 0) add(WrappedStory("EN BUCLE", "$repeats de ${songs.size}",
             "Canciones que repetiste. Tus tres favoritas sumaron ${songs.take(3).sumOf { it.plays }} reproducciones.",
-            audio = first.playable(), rows = songs.take(3).map { track ->
+            audio = pick(songs.take(3).filter { it.plays > 1 }), rows = songs.take(3).map { track ->
                 val best = track.entries.groupBy(::month).maxBy { (_, entries) -> entries.sumOf { it.playCount } }
                 WrappedRow(track.name, "Su mejor mes · ${best.key.label()} · ${times(best.value.sumOf { it.playCount })}", track.latest.image)
             }))
         val albums = music.filter { it.album.isNotBlank() }.groupBy { it.album to it.singer.substringBefore(',').trim() }
             .values.filter { rows -> rows.distinctBy { it.recordingKey() }.size >= 2 }.sortedByDescending { rows -> rows.sumOf { it.playCount } }
         if (albums.isNotEmpty()) add(WrappedStory("TUS DISCOS", "Tus más escuchados", "Discos de los que escuchaste al menos dos canciones.",
-            audio = songs.firstOrNull { it.latest in albums.first() }?.playable(), rows = albums.take(5).map { rows -> WrappedRow(rows.first().album, rows.first().singer.substringBefore(',') + " · " +
+            audio = pick(songs.filter { song -> albums.take(5).any { song.latest in it } }), rows = albums.take(5).map { rows -> WrappedRow(rows.first().album, rows.first().singer.substringBefore(',') + " · " +
                 times(rows.sumOf { it.playCount }), rows.first().image) }))
         add(WrappedStory("WRAPPED $year", "Tu resumen", "${stats.musicPlays} reproducciones de música.",
             image = artists.firstOrNull()?.let { profile(it)?.image }?.ifBlank { null } ?: first.latest.image,
             topSongs = songs.take(5).map { it.name }, topArtists = artists.take(5).map { it.name },
-            audio = first.playable(), rows = listOfNotNull(
+            audio = pick(songs.take(5)), rows = listOfNotNull(
             if (stats.musicMinutes > 0) WrappedRow("Minutos estimados", stats.musicMinutes.toString()) else null,
             WrappedRow("Canción", first.name, first.latest.image),
             artists.firstOrNull()?.let { WrappedRow("Artista", it.name, profile(it)?.image.orEmpty()) },

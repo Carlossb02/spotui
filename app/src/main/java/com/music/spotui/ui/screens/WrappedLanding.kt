@@ -105,14 +105,14 @@ private fun CoverTile(art: ImageBitmap?, label: String, index: Int, modifier: Mo
 internal fun MixCover(mix: com.music.spotui.data.preferences.WrappedMix, year: Int, modifier: Modifier, small: Boolean = false) {
     val variant = (mix.name.hashCode() and Int.MAX_VALUE)
     val color = iridescent[variant % iridescent.size]
-    val cover = remember(mix) { mix.tracks.firstOrNull { it.coverUri.isNotBlank() }?.coverUri }
+    val cover = mix.artwork.takeIf(String::isNotBlank)
     BoxWithConstraints(modifier.clip(RoundedCornerShape(4.dp)).background(Color(0xFF151518))) {
         val unit = maxWidth.value
         val title = mix.name.replace(year.toString(), "").replace("El  en música","El año en música").removeSuffix(" en ").trim()
         val portrait = mix.name.startsWith("Tu año con") || mix.name.startsWith("Tus artistas")
         val annual = mix.name.startsWith("El ") || mix.name.startsWith("Tus canciones")
-        if (annual) {
-            for(top in listOf(true,false)) LightFrames(mix.name.startsWith("Tus"),Modifier.fillMaxWidth()
+        if (annual || cover == null) {
+            for(top in listOf(true,false)) LightFrames(if (annual) mix.name.startsWith("Tus") else variant % 2 == 0,Modifier.fillMaxWidth()
                 .fillMaxHeight(.36f).align(if(top) Alignment.TopCenter else Alignment.BottomCenter)
                 .graphicsLayer { rotationZ = if(top) 180f else 0f }) { .42f }
         } else {
