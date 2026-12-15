@@ -15,6 +15,7 @@ internal suspend fun cacheWrappedMix(context: android.content.Context, mix: Wrap
         val id = "wrapped_" + year + "_$key"
         val rows = JSONArray()
         mix.tracks.forEach { rows.put(DownloadRestorePref.encodeSong(it)) }
+        rows.getJSONObject(0).put("wrappedArtwork", mix.artwork)
         val file = android.util.AtomicFile(File(context.cacheDir, id))
         val stream = file.startWrite()
         try {
@@ -32,7 +33,8 @@ internal suspend fun readWrappedMix(context: android.content.Context, id: String
         require(isWrappedList(id))
         runCatching {
             val rows = JSONArray(android.util.AtomicFile(File(context.cacheDir, id)).readFully().decodeToString())
-            WrappedMix(name, (0 until rows.length()).mapNotNull { DownloadRestorePref.decodeSong(rows.getJSONObject(it)) })
+            WrappedMix(name, (0 until rows.length()).mapNotNull { DownloadRestorePref.decodeSong(rows.getJSONObject(it)) },
+                rows.optJSONObject(0)?.optString("wrappedArtwork").orEmpty())
         }.getOrNull()?.takeIf { it.tracks.isNotEmpty() }
     }
 

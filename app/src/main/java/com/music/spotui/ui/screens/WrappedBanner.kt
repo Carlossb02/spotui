@@ -78,29 +78,42 @@ internal fun WrappedHub(season: Int, nav: androidx.navigation.NavController) {
     val profiles by produceState<List<WrappedArtist>>(emptyList(), data) {
         if (data == null || data.queue.isEmpty()) return@produceState
         withContext(Dispatchers.IO) {
-            withTimeoutOrNull(9000L) {
-                if (!SpotifyTokenProvider.ensureToken(context)) return@withTimeoutOrNull
-                val artists = Spotify.topArtists("long_term", limit = 50).getOrNull()?.items.orEmpty()
+            if (!SpotifyTokenProvider.ensureToken(context)) return@withContext
+            val artists = withTimeoutOrNull(4000L) {
+                Spotify.topArtists("long_term", limit = 50).getOrNull()?.items.orEmpty()
                     .map { WrappedArtist(it.name, it.genres, it.images.firstOrNull()?.url.orEmpty()) }
-                    .toMutableList()
-                if (artists.isNotEmpty()) value = artists.toList()
-                // History lacks artist IDs. Resolve only the most-played missing credits.
-                val missing = data.queue.distinctBy { it.singer.substringBefore(",").trim().lowercase() }
-                    .filter { track -> track.spotifyTrackId.length == 22 && artists.none {
-                        it.name.equals(track.singer.substringBefore(",").trim(), true) && it.genres.isNotEmpty()
-                    } }.take(5)
-                for (song in missing) {
-                    ensureActive()
-                    val id = com.music.spotui.data.api.LyricsApi.registeredSong(song.spotifyTrackId)
-                        ?.artistIds?.substringBefore(",")?.trim()?.takeIf { it.length == 22 }
-                        ?: Spotify.track(song.spotifyTrackId).getOrNull()?.artists?.firstOrNull()?.id ?: continue
-                    ensureActive()
-                    val artist = Spotify.catalogArtist(id).getOrNull() ?: continue
-                    if (!artist.name.equals(song.singer.substringBefore(",").trim(), true) || artist.genres.isEmpty()) continue
-                    artists.removeAll { it.name.equals(artist.name, true) }
-                    artists.add(WrappedArtist(artist.name, artist.genres, artist.images.firstOrNull()?.url.orEmpty()))
-                    value = artists.toList()
-                }
+            }.orEmpty().toMutableList()
+            value = artists.toList()
+            // The year's top artists can differ from the first 100 tracks and lifetime favourites.
+            data.portraitTargets.chunked(3).forEach { batch ->
+                val resolved = batch.map { (name, trackId) ->
+                    val old = artists.firstOrNull { it.name.equals(name, true) }
+                    async {
+                        if (old != null && old.image.isNotBlank() && old.genres.isNotEmpty()) return@async old
+                        val id = if (trackId.isEmpty()) null else withTimeoutOrNull(3000L) {
+                            com.music.spotui.data.api.LyricsApi.registeredSong(trackId)?.artistIds
+                                ?.substringBefore(",")?.trim()?.takeIf { it.length == 22 }
+                                ?: Spotify.track(trackId).getOrNull()?.artists?.firstOrNull { it.name.equals(name,true) }?.id
+                        }
+                        val artist = id?.let { withTimeoutOrNull(3500L) { Spotify.catalogArtist(it).getOrNull() } }
+                            ?.takeIf { it.name.equals(name, true) }
+                        val photo = old?.image.orEmpty().ifBlank { artist?.images?.firstOrNull()?.url.orEmpty() }
+                            .ifBlank {
+                                id?.let { withTimeoutOrNull(3500L) {
+                                    val profile = Spotify.artistOverview(it).getOrNull()
+                                    (profile?.avatarImages.orEmpty() + profile?.headerImages.orEmpty()).firstOrNull()?.url
+                                } }.orEmpty()
+                            }
+                        val hit = if (photo.isBlank()) withTimeoutOrNull(3500L) {
+                            Spotify.search(name, types = listOf("artist"), limit = 5).getOrNull()?.artists?.items
+                                ?.firstOrNull { it.name.equals(name, true) && (id == null || id == it.id) }
+                        } else null
+                        WrappedArtist(name, old?.genres.orEmpty().ifEmpty { artist?.genres.orEmpty() }.ifEmpty { hit?.genres.orEmpty() },
+                            photo.ifBlank { hit?.images?.firstOrNull()?.url.orEmpty() })
+                    }
+                }.awaitAll()
+                artists.removeAll { existing -> resolved.any { it.name.equals(existing.name, true) } }
+                artists.addAll(resolved)
                 value = artists.toList()
             }
         }
@@ -209,7 +222,9 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        val width = minOf(maxWidth, maxHeight * .70f).coerceAtLeast(minOf(360.dp, maxWidth))
+        val framed = maxWidth > maxHeight * .68f
+        val width = if (framed) maxHeight * 9f / 16f else maxWidth
+        val shape = RoundedCornerShape(if (framed) 20.dp else 0.dp)
         Box(Modifier.fillMaxSize()) {
             HorizontalPager(pager, Modifier.fillMaxSize()) { page ->
                 val base = Color(0xFF151517)
@@ -226,7 +241,7 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
                         }
                     )
                 }) {
-                    Box(Modifier.align(Alignment.Center).width(width).fillMaxHeight()) {
+                    Box(Modifier.align(Alignment.Center).width(width).fillMaxHeight().clip(shape)) {
                         if (page == pages.lastIndex) {
                             val card = recap
                             if (card == null) CircularProgressIndicator(Modifier.align(Alignment.Center))
@@ -243,7 +258,7 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
                     }
                 }
             }
-            Column(Modifier.fillMaxWidth().align(Alignment.TopCenter).background(
+            Column(Modifier.width(width).align(Alignment.TopCenter).clip(RoundedCornerShape(topStart = if (framed) 20.dp else 0.dp, topEnd = if (framed) 20.dp else 0.dp)).background(
                 Brush.verticalGradient(listOf(ink.copy(.76f), Color.Transparent))).safeDrawingPadding().padding(horizontal = 14.dp)) {
                 Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                     repeat(pages.size) { i ->
@@ -271,8 +286,8 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
                     IconButton(close) { Icon(Icons.Default.Close, "Cerrar", tint = Color.White) }
                 }
             }
-            if (last) Row(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (last) Row(Modifier.align(Alignment.BottomCenter).width(width).navigationBarsPadding().padding(bottom = 16.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly) {
                 Button({ paused = false; scope.launch { pager.scrollToPage(0) } },
                     colors = ButtonDefaults.buttonColors(containerColor = ink, contentColor = paper)) { Text("Repetir") }
                 Button(enabled = recap != null && !exporting, onClick = {

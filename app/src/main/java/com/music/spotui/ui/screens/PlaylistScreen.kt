@@ -196,7 +196,7 @@ fun PlaylistScreen(navController: NavController, playlistId: String, playlistNam
         ?: AlbumsModel(
             id = playlistId.hashCode() and 0x7fffffff,
             artists = if (generated) "Spotidroid" else "",
-            coverUri = wrappedMix?.tracks?.firstOrNull()?.coverUri.orEmpty(),
+            coverUri = wrappedMix?.let { it.artwork.ifBlank { it.tracks.firstOrNull()?.coverUri.orEmpty() } }.orEmpty(),
             name = playlistName,
             time = "",
         )

@@ -40,7 +40,7 @@ internal fun WrappedScene(story: WrappedStory, year: Int, progress: () -> Float,
     val song = story.title.contains("CANCI") || story.title.contains("DISCOS") || story.title == "EN BUCLE"
     val accent = if (song) peach else lilac
     val artists = story.title == "TUS ARTISTAS" || story.title.startsWith("TU ARTISTA")
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF19191A)), contentAlignment = Alignment.Center) {
+    BoxWithConstraints(Modifier.fillMaxSize().clip(RectangleShape).background(Color(0xFF19191A)), contentAlignment = Alignment.Center) {
         if (artists) {
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color(0xFF393378),Color.Black,Color(0xFF2C2456)))))
         } else {
@@ -73,7 +73,7 @@ internal fun WrappedScene(story: WrappedStory, year: Int, progress: () -> Float,
                             }.clip(RoundedCornerShape(15.dp)).background(foil).padding(2.dp)) {
                                 Column(Modifier.weight(1f).fillMaxHeight().background(if(i==0) Color(0xFF4F41A5) else Color(0xFF111116),RoundedCornerShape(13.dp)).padding(12.dp),
                                     verticalArrangement=Arrangement.SpaceEvenly) {
-                                    val photo = row.image.ifBlank { story.audio?.coverUri.orEmpty().takeIf { i==0 }.orEmpty() }
+                                    val photo = row.image
                                     Box(Modifier.weight(1f).aspectRatio(1f).clip(CircleShape).background(foil),contentAlignment=Alignment.Center) {
                                         Text(row.title.take(1),fontSize=50.sp,fontWeight=FontWeight.Black,color=Color.Black)
                                         if(photo.isNotEmpty()) GlideImage(photo,null,Modifier.fillMaxSize(),contentScale=ContentScale.Crop)
