@@ -1547,6 +1547,54 @@ object Spotify {
 
     // ── Search (GQL: searchDesktop) ─────────────────────────────────────
 
+    // Web Player Songs tab. This query is independent of the playback resolver.
+    suspend fun searchByPhrase(phrase: String): List<Pair<SpotifyTrack, Boolean>> {
+        val variables = buildJsonObject {
+            put("searchTerm", phrase)
+            put("offset", 0)
+            put("limit", 20)
+            put("numberOfTopResults", 20)
+            put("includeAudiobooks", true)
+            put("includeAuthors", true)
+            put("includePreReleases", false)
+            put("includeAlbumPreReleases", false)
+            put("includeEpisodeContentRatingsV2", true)
+        }
+        val search = graphqlPost("searchTracks", variables).obj("data")?.obj("searchV2")
+            ?: return emptyList()
+        return searchTrackRows(search)
+    }
+
+    internal fun searchTrackRows(search: JsonObject, markedOnly: Boolean = false): List<Pair<SpotifyTrack, Boolean>> {
+        val rows = search.obj("tracksV2")?.arr("items").orEmpty() +
+            search.obj("topResultsV2")?.arr("itemsV2").orEmpty() +
+            search.obj("topResults")?.arr("items").orEmpty()
+        val tracks = linkedMapOf<String, Pair<SpotifyTrack, Boolean>>()
+        for (element in rows) {
+            val row = element as? JsonObject ?: continue
+            val wrapper = row.obj("item") ?: row
+            val data = wrapper.obj("data") ?: continue
+            if (data.str("__typename") != "Track") continue
+            val uri = wrapper.str("_uri") ?: wrapper.str("uri") ?: data.str("uri")
+                ?: data.str("id")?.let { "spotify:track:$it" } ?: continue
+            if (!uri.startsWith("spotify:track:") || data.str("name").isNullOrBlank()) continue
+            val matched = listOf(row, wrapper).any { source ->
+                listOf("matchedFields", "matchingFields", "matchType").any { field ->
+                    source[field]?.toString()?.contains("lyric", ignoreCase = true) == true
+                }
+            }
+            if (markedOnly && !matched) continue
+            val id = uri.substringAfterLast(":")
+            val previous = tracks[id]
+            if (previous != null) {
+                if (matched) tracks[id] = previous.first to true
+                continue
+            }
+            val track = runCatching { parseGqlTrack(data, uriOverride = uri) }.getOrNull() ?: continue
+            tracks[id] = track to matched
+        }
+        return tracks.values.toList()
+    }
     suspend fun search(
         query: String,
         types: List<String> = listOf("track"),
@@ -1641,24 +1689,23 @@ object Spotify {
                 parseGqlSearchEpisode(data)
             } ?: emptyList()
 
-            val topIds = searchData.obj("topResults")?.arr("items").orEmpty().mapNotNull { elem ->
+            val topRows = (searchData.obj("topResultsV2")?.arr("itemsV2")
+                ?: searchData.obj("topResults")?.arr("items")).orEmpty()
+            val topIds = topRows.mapNotNull { elem ->
                 val row = elem as? JsonObject ?: return@mapNotNull null
                 val item = row.obj("item") ?: row
                 (item.str("_uri") ?: item.str("uri") ?: item.obj("data")?.str("uri"))?.substringAfterLast(":")
             }
-            val lyricIds = tracksSection?.arr("items").orEmpty().mapNotNull { elem ->
-                val row = elem as? JsonObject ?: return@mapNotNull null
-                val item = row.obj("item") ?: return@mapNotNull null
-                if (listOf("matchedFields", "matchingFields", "matchType").none { field ->
-                    row[field]?.toString()?.contains("lyric", true) == true
-                }) return@mapNotNull null
-                (item.str("_uri") ?: item.str("uri") ?: item.obj("data")?.str("uri"))?.substringAfterLast(":")
-            }.toSet()
+            val marked = if ("playlist" in types && "track" in types)
+                searchTrackRows(searchData, markedOnly = true).map { it.first } else emptyList()
+            val lyricIds = marked.map { it.id }.toSet()
+            val mergedTracks = if (marked.isEmpty()) trackItems
+                else (trackItems + marked).distinctBy { it.id }
             SpotifySearchResult(
                 topIds = topIds, lyricIds = lyricIds,
                 tracks =
                     SpotifyPaging(
-                        items = trackItems,
+                        items = mergedTracks,
                         total = tracksSection?.int("totalCount") ?: 0,
                         limit = limit,
                         offset = offset,

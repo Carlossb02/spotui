@@ -101,7 +101,8 @@ fun SearchScreen(navController: NavController, searchFocusTrigger: Int = 0) {
 
     // Results are live search hits; render progressively as partial items arrive.
     val searchResults = resultsState.dataOrNull ?: SearchResults()
-    val isLoading = resultsState.isLoading
+    val isLoading = resultsState.isLoading && searchResults.songs.isEmpty() &&
+        searchResults.artists.isEmpty() && searchResults.albums.isEmpty() && searchResults.playlists.isEmpty()
 
     Surface(
         modifier = Modifier
