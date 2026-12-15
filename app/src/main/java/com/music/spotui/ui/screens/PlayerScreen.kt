@@ -319,8 +319,8 @@ fun PlayerScreen(
         if (embedded) onCollapse() else launchAnimation(screenHeight)
     }
 
-    // Intercept hardware system back press to slide player down smoothly
-    BackHandler(enabled = true) {
+    // The tablet host arbitrates Back between the two panes.
+    BackHandler(enabled = !embedded) {
         dismissPlayer()
     }
 
