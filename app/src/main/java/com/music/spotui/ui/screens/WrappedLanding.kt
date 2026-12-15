@@ -106,9 +106,8 @@ internal fun MixCover(mix: com.music.spotui.data.preferences.WrappedMix, year: I
     val variant = (mix.name.hashCode() and Int.MAX_VALUE)
     val color = iridescent[variant % iridescent.size]
     val cover = mix.artwork.takeIf(String::isNotBlank)
-    BoxWithConstraints(modifier.clip(RoundedCornerShape(4.dp)).background(Color(0xFF151518))) {
-        val unit = maxWidth.value
-        val title = mix.name.replace(year.toString(), "").replace("El  en música","El año en música").removeSuffix(" en ").trim()
+    Box(modifier.clip(RoundedCornerShape(4.dp)).background(Color(0xFF151518))) {
+        val title = mix.name.replace(year.toString(), "").replace("El  en música","El año en música").removeSuffix(" en ").removeSuffix(" de ").trim()
         val portrait = mix.name.startsWith("Tu año con") || mix.name.startsWith("Tus artistas")
         val annual = mix.name.startsWith("El ") || mix.name.startsWith("Tus canciones")
         if (annual || cover == null) {
@@ -126,14 +125,53 @@ internal fun MixCover(mix: com.music.spotui.data.preferences.WrappedMix, year: I
                 contentScale = ContentScale.Crop)
             Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.14f), Color.Black))))
         }
-        if (!small) Text(title, color = if(annual) color else Color.White, fontWeight = FontWeight.Black,
-            fontSize = (unit*.12f).sp, letterSpacing = (-unit*.005f).sp, lineHeight = (unit*.118f).sp,
-            maxLines = 4, overflow = TextOverflow.Ellipsis, textAlign = if(annual) TextAlign.Center else TextAlign.Start,
-            modifier = Modifier.align(if(annual) Alignment.Center else Alignment.BottomStart)
-                .padding(horizontal=(unit*.065f).dp).padding(bottom=if(annual) 0.dp else (unit*.18f).dp))
-        Text(year.toString(), color = if(annual) Color.White else color, fontWeight = FontWeight.Black,
-            fontSize = (unit * if(small) .26f else .10f).sp, letterSpacing = (-unit*.005f).sp,
-            modifier = Modifier.align(if(small) Alignment.Center else Alignment.BottomStart).padding((unit*.055f).dp))
+        // Lay out the lettering once in artwork coordinates. Only the canvas scales.
+        val type = remember(title) {
+            android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.SUBPIXEL_TEXT_FLAG).apply {
+                typeface = android.graphics.Typeface.create("sans-serif-black", android.graphics.Typeface.BOLD)
+            }
+        }
+        val layout = remember(title) {
+            val words = title.split(Regex("\\s+"))
+            var font = 120f
+            var lines: List<String>
+            do {
+                type.textSize = font
+                val result = mutableListOf<String>()
+                var line = ""
+                for (word in words) {
+                    val candidate = if (line.isEmpty()) word else "$line $word"
+                    if (line.isNotEmpty() && type.measureText(candidate) > 860f) {
+                        result.add(line)
+                        line = word
+                    } else line = candidate
+                }
+                lines = result + line
+                if (lines.size <= 4 && lines.all { type.measureText(it) <= 860f }) break
+                font *= .94f
+            } while (font > 12f)
+            font to lines
+        }
+        Canvas(Modifier.matchParentSize()) {
+            val canvas = drawContext.canvas.nativeCanvas
+            canvas.save()
+            canvas.scale(size.width/1000f, size.height/1000f)
+            if (!small) {
+                val (font, lines) = layout
+                type.textSize = font
+                type.color = if (annual) color.toArgb() else android.graphics.Color.WHITE
+                type.textAlign = if (annual) android.graphics.Paint.Align.CENTER else android.graphics.Paint.Align.LEFT
+                val gap = font * 1.03f
+                val baseline = if (annual) 500f - (lines.size-1)*gap/2 - (type.ascent()+type.descent())/2
+                    else 803f - type.descent() - (lines.size-1)*gap
+                lines.forEachIndexed { i, line -> canvas.drawText(line, if (annual) 500f else 65f, baseline+i*gap, type) }
+            }
+            type.textAlign = if (small) android.graphics.Paint.Align.CENTER else android.graphics.Paint.Align.LEFT
+            type.textSize = if (small) 260f else 100f
+            type.color = if (annual) android.graphics.Color.WHITE else color.toArgb()
+            canvas.drawText(year.toString(), if (small) 500f else 55f, if (small) 580f else 930f, type)
+            canvas.restore()
+        }
     }
 }
 
