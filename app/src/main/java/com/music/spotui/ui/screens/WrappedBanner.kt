@@ -47,31 +47,6 @@ import kotlin.math.*
 
 private val ink = Color(0xFF151414)
 private val paper = Color(0xFFFFF5DF)
-private val palettes = listOf(
-    Color(0xFF4823BF) to Color(0xFFFFACDE), Color(0xFF006241) to Color(0xFFE0FF46),
-    Color(0xFFFFB8D6) to Color(0xFF5017A3), Color(0xFFFF622C) to ink,
-    Color(0xFF1629A6) to paper, Color(0xFFDCF441) to ink
-)
-
-// Build the contour paths once per size. Only the transform changes during a story.
-private fun Modifier.contours(color: Color, seed: Int) = drawWithCache {
-    val paths = List(25) { ring ->
-        Path().apply {
-            for (step in 0..112) {
-                val angle = step * PI * 2 / 112
-                val radius = size.minDimension * (.09 + ring * .039) *
-                    (1 + .14 * sin(3 * angle + seed) + .09 * cos(5 * angle + ring * .06))
-                val x = (size.width * .74 + radius * cos(angle)).toFloat()
-                val y = (size.height * .45 + radius * .83 * sin(angle)).toFloat()
-                if (step == 0) moveTo(x, y) else lineTo(x, y)
-            }
-            close()
-        }
-    }
-    val stroke = Stroke(width = 2.dp.toPx())
-    onDrawBehind { paths.forEach { drawPath(it, color, style = stroke) } }
-}
-
 @Composable
 internal fun rememberWrappedSeason(): Int? {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -157,7 +132,7 @@ internal fun WrappedHub(season: Int, nav: androidx.navigation.NavController) {
     if (chapter == null) return
     Dialog(dismiss, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Box(Modifier.fillMaxSize().background(ink), contentAlignment = Alignment.Center) {
-            val accent = palettes.first().second
+            val accent = Color(0xFFABA4FF)
 
             if (data == null || pages.isNullOrEmpty()) {
                 if (pages == null) CircularProgressIndicator(color = accent)
@@ -237,7 +212,7 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
         val width = minOf(maxWidth, maxHeight * .70f).coerceAtLeast(minOf(360.dp, maxWidth))
         Box(Modifier.fillMaxSize()) {
             HorizontalPager(pager, Modifier.fillMaxSize()) { page ->
-                val (base, accent) = palettes[page % palettes.size]
+                val base = Color(0xFF151517)
                 Box(Modifier.fillMaxSize().background(base).pointerInput(page) {
                     detectTapGestures(
                         onPress = {
@@ -251,26 +226,6 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
                         }
                     )
                 }) {
-                    Box(Modifier.matchParentSize().graphicsLayer {
-                        val t = if (page == index) progress.value else 0f
-                        rotationZ = t * 14f
-                        scaleX = 1.12f + t * .14f
-                        scaleY = scaleX
-                    }.contours(accent.copy(.55f), page + 1))
-                    Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(base.copy(.15f), base, base, base.copy(.3f)))))
-                    Canvas(Modifier.matchParentSize()) {
-                        val t = if (page == index) progress.value else 0f
-                        val radius = size.minDimension * .52f
-                        val pole = Offset(size.width * (.3f + .4f*t), size.height * if (page % 2 == 0) .16f else .85f)
-                        drawCircle(Brush.radialGradient(listOf(accent.copy(.22f), Color.Transparent), pole, radius), radius, pole)
-                        repeat(24) { n ->
-                            rotate(n * 7.5f + t * 90f, pole) {
-                                val ry = radius * (.22f + .10f*sin(t*6.28f + n*.25f))
-                                drawOval(accent.copy(.27f), pole - Offset(radius, ry),
-                                    androidx.compose.ui.geometry.Size(radius*2, ry*2), style = Stroke(1.3.dp.toPx()))
-                            }
-                        }
-                    }
                     Box(Modifier.align(Alignment.Center).width(width).fillMaxHeight()) {
                         if (page == pages.lastIndex) {
                             val card = recap
@@ -282,7 +237,9 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
                                     scaleX = .65f + .35f*t + .12f*sin(t*PI.toFloat())
                                     scaleY = scaleX
                                 })
-                        } else StoryBody(pages[page], accent, page == pages.lastIndex, if (page == index) entrance else null)
+                        } else WrappedScene(pages[page], year, { if (page == index) progress.value else 0f }) { tint ->
+                            StoryBody(pages[page], tint, false, if (page == index) entrance else null)
+                        }
                     }
                 }
             }
@@ -359,35 +316,8 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
         .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically)) {
         Text(story.title, color = accent, fontSize = 13.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold)
-        if (story.image.isNotBlank()) {
-            val artistCard = story.title.startsWith("TU ARTISTA")
-            Box(Modifier.align(Alignment.CenterHorizontally)) {
-            if (artistCard) repeat(2) { i ->
-                Box(Modifier.matchParentSize().graphicsLayer {
-                    rotationZ = (if (i == 0) -14f else 10f) * (entrance?.value ?: 0f)
-                }.background(if (i == 0) Color(0xFFD8FF77) else Color(0xFFAB91FF), RoundedCornerShape(14.dp)))
-            }
-            GlideImage(story.image, null, Modifier.widthIn(max = 280.dp)
-                .fillMaxWidth(.86f).aspectRatio(1f).graphicsLayer {
-                    val t = entrance?.value ?: 0f
-                    rotationZ = -4f + 52f * (1f - t)
-                    rotationY = -85f * (1f - t)
-                    cameraDistance = 14f * density
-                    translationY = -size.height * .45f * (1f - t)
-                    scaleX = .4f + .6f*t + .14f*sin(t * PI.toFloat())
-                    scaleY = scaleX
-                }
-                .clip(RoundedCornerShape(if (artistCard) 14.dp else 2.dp))
-                .background(paper).padding(7.dp), contentScale = ContentScale.Crop)
-            if (artistCard) Text("#1", fontWeight = FontWeight.Black, fontSize = 42.sp, color = ink,
-                modifier = Modifier.align(Alignment.BottomEnd).graphicsLayer {
-                    rotationZ = -9f
-                    scaleX = entrance?.value ?: 0f
-                    scaleY = scaleX
-                }.background(Color(0xFFD8FF77)).padding(horizontal = 10.dp))
-            }
-        }
         val font = when {
+            story.title == "TIEMPO DE ESCUCHA" -> 74
             story.headline.length > 23 -> 32
             story.rows.isNotEmpty() || story.headline.length > 14 -> 39
             else -> 58
@@ -458,7 +388,7 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
         }
         story.rows.forEachIndexed { i, row ->
             Row(Modifier.fillMaxWidth().graphicsLayer {
-                val t = ((entrance?.value ?: 0f) * 2f - i * .21f).coerceIn(0f,1f)
+                val t = ((entrance?.value ?: 0f) * 2f - (story.rows.lastIndex-i) * .22f).coerceIn(0f,1f)
                 translationX = (if (i % 2 == 0) -1 else 1) * (1f - t) * size.width
                 rotationZ = (1f - t) * (if (i % 2 == 0) -12f else 12f)
                 scaleX = 1f + .12f * sin(t * PI.toFloat())

@@ -103,29 +103,37 @@ private fun CoverTile(art: ImageBitmap?, label: String, index: Int, modifier: Mo
 @OptIn(com.bumptech.glide.integration.compose.ExperimentalGlideComposeApi::class)
 @Composable
 internal fun MixCover(mix: com.music.spotui.data.preferences.WrappedMix, year: Int, modifier: Modifier, small: Boolean = false) {
-    val tint = iridescent[(mix.name.hashCode() and Int.MAX_VALUE) % iridescent.size]
-    val covers = remember(mix) {
-        mix.tracks.map { it.coverUri }.filter(String::isNotBlank).distinct()
-            .shuffled(kotlin.random.Random(mix.name.hashCode())).take(4)
-    }
-    BoxWithConstraints(modifier.background(tint)) {
-        if (covers.isNotEmpty()) Column(Modifier.fillMaxSize()) {
-            repeat(2) { row ->
-                Row(Modifier.fillMaxWidth().weight(1f)) {
-                    repeat(2) { col ->
-                        com.bumptech.glide.integration.compose.GlideImage(covers[(row*2+col) % covers.size], null,
-                            Modifier.weight(1f).fillMaxHeight(), contentScale = ContentScale.Crop)
-                    }
-                }
-            }
+    val variant = (mix.name.hashCode() and Int.MAX_VALUE)
+    val color = iridescent[variant % iridescent.size]
+    val cover = remember(mix) { mix.tracks.firstOrNull { it.coverUri.isNotBlank() }?.coverUri }
+    BoxWithConstraints(modifier.clip(RoundedCornerShape(4.dp)).background(Color(0xFF151518))) {
+        val unit = maxWidth.value
+        val title = mix.name.replace(year.toString(), "").replace("El  en música","El año en música").removeSuffix(" en ").trim()
+        val portrait = mix.name.startsWith("Tu año con") || mix.name.startsWith("Tus artistas")
+        val annual = mix.name.startsWith("El ") || mix.name.startsWith("Tus canciones")
+        if (annual) {
+            for(top in listOf(true,false)) LightFrames(mix.name.startsWith("Tus"),Modifier.fillMaxWidth()
+                .fillMaxHeight(.36f).align(if(top) Alignment.TopCenter else Alignment.BottomCenter)
+                .graphicsLayer { rotationZ = if(top) 180f else 0f }) { .42f }
+        } else {
+            Box(Modifier.matchParentSize().background(Brush.linearGradient(listOf(color,Color(0xFF252233),Color.Black))))
+            if (cover != null) com.bumptech.glide.integration.compose.GlideImage(cover,null,
+                Modifier.align(Alignment.TopEnd).fillMaxSize(.77f).graphicsLayer {
+                    rotationZ = if(portrait) 0f else -12f
+                    translationX = size.width*.08f
+                    translationY = -size.height*.08f
+                }.clip(if(portrait) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(3.dp)),
+                contentScale = ContentScale.Crop)
+            Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.14f), Color.Black))))
         }
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.94f)))))
-        Text(year.toString(), color = Color.Black, fontWeight = FontWeight.Black,
-            modifier = Modifier.padding(if (small) 3.dp else 9.dp).background(tint).padding(horizontal = 4.dp),
-            fontSize = if (small) 9.sp else 15.sp)
-        if (!small) Text(mix.name, color = Color.White, fontWeight = FontWeight.Black, fontSize = (maxWidth.value*.115f).sp,
-            lineHeight = (maxWidth.value*.12f).sp, maxLines = 4, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.align(Alignment.BottomStart).padding(10.dp))
+        if (!small) Text(title, color = if(annual) color else Color.White, fontWeight = FontWeight.Black,
+            fontSize = (unit*.12f).sp, letterSpacing = (-unit*.005f).sp, lineHeight = (unit*.118f).sp,
+            maxLines = 4, overflow = TextOverflow.Ellipsis, textAlign = if(annual) TextAlign.Center else TextAlign.Start,
+            modifier = Modifier.align(if(annual) Alignment.Center else Alignment.BottomStart)
+                .padding(horizontal=(unit*.065f).dp).padding(bottom=if(annual) 0.dp else (unit*.18f).dp))
+        Text(year.toString(), color = if(annual) Color.White else color, fontWeight = FontWeight.Black,
+            fontSize = (unit * if(small) .26f else .10f).sp, letterSpacing = (-unit*.005f).sp,
+            modifier = Modifier.align(if(small) Alignment.Center else Alignment.BottomStart).padding((unit*.055f).dp))
     }
 }
 
