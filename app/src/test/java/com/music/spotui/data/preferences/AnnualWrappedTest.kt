@@ -41,6 +41,24 @@ class AnnualWrappedTest {
         assertEquals("7 veces", rows.first().detail)
     }
 
+    @Test fun mixesUseDistinctRankedMusicWithoutSavingAnything() {
+        val wrapped = AnnualWrapped(listOf(entry("2026-03-01", 4), entry("2026-04-01", 3),
+            entry("2026-05-01", 5).copy(title = "Dos", singer = "Luis", url = "query2", spotifyTrackId = "two"),
+            entry("2026-06-01", 200).copy(url = "yt_ep:xyz")), 2026, zone)
+        val artists = listOf(WrappedArtist("Ana", listOf("dance"), ""))
+        val mixes = wrapped.mixes(artists)
+        assertEquals(listOf("Uno", "Dos"), mixes.first().tracks.map { it.title })
+        assertEquals("Uno", mixes.single { it.name == "Tu año en dance" }.tracks.single().title)
+        val pages = wrapped.stories(artists)
+        val song = pages.single { it.title == "TU CANCIÓN N.º 1" }
+        assertEquals("one", song.audio?.spotifyTrackId)
+        assertTrue(song.caption.contains("dance"))
+        val chart = pages.single { it.title == "TU N.º 1 MES A MES" }.trend
+        assertEquals(12, chart.size)
+        assertEquals(4, chart[2])
+        assertEquals(3, chart[3])
+    }
+
     @Test fun noMusicNoStories() {
         assertTrue(AnnualWrapped(emptyList(), 2026, zone).stories(emptyList()).isEmpty())
     }

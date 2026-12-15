@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -39,6 +40,7 @@ import com.music.spotui.data.preferences.*
 import com.music.spotui.di.SongPlayer
 import com.music.spotui.ui.viewmodel.PlayerViewModel
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import java.time.*
 import kotlin.math.*
 
@@ -96,30 +98,53 @@ internal fun WrappedHub(season: Int) {
             AnnualWrapped(getListeningHistory(context, year = season, limit = Int.MAX_VALUE), season)
         }
     }
-    val profiles by produceState<List<WrappedArtist>>(emptyList(), season) {
-        value = withContext(Dispatchers.IO) {
-            withTimeoutOrNull(4000L) {
-                if (!SpotifyTokenProvider.ensureToken(context)) return@withTimeoutOrNull emptyList()
-                Spotify.topArtists("long_term", limit = 50).getOrNull()?.items.orEmpty().map {
-                    WrappedArtist(it.name, it.genres, it.images.firstOrNull()?.url.orEmpty())
+    val data = recap
+    val profiles by produceState<List<WrappedArtist>>(emptyList(), data) {
+        if (data == null || data.queue.isEmpty()) return@produceState
+        withContext(Dispatchers.IO) {
+            withTimeoutOrNull(9000L) {
+                if (!SpotifyTokenProvider.ensureToken(context)) return@withTimeoutOrNull
+                val artists = Spotify.topArtists("long_term", limit = 50).getOrNull()?.items.orEmpty()
+                    .map { WrappedArtist(it.name, it.genres, it.images.firstOrNull()?.url.orEmpty()) }
+                    .toMutableList()
+                if (artists.isNotEmpty()) value = artists.toList()
+                // History lacks artist IDs. Resolve only the most-played missing credits.
+                val missing = data.queue.distinctBy { it.singer.substringBefore(",").trim().lowercase() }
+                    .filter { track -> track.spotifyTrackId.length == 22 && artists.none {
+                        it.name.equals(track.singer.substringBefore(",").trim(), true) && it.genres.isNotEmpty()
+                    } }.take(5)
+                for (song in missing) {
+                    ensureActive()
+                    val id = com.music.spotui.data.api.LyricsApi.registeredSong(song.spotifyTrackId)
+                        ?.artistIds?.substringBefore(",")?.trim()?.takeIf { it.length == 22 }
+                        ?: Spotify.track(song.spotifyTrackId).getOrNull()?.artists?.firstOrNull()?.id ?: continue
+                    ensureActive()
+                    val artist = Spotify.catalogArtist(id).getOrNull() ?: continue
+                    if (!artist.name.equals(song.singer.substringBefore(",").trim(), true) || artist.genres.isEmpty()) continue
+                    artists.removeAll { it.name.equals(artist.name, true) }
+                    artists.add(WrappedArtist(artist.name, artist.genres, artist.images.firstOrNull()?.url.orEmpty()))
+                    value = artists.toList()
                 }
-            }.orEmpty()
+                value = artists.toList()
+            }
         }
     }
-    val data = recap
     val stories by produceState<List<WrappedStory>?>(null, data, profiles) {
         if (data != null) value = withContext(Dispatchers.Default) { data.stories(profiles) }
     }
 
     val pages = stories
-    WrappedLanding(season, pages, data?.queue?.size ?: 0, { chapter = it }) {
-        val queue = data?.queue.orEmpty()
-        val first = queue.firstOrNull() ?: return@WrappedLanding
-        player.updateQueue(queue, sourceName = "Wrapped $season")
-        player.updateSongState(first.coverUri, first.title, first.singer, true, first.id, 0, first.album)
-        SongPlayer.playSong(first.url, context, "song/${first.id}")
+    val mixes by produceState<List<WrappedMix>>(emptyList(), data, profiles) {
+        if (data != null) value = withContext(Dispatchers.Default) { data.mixes(profiles) }
     }
-    val requested = chapter ?: return
+    var selectedMix by remember { mutableStateOf<WrappedMix?>(null) }
+    WrappedLanding(season, mixes) { key ->
+        if (key.isEmpty()) chapter = "" else selectedMix = mixes.firstOrNull { it.name == key }
+    }
+    selectedMix?.let { mix ->
+        WrappedPlaylist(mix, season, player) { selectedMix = null }
+    }
+    if (chapter == null) return
     Dialog(dismiss, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Box(Modifier.fillMaxSize().background(ink), contentAlignment = Alignment.Center) {
             val accent = palettes.first().second
@@ -131,7 +156,7 @@ internal fun WrappedHub(season: Int) {
                     Icon(Icons.Default.Close, "Cerrar", tint = paper)
                 }
             } else {
-                WrappedReader(pages, season, data.queue.size, pages.indexOfFirst { it.title == requested }.coerceAtLeast(0), dismiss) {
+                WrappedReader(pages, season, data.queue, dismiss) {
                     val first = data.queue.firstOrNull() ?: return@WrappedReader
                     player.updateQueue(data.queue, sourceName = "Wrapped $season")
                     player.updateSongState(first.coverUri, first.title, first.singer, true, first.id, 0, first.album)
@@ -144,10 +169,11 @@ internal fun WrappedHub(season: Int) {
 }
 
 @Composable
-private fun WrappedReader(pages: List<WrappedStory>, year: Int, count: Int, start: Int, close: () -> Unit, play: () -> Unit) {
+private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.music.spotui.data.entity.SongsModel>, close: () -> Unit, play: () -> Unit) {
     val context = LocalContext.current
     var exporting by remember { mutableStateOf(false) }
-    val pager = rememberPagerState(initialPage = start, pageCount = { pages.size })
+    val count = queue.size
+    val pager = rememberPagerState(pageCount = { pages.size })
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var held by remember { mutableStateOf(false) }
@@ -157,17 +183,30 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, count: Int, star
     val last = index == pages.lastIndex
     val dragging by pager.interactionSource.collectIsDraggedAsState()
     val stopped = paused || held || dragging
+    var muted by remember { mutableStateOf(false) }
+    fun soundtrack(page: Int) = pages.getOrNull(page)?.let { story ->
+        story.audio?.takeIf { it.url.isNotBlank() } ?: queue.getOrNull(page % count.coerceAtLeast(1))
+    }
+    val current = soundtrack(index)
+    val playing = WrappedAudio(current, soundtrack(index + 1), muted, stopped)
+    val audible by rememberUpdatedState(playing)
+    val silent by rememberUpdatedState(muted)
+    val entrance = remember(index) { Animatable(0f) }
+    LaunchedEffect(index) { entrance.animateTo(1f, tween(1250, easing = FastOutSlowInEasing)) }
     LaunchedEffect(index, stopped, lifecycle, last) {
         if (stopped || last) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            val millis = if (index == 0) 5000 else if (pages[index].rows.isEmpty()) 7800 else 11000
+            if (progress.value == 0f && current != null) withTimeoutOrNull(2800L) {
+                snapshotFlow { audible || silent }.first { it }
+            }
+            val millis = if (index == 0) 7000 else if (pages[index].rows.isEmpty()) 9500 else 12500
             progress.animateTo(1f, tween((millis * (1f - progress.value)).toInt().coerceAtLeast(1), easing = LinearEasing))
             if (!pager.isScrollInProgress) pager.animateScrollToPage(index + 1)
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         val width = minOf(maxWidth, maxHeight * .70f).coerceAtLeast(minOf(360.dp, maxWidth))
-        Box(Modifier.width(width).fillMaxHeight()) {
+        Box(Modifier.fillMaxSize()) {
             HorizontalPager(pager, Modifier.fillMaxSize()) { page ->
                 val (base, accent) = palettes[page % palettes.size]
                 Box(Modifier.fillMaxSize().background(base).pointerInput(page) {
@@ -176,8 +215,9 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, count: Int, star
                             held = true
                             try { tryAwaitRelease() } finally { held = false }
                         },
+                        onLongPress = {},
                         onTap = { point ->
-                            val target = page + if (point.x < size.width * .35f) -1 else 1
+                            val target = page + if (point.x < size.width * .5f) -1 else 1
                             if (target in pages.indices) scope.launch { pager.animateScrollToPage(target) }
                         }
                     )
@@ -189,7 +229,9 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, count: Int, star
                         scaleY = scaleX
                     }.contours(accent.copy(.55f), page + 1))
                     Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(base.copy(.15f), base, base, base.copy(.3f)))))
-                    StoryBody(pages[page], accent, page == pages.lastIndex)
+                    Box(Modifier.align(Alignment.Center).width(width).fillMaxHeight()) {
+                        StoryBody(pages[page], accent, page == pages.lastIndex, if (page == index) entrance else null)
+                    }
                 }
             }
             Column(Modifier.fillMaxWidth().align(Alignment.TopCenter).background(
@@ -204,7 +246,16 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, count: Int, star
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Wrapped $year", color = Color.White, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
+                    Column(Modifier.weight(1f)) {
+                        Text("Wrapped $year", color = Color.White, fontWeight = FontWeight.Black)
+                        if (current != null && playing) Text("♪ ${current.title} · ${current.singer}", color = Color.White,
+                            fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (playing && !muted) PlayingBars()
+                    if (current != null) IconButton({ muted = !muted }) {
+                        Icon(if (muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                            if (muted) "Activar sonido" else "Silenciar", tint = Color.White)
+                    }
                     if (!last) IconButton({ paused = !paused }) {
                         Icon(if (paused) Icons.Default.PlayArrow else Icons.Default.Pause, if (paused) "Continuar" else "Pausar", tint = Color.White)
                     }
@@ -237,16 +288,35 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, count: Int, star
     }
 }
 
+@Composable
+private fun PlayingBars() {
+    val wave by rememberInfiniteTransition(label = "soundtrack").animateFloat(0f, 2f * PI.toFloat(),
+        infiniteRepeatable(tween(840, easing = LinearEasing)), label = "meters")
+    Canvas(Modifier.size(24.dp)) {
+        repeat(5) { bar ->
+            val h = size.height * (.55f + .38f * sin(wave + bar * 2.4f))
+            val x = size.width * (bar + .5f) / 5
+            drawLine(Color.White, Offset(x, (size.height-h)/2), Offset(x, (size.height+h)/2),
+                strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+        }
+    }
+}
+
 @OptIn(ExperimentalGlideComposeApi::class)
 @Composable
-private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean) {
+private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entrance: Animatable<Float, AnimationVector1D>?) {
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(top = 66.dp, bottom = if (last) 78.dp else 14.dp)
         .verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically)) {
         Text(story.title, color = accent, fontSize = 13.sp, letterSpacing = 1.5.sp, fontWeight = FontWeight.Bold)
         if (story.image.isNotBlank()) {
             GlideImage(story.image, null, Modifier.align(Alignment.CenterHorizontally).widthIn(max = 280.dp)
-                .fillMaxWidth(.86f).aspectRatio(1f).graphicsLayer { rotationZ = -4f }
+                .fillMaxWidth(.86f).aspectRatio(1f).graphicsLayer {
+                    val t = entrance?.value ?: 0f
+                    rotationZ = -4f + 32f * (1f - t)
+                    scaleX = .4f + .6f*t + .14f*sin(t * PI.toFloat())
+                    scaleY = scaleX
+                }
                 .background(paper).padding(7.dp), contentScale = ContentScale.Crop)
         }
         val font = when {
@@ -254,11 +324,34 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean) {
             story.rows.isNotEmpty() || story.headline.length > 14 -> 39
             else -> 58
         }
-        Text(story.headline, color = accent, fontSize = font.sp, lineHeight = font.sp,
+        Text(story.headline, modifier = Modifier.graphicsLayer {
+            val t = entrance?.value ?: 0f
+            translationX = (t - 1f) * size.width
+            alpha = (t * 3f).coerceAtMost(1f)
+        }, color = accent, fontSize = font.sp, lineHeight = font.sp,
             letterSpacing = (-1.6).sp, fontWeight = FontWeight.Black)
         Text(story.caption, color = accent, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold)
+        if (story.trend.isNotEmpty()) {
+            Canvas(Modifier.fillMaxWidth().height(64.dp)) {
+                val slot = size.width / story.trend.size
+                val peak = story.trend.max().coerceAtLeast(1)
+                story.trend.forEachIndexed { i, n ->
+                    val t = ((entrance?.value ?: 0f)*2f - i/12f).coerceIn(0f,1f)
+                    val h = max(3f, size.height * t * n / peak)
+                    drawRoundRect(accent.copy(if (n == peak) 1f else .55f), Offset(i*slot, size.height-h),
+                        androidx.compose.ui.geometry.Size(slot*.74f,h), androidx.compose.ui.geometry.CornerRadius(6f))
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                "EFMAMJJASOND".forEach { Text(it.toString(), color = accent, fontSize = 11.sp) }
+            }
+        }
         story.rows.forEachIndexed { i, row ->
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(Modifier.fillMaxWidth().graphicsLayer {
+                val t = ((entrance?.value ?: 0f) * 2f - i * .21f).coerceIn(0f,1f)
+                translationX = (1f - t) * size.width * .65f
+                alpha = t
+            }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (!last) Text("${i + 1}", color = accent, fontSize = 25.sp, fontWeight = FontWeight.Black, modifier = Modifier.width(22.dp))
                 if (row.image.isNotBlank()) GlideImage(row.image, null, Modifier.size(46.dp).clip(RoundedCornerShape(5.dp)), contentScale = ContentScale.Crop)
                 Column(Modifier.weight(1f)) {

@@ -539,7 +539,7 @@ private fun CollectionStoryPager(
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private object StoryMediaCache {
+internal object StoryMediaCache {
     private var cache: androidx.media3.datasource.cache.SimpleCache? = null
 
     @Synchronized fun factory(context: android.content.Context, video: Boolean): androidx.media3.datasource.DataSource.Factory {

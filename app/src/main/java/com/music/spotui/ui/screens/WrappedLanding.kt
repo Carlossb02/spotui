@@ -31,23 +31,11 @@ private val iridescent = listOf(Color(0xFFA8ECFF), Color(0xFFBDDF73), Color(0xFF
 private data class Shortcut(val name: String, val symbol: String, val chapter: String)
 
 @Composable
-internal fun WrappedLanding(year: Int, pages: List<WrappedStory>?, count: Int, open: (String) -> Unit, play: () -> Unit) {
-    val shortcuts = remember(year, pages, count) {
-        val sections = pages.orEmpty().map { it.title }.toSet()
-        buildList {
-            add(Shortcut("Tu Wrapped", "$year", ""))
-            if (count > 0) add(Shortcut("Tus canciones más escuchadas en $year", "▶", "play"))
-            fun chapter(name: String, icon: String, key: String) {
-                if (key in sections) add(Shortcut(name, icon, key))
-            }
-            chapter("Tu artista favorito", "★", "TU ARTISTA N.º 1")
-            chapter("Tus géneros", "♫", "TUS GÉNEROS")
-            chapter("El $year en música", "♪", "TUS CANCIONES")
-            chapter("Tu año en minutos", "◷", "TIEMPO DE ESCUCHA")
-            chapter("Tus artistas de $year", "✦", "TUS ARTISTAS")
-            chapter("Tu mes más musical", "◎", "TU MES MÁS MUSICAL")
-            chapter("Tu resumen", "↗", "WRAPPED $year")
-        }.take(8)
+internal fun WrappedLanding(year: Int, mixes: List<com.music.spotui.data.preferences.WrappedMix>, open: (String) -> Unit) {
+    val shortcuts = remember(year, mixes) {
+        listOf(Shortcut("Tu Wrapped", "$year", "")) + mixes.take(7).mapIndexed { i, mix ->
+            Shortcut(mix.name, listOf("▶","★","♫","♪","◷","✦","◎")[i], mix.name)
+        }
     }
     val state = rememberLazyListState()
     val visible by remember { derivedStateOf { state.layoutInfo.visibleItemsInfo.any { it.key == "hero" } } }
@@ -63,7 +51,7 @@ internal fun WrappedLanding(year: Int, pages: List<WrappedStory>?, count: Int, o
                             group.forEach { link ->
                                 Row(Modifier.weight(1f).height(58.dp).clip(RoundedCornerShape(5.dp))
                                     .background(Color(0xFF292929)).clickable {
-                                        if (link.chapter == "play") play() else open(link.chapter)
+                                        open(link.chapter)
                                     }, verticalAlignment = Alignment.CenterVertically) {
                                     CoverTile(art, link.symbol, shortcuts.indexOf(link), Modifier.size(52.dp))
                                     Text(link.name, color = Color.White, fontWeight = FontWeight.Bold,
@@ -80,15 +68,15 @@ internal fun WrappedLanding(year: Int, pages: List<WrappedStory>?, count: Int, o
                 Spacer(Modifier.height(24.dp))
                 WrappedHero(year, art, visible, Modifier.fillMaxWidth().height(height)) { open("") }
             }
-            if (count > 0) item {
+            if (mixes.isNotEmpty()) item {
                 Text("Especialmente para ti", fontSize = 24.sp, fontWeight = FontWeight.Black, color = Color.White,
                     modifier = Modifier.padding(top = 30.dp, bottom = 12.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    val cards = shortcuts.filter { it.chapter in setOf("play", "TUS ARTISTAS", "TUS GÉNEROS", "TIEMPO DE ESCUCHA") }
+                    val cards = mixes.map { Shortcut(it.name, "♪", it.name) }
                     items(cards.size) { index ->
                         val card = cards[index]
                         CoverTile(art, card.name, index + 1, Modifier.size(158.dp).clip(RoundedCornerShape(7.dp))
-                            .clickable { if (card.chapter == "play") play() else open(card.chapter) }, large = true)
+                            .clickable { open(card.chapter) }, large = true)
                     }
                 }
             }
