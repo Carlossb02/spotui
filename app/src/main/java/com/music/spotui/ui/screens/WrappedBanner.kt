@@ -88,7 +88,7 @@ internal fun rememberWrappedSeason(): Int? {
 }
 
 @Composable
-internal fun WrappedHub(season: Int) {
+internal fun WrappedHub(season: Int, nav: androidx.navigation.NavController) {
     val context = LocalContext.current
     val player: PlayerViewModel = hiltViewModel()
     var chapter by remember(season) { mutableStateOf<String?>(null) }
@@ -137,12 +137,21 @@ internal fun WrappedHub(season: Int) {
     val mixes by produceState<List<WrappedMix>>(emptyList(), data, profiles) {
         if (data != null) value = withContext(Dispatchers.Default) { data.mixes(profiles) }
     }
-    var selectedMix by remember { mutableStateOf<WrappedMix?>(null) }
+    val mixScope = rememberCoroutineScope()
+    var opening by remember { mutableStateOf(false) }
     WrappedLanding(season, mixes) { key ->
-        if (key.isEmpty()) chapter = "" else selectedMix = mixes.firstOrNull { it.name == key }
-    }
-    selectedMix?.let { mix ->
-        WrappedPlaylist(mix, season, player) { selectedMix = null }
+        if (key.isEmpty()) chapter = ""
+        else if (!opening) mixes.firstOrNull { it.name == key }?.let { mix ->
+            opening = true
+            mixScope.launch {
+                try {
+                    val id = cacheWrappedMix(context, mix, season)
+                    nav.navigate(com.music.spotui.ui.navigation.playlistRoute(id, mix.name))
+                } catch (_: java.io.IOException) {
+                    android.widget.Toast.makeText(context, "No se pudo abrir la lista", android.widget.Toast.LENGTH_SHORT).show()
+                } finally { opening = false }
+            }
+        }
     }
     if (chapter == null) return
     Dialog(dismiss, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
@@ -192,11 +201,11 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
     val audible by rememberUpdatedState(playing)
     val silent by rememberUpdatedState(muted)
     val entrance = remember(index) { Animatable(0f) }
-    LaunchedEffect(index) { entrance.animateTo(1f, tween(1250, easing = FastOutSlowInEasing)) }
+    LaunchedEffect(index) { entrance.animateTo(1f, tween(1900, easing = FastOutSlowInEasing)) }
     LaunchedEffect(index, stopped, lifecycle, last) {
         if (stopped || last) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            if (progress.value == 0f && current != null) withTimeoutOrNull(2800L) {
+            if (progress.value == 0f && current != null) withTimeoutOrNull(if (index == 0) 11000L else 4000L) {
                 snapshotFlow { audible || silent }.first { it }
             }
             val millis = if (index == 0) 7000 else if (pages[index].rows.isEmpty()) 9500 else 12500
@@ -313,7 +322,10 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
             GlideImage(story.image, null, Modifier.align(Alignment.CenterHorizontally).widthIn(max = 280.dp)
                 .fillMaxWidth(.86f).aspectRatio(1f).graphicsLayer {
                     val t = entrance?.value ?: 0f
-                    rotationZ = -4f + 32f * (1f - t)
+                    rotationZ = -4f + 52f * (1f - t)
+                    rotationY = -85f * (1f - t)
+                    cameraDistance = 14f * density
+                    translationY = -size.height * .45f * (1f - t)
                     scaleX = .4f + .6f*t + .14f*sin(t * PI.toFloat())
                     scaleY = scaleX
                 }
@@ -324,12 +336,38 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
             story.rows.isNotEmpty() || story.headline.length > 14 -> 39
             else -> 58
         }
-        Text(story.headline, modifier = Modifier.graphicsLayer {
+        if (story.headline.startsWith("Wrapped\n")) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                story.headline.lines().forEachIndexed { line, word ->
+                    Row {
+                        word.forEachIndexed { i, letter ->
+                            Text(letter.toString(), color = if (line == 0) accent else paper,
+                                fontSize = if (line == 0) 48.sp else 78.sp, fontWeight = FontWeight.Black,
+                                modifier = Modifier.graphicsLayer {
+                                    val t = ((entrance?.value ?: 1f) * 2.4f - i * .12f - line * .65f).coerceIn(0f, 1f)
+                                    translationY = (1f - t) * size.height * (if (line == 0) -2f else 2f)
+                                    rotationZ = (1f - t) * (if (i % 2 == 0) 45f else -45f)
+                                    scaleX = t + .28f * sin(t * PI.toFloat())
+                                    scaleY = scaleX
+                                    alpha = t
+                                })
+                        }
+                    }
+                }
+            }
+        } else {
+        val digits = remember(story.headline) { Regex("^[0-9]+(?:[.][0-9]{3})*$").find(story.headline)?.value }
+        val headline = if (digits == null || entrance == null) story.headline else {
+            val number = (digits.replace(".", "").toLongOrNull() ?: 0L) * entrance.value.toDouble()
+            "%,d".format(java.util.Locale.forLanguageTag("es-ES"), number.toLong())
+        }
+        Text(headline, modifier = Modifier.graphicsLayer {
             val t = entrance?.value ?: 0f
             translationX = (t - 1f) * size.width
             alpha = (t * 3f).coerceAtMost(1f)
         }, color = accent, fontSize = font.sp, lineHeight = font.sp,
             letterSpacing = (-1.6).sp, fontWeight = FontWeight.Black)
+        }
         Text(story.caption, color = accent, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold)
         if (story.trend.isNotEmpty()) {
             Canvas(Modifier.fillMaxWidth().height(64.dp)) {
@@ -349,7 +387,10 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
         story.rows.forEachIndexed { i, row ->
             Row(Modifier.fillMaxWidth().graphicsLayer {
                 val t = ((entrance?.value ?: 0f) * 2f - i * .21f).coerceIn(0f,1f)
-                translationX = (1f - t) * size.width * .65f
+                translationX = (if (i % 2 == 0) -1 else 1) * (1f - t) * size.width
+                rotationZ = (1f - t) * (if (i % 2 == 0) -12f else 12f)
+                scaleX = 1f + .12f * sin(t * PI.toFloat())
+                scaleY = scaleX
                 alpha = t
             }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (!last) Text("${i + 1}", color = accent, fontSize = 25.sp, fontWeight = FontWeight.Black, modifier = Modifier.width(22.dp))

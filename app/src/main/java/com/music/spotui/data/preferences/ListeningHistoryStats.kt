@@ -8,7 +8,10 @@ internal fun HistoryEntry.asSong() = com.music.spotui.data.entity.SongsModel(
 internal enum class HistoryKind { ALL, MUSIC, PODCASTS }
 /** An exact episode source overrides a stale music label in legacy/synced records. */
 internal fun HistoryEntry.isPodcast(): Boolean =
-    isHistoryEpisodeSource(url) || isHistoryEpisodeSource(spotifyTrackId) || mediaType.trim().equals("podcast", true)
+    isHistoryEpisodeSource(url) || isHistoryEpisodeSource(spotifyTrackId) || when (mediaType.trim().lowercase()) {
+        "episode", "podcast", "podcast_episode", "podcast-episode" -> true
+        else -> false
+    }
 internal fun isHistoryEpisodeSource(source: String): Boolean {
     val value = source.trim().substringBefore('|').lowercase(java.util.Locale.ROOT)
     return value.startsWith("yt_ep:") || value.startsWith("episode:") ||
@@ -18,7 +21,11 @@ internal fun isHistoryEpisodeSource(source: String): Boolean {
 
 /** Join only exact IDs already identified as episodes, never names, duration or titles. */
 internal fun repairLegacyPodcastHistory(entries: List<HistoryEntry>, knownEpisodeSources: Set<String>): List<HistoryEntry> {
-    val known = knownEpisodeSources.mapNotNull(::historyMediaIdentity).toSet()
+    val known = knownEpisodeSources.mapNotNullTo(mutableSetOf(), ::historyMediaIdentity)
+    for (row in entries) if (row.isPodcast()) {
+        historyMediaIdentity(row.url)?.let(known::add)
+        historyMediaIdentity(row.spotifyTrackId)?.let(known::add)
+    }
     return entries.map { entry ->
         if (entry.isPodcast() || listOf(entry.url, entry.spotifyTrackId).any { historyMediaIdentity(it)?.let(known::contains) == true })
             entry.copy(mediaType = "podcast") else entry
@@ -29,12 +36,14 @@ private fun historyMediaIdentity(source: String): String? {
     val value = source.trim().substringBefore('|')
     val youtube = when {
         value.startsWith("yt_ep:") -> value.removePrefix("yt_ep:")
+        value.startsWith("yt_local:") -> value.removePrefix("yt_local:")
         value.matches(Regex("[A-Za-z0-9_-]{11}")) -> value
         else -> Regex("^https?://(?:www\\.|music\\.)?(?:youtube\\.com/watch\\?(?:[^#]*&)?v=|youtu\\.be/)([A-Za-z0-9_-]{11})(?:[?&#/].*)?$")
             .matchEntire(value)?.groupValues?.get(1)
     }
     if (!youtube.isNullOrBlank()) return "youtube:$youtube"
     val spotify = when {
+        value.startsWith("spotify:track:") -> value.removePrefix("spotify:track:")
         value.startsWith("spotify:episode:") -> value.removePrefix("spotify:episode:")
         value.startsWith("episode:") -> value.removePrefix("episode:")
         value.matches(Regex("[A-Za-z0-9]{22}")) -> value

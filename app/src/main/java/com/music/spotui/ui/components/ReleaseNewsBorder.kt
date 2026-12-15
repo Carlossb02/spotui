@@ -34,11 +34,18 @@ internal fun rememberReleaseCheck(kind:ReleaseKind):State<Long> {
 }
 
 /** Only unread releases allocate an animation; ordinary chips keep their existing style. */
-internal fun Modifier.releaseNewsBorder(enabled:Boolean,color:Color, wrapped:Boolean = false):Modifier = if(!enabled)this else composed {
+internal fun Modifier.releaseNewsBorder(enabled:Boolean,color:Color, wrapped:Boolean = false, filled:Boolean = false):Modifier = if(!enabled)this else composed {
     val phase by rememberInfiniteTransition(label="releaseNews").animateFloat(0f,1f,
         infiniteRepeatable(tween(2200,easing=LinearEasing)),label="releaseNewsBorder")
-    val spectrum = remember(color) { listOf(color, Color(0xFF37E994), Color(0xFFB974FF), Color(0xFFFFDF46)) }
+    val spectrum = remember(color) { listOf(color, Color(0xFFA38BFF), Color(0xFFFFD883), Color(0xFFABF1BD), color) }
     drawWithContent {
+        if (wrapped && filled) {
+            val x = -phase * size.width
+            drawRoundRect(Brush.linearGradient(spectrum, Offset(x, 0f), Offset(x + size.width, 0f),
+                tileMode = androidx.compose.ui.graphics.TileMode.Repeated), cornerRadius = CornerRadius(size.height / 2))
+            drawContent()
+            return@drawWithContent
+        }
         drawContent()
         val inset=1.dp.toPx()
         val corner=CornerRadius(size.height/2,size.height/2)
