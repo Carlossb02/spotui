@@ -34,17 +34,20 @@ internal fun rememberReleaseCheck(kind:ReleaseKind):State<Long> {
 }
 
 /** Only unread releases allocate an animation; ordinary chips keep their existing style. */
-internal fun Modifier.releaseNewsBorder(enabled:Boolean,color:Color):Modifier = if(!enabled)this else composed {
+internal fun Modifier.releaseNewsBorder(enabled:Boolean,color:Color, wrapped:Boolean = false):Modifier = if(!enabled)this else composed {
     val phase by rememberInfiniteTransition(label="releaseNews").animateFloat(0f,1f,
         infiniteRepeatable(tween(2200,easing=LinearEasing)),label="releaseNewsBorder")
+    val spectrum = remember(color) { listOf(color, Color(0xFF37E994), Color(0xFFB974FF), Color(0xFFFFDF46)) }
     drawWithContent {
         drawContent()
         val inset=1.dp.toPx()
         val corner=CornerRadius(size.height/2,size.height/2)
         val dimensions=androidx.compose.ui.geometry.Size(size.width-2*inset,size.height-2*inset)
-        drawRoundRect(color.copy(alpha=0.65f),Offset(inset,inset),dimensions,corner,style=Stroke(2.dp.toPx()))
+        if (wrapped) drawRoundRect(Brush.horizontalGradient(spectrum), Offset(inset,inset),dimensions,corner,style=Stroke(2.dp.toPx()))
+        else drawRoundRect(color.copy(alpha=0.65f),Offset(inset,inset),dimensions,corner,style=Stroke(2.dp.toPx()))
         val start=-size.width+phase*size.width*3
-        val glow=Brush.linearGradient(listOf(color.copy(alpha=0.2f),Color.White,color,color.copy(alpha=0.2f)),
+        val glow=Brush.linearGradient(if (wrapped) listOf(color.copy(alpha=0f)) + spectrum + spectrum.last().copy(alpha=0f)
+            else listOf(color.copy(alpha=0.2f),Color.White,color,color.copy(alpha=0.2f)),
             Offset(start,0f),Offset(start+size.width,size.height))
         drawRoundRect(glow,Offset(inset,inset),dimensions,corner,style=Stroke(2.dp.toPx()))
     }

@@ -70,7 +70,7 @@ private fun Modifier.contours(color: Color, seed: Int) = drawWithCache {
 }
 
 @Composable
-internal fun WrappedBanner() {
+internal fun rememberWrappedSeason(): Int? {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val year by produceState(wrappedYear(LocalDate.now()), lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -82,47 +82,48 @@ internal fun WrappedBanner() {
             }
         }
     }
-    val season = year ?: return
-    var open by remember(season) { mutableStateOf(false) }
-    val (base, accent) = palettes.first()
-    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)
-        .clip(RoundedCornerShape(12.dp)).background(base).clickable { open = true }) {
-        Box(Modifier.matchParentSize().contours(accent, 3))
-        Box(Modifier.matchParentSize().background(Brush.horizontalGradient(listOf(base, base.copy(.95f), Color.Transparent))))
-        Column(Modifier.padding(20.dp)) {
-            Text("TU $season EN MÚSICA", color = paper, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, fontSize = 11.sp)
-            Text("Wrapped", color = accent, fontSize = 43.sp, lineHeight = 48.sp, letterSpacing = (-2).sp, fontWeight = FontWeight.Black)
-            Spacer(Modifier.height(12.dp))
-            Text("Ver mi Wrapped", color = ink, fontWeight = FontWeight.Bold, fontSize = 14.sp,
-                modifier = Modifier.background(paper, RoundedCornerShape(50)).padding(horizontal = 18.dp, vertical = 10.dp))
-        }
-    }
-    if (!open) return
+    return year
+}
+
+@Composable
+internal fun WrappedHub(season: Int) {
     val context = LocalContext.current
     val player: PlayerViewModel = hiltViewModel()
-    val dismiss = { open = false }
+    var chapter by remember(season) { mutableStateOf<String?>(null) }
+    val dismiss = { chapter = null }
+    val recap by produceState<AnnualWrapped?>(null, season) {
+        value = withContext(Dispatchers.IO) {
+            AnnualWrapped(getListeningHistory(context, year = season, limit = Int.MAX_VALUE), season)
+        }
+    }
+    val profiles by produceState<List<WrappedArtist>>(emptyList(), season) {
+        value = withContext(Dispatchers.IO) {
+            withTimeoutOrNull(4000L) {
+                if (!SpotifyTokenProvider.ensureToken(context)) return@withTimeoutOrNull emptyList()
+                Spotify.topArtists("long_term", limit = 50).getOrNull()?.items.orEmpty().map {
+                    WrappedArtist(it.name, it.genres, it.images.firstOrNull()?.url.orEmpty())
+                }
+            }.orEmpty()
+        }
+    }
+    val data = recap
+    val stories by produceState<List<WrappedStory>?>(null, data, profiles) {
+        if (data != null) value = withContext(Dispatchers.Default) { data.stories(profiles) }
+    }
+
+    val pages = stories
+    WrappedLanding(season, pages, data?.queue?.size ?: 0, { chapter = it }) {
+        val queue = data?.queue.orEmpty()
+        val first = queue.firstOrNull() ?: return@WrappedLanding
+        player.updateQueue(queue, sourceName = "Wrapped $season")
+        player.updateSongState(first.coverUri, first.title, first.singer, true, first.id, 0, first.album)
+        SongPlayer.playSong(first.url, context, "song/${first.id}")
+    }
+    val requested = chapter ?: return
     Dialog(dismiss, DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Box(Modifier.fillMaxSize().background(ink), contentAlignment = Alignment.Center) {
-            val recap by produceState<AnnualWrapped?>(null, season) {
-                value = withContext(Dispatchers.IO) {
-                    AnnualWrapped(getListeningHistory(context, year = season, limit = Int.MAX_VALUE), season)
-                }
-            }
-            val profiles by produceState<List<WrappedArtist>>(emptyList(), season) {
-                value = withContext(Dispatchers.IO) {
-                    withTimeoutOrNull(4000L) {
-                        if (!SpotifyTokenProvider.ensureToken(context)) return@withTimeoutOrNull emptyList()
-                        Spotify.topArtists("long_term", limit = 50).getOrNull()?.items.orEmpty().map {
-                            WrappedArtist(it.name, it.genres, it.images.firstOrNull()?.url.orEmpty())
-                        }
-                    }.orEmpty()
-                }
-            }
-            val data = recap
-            val stories by produceState<List<WrappedStory>?>(null, data, profiles) {
-                if (data != null) value = withContext(Dispatchers.Default) { data.stories(profiles) }
-            }
-            val pages = stories
+            val accent = palettes.first().second
+
             if (data == null || pages.isNullOrEmpty()) {
                 if (pages == null) CircularProgressIndicator(color = accent)
                 else Text("Todavía no hay canciones en tu historial de $season.", color = paper, modifier = Modifier.padding(32.dp))
@@ -130,7 +131,7 @@ internal fun WrappedBanner() {
                     Icon(Icons.Default.Close, "Cerrar", tint = paper)
                 }
             } else {
-                WrappedReader(pages, season, data.queue.size, dismiss) {
+                WrappedReader(pages, season, data.queue.size, pages.indexOfFirst { it.title == requested }.coerceAtLeast(0), dismiss) {
                     val first = data.queue.firstOrNull() ?: return@WrappedReader
                     player.updateQueue(data.queue, sourceName = "Wrapped $season")
                     player.updateSongState(first.coverUri, first.title, first.singer, true, first.id, 0, first.album)
@@ -143,10 +144,10 @@ internal fun WrappedBanner() {
 }
 
 @Composable
-private fun WrappedReader(pages: List<WrappedStory>, year: Int, count: Int, close: () -> Unit, play: () -> Unit) {
+private fun WrappedReader(pages: List<WrappedStory>, year: Int, count: Int, start: Int, close: () -> Unit, play: () -> Unit) {
     val context = LocalContext.current
     var exporting by remember { mutableStateOf(false) }
-    val pager = rememberPagerState(pageCount = { pages.size })
+    val pager = rememberPagerState(initialPage = start, pageCount = { pages.size })
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var held by remember { mutableStateOf(false) }

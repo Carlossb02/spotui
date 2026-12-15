@@ -121,6 +121,7 @@ import com.music.spotui.ui.viewmodel.PlayerViewModel
 import java.time.LocalTime
 
 
+private val LocalWrappedSeason = androidx.compose.runtime.staticCompositionLocalOf<Int?> { null }
 private val LocalHomeFilterScroll = androidx.compose.runtime.staticCompositionLocalOf<androidx.compose.foundation.lazy.LazyListState?> { null }
 
 @RequiresApi(Build.VERSION_CODES.O)
@@ -160,7 +161,11 @@ fun HomeScreen(navController: NavController, initialFilter: String? = null){
     }
 
     val headerScroll = androidx.compose.foundation.lazy.rememberLazyListState()
-    androidx.compose.runtime.CompositionLocalProvider(LocalHomeFilterScroll provides headerScroll) {
+    val season = rememberWrappedSeason()
+    LaunchedEffect(season, selectedFilter) {
+        if (season == null && selectedFilter == "Wrapped") homeViewModel.resetFilters()
+    }
+    androidx.compose.runtime.CompositionLocalProvider(LocalHomeFilterScroll provides headerScroll, LocalWrappedSeason provides season) {
     Surface(
         modifier = Modifier
             .fillMaxSize()
@@ -173,6 +178,13 @@ fun HomeScreen(navController: NavController, initialFilter: String? = null){
         val songsList = (songs as? Response.Success)?.data.orEmpty()
 
         when (selectedFilter) {
+            "Wrapped" -> if (season != null) {
+                Column(Modifier.fillMaxSize().background(Color(0xFF121212))) {
+                    HomeHeaderRow(navController, selectedFilter, false, homeViewModel::setSelectedFilter,
+                        homeViewModel::toggleFollowing, homeViewModel::resetFilters)
+                    WrappedHub(season)
+                }
+            }
             "Music" -> {
                 HomeMusicFeedContent(
                     navController = navController,
@@ -324,7 +336,6 @@ fun HomeFeedContent(
                 HomeShortcutGrid(navController, section.items.take(8))
             }
         }
-        item(key = "annual_wrapped") { WrappedBanner() }
         items(carousels.size) { i ->
             HomeFeedSection(navController, carousels[i])
         }
@@ -356,10 +367,11 @@ private fun HomeHeaderRow(
     val podcastsSeen by rememberReleaseCheck(ReleaseKind.PODCASTS)
     val musicHasNews=hasUnreadReleases(musicReleases.items.map {it.publishedAt},musicSeen)
     val podcastsHaveNews=hasUnreadReleases(podcastReleases.items.map {it.publishedAt},podcastsSeen)
+    val season = LocalWrappedSeason.current
     val filterScroll = LocalHomeFilterScroll.current ?: androidx.compose.foundation.lazy.rememberLazyListState()
     val filterDensity = androidx.compose.ui.platform.LocalDensity.current
     LaunchedEffect(selectedFilter, isFollowingOnly) {
-        val index = listOf("All", "Music", "Podcasts", "Audiobooks").indexOf(selectedFilter).coerceAtLeast(0)
+        val index = listOf("All", "Music", "Podcasts", "Audiobooks", "Wrapped").indexOf(selectedFilter).coerceAtLeast(0)
         if (selectedFilter == "All") filterScroll.animateScrollToItem(0)
         else {
             androidx.compose.runtime.withFrameNanos { }
@@ -602,6 +614,18 @@ private fun HomeHeaderRow(
                             )
                         }
                     }
+                }
+            }
+            if (season != null) item(key = "annual_wrapped") {
+                val selected = selectedFilter == "Wrapped"
+                Box(Modifier.releaseNewsBorder(!selected, Color(0xFF469DFF), wrapped = true)
+                    .clip(RoundedCornerShape(50))
+                    .then(if (selected) Modifier.background(Brush.linearGradient(listOf(
+                        Color(0xFF9372FF), Color(0xFFFFDC84), Color(0xFFBFA6FF), Color(0xFF83E6EF)
+                    ))) else Modifier)
+                    .clickable { if (selected) onResetFilters() else onSelectFilter("Wrapped") }
+                    .padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Text("Wrapped", color = if (selected) Color.Black else Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1663,7 +1687,6 @@ fun SumUpHomeScreen(
         )
         Column(modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
         GreetingSection()
-        WrappedBanner()
 
         if (albums.isNotEmpty()) {
             HomePlaylistGrid(navController, albums)
