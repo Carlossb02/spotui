@@ -216,7 +216,12 @@ private fun WrappedReader(pages: List<WrappedStory>, year: Int, queue: List<com.
             if (index != 0 && progress.value == 0f && current != null) withTimeoutOrNull(4000L) {
                 snapshotFlow { audible || silent }.first { it }
             }
-            val millis = if (index == 0) 7000 else if (pages[index].rows.isEmpty()) 9500 else 12500
+            val millis = when {
+                index == 0 -> 7000
+                pages[index].title == "TU CALENDARIO MUSICAL" -> maxOf(8000, pages[index].rows.size * 1800)
+                pages[index].rows.isEmpty() -> 9500
+                else -> 12500
+            }
             progress.animateTo(1f, tween((millis * (1f - progress.value)).toInt().coerceAtLeast(1), easing = LinearEasing))
             if (!pager.isScrollInProgress) pager.animateScrollToPage(index + 1)
         }
@@ -357,17 +362,7 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
                 }
             }
         } else {
-        val digits = remember(story.headline) { Regex("^[0-9]+(?:[.][0-9]{3})*$").find(story.headline)?.value }
-        val headline = if (digits == null || entrance == null) story.headline else {
-            val number = (digits.replace(".", "").toLongOrNull() ?: 0L) * entrance.value.toDouble()
-            "%,d".format(java.util.Locale.forLanguageTag("es-ES"), number.toLong())
-        }
-        Text(headline, modifier = Modifier.graphicsLayer {
-            val t = entrance?.value ?: 0f
-            translationX = (t - 1f) * size.width
-            alpha = (t * 3f).coerceAtMost(1f)
-        }, color = accent, fontSize = font.sp, lineHeight = font.sp,
-            letterSpacing = (-1.6).sp, fontWeight = FontWeight.Black)
+        WrappedHeadline(story.headline, entrance, accent, font)
         }
         Text(story.caption, color = accent, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold)
         if (story.trend.isNotEmpty()) {
@@ -419,4 +414,17 @@ private fun StoryBody(story: WrappedStory, accent: Color, last: Boolean, entranc
             }
         }
     }
+}
+
+@Composable
+private fun WrappedHeadline(label: String, entrance: Animatable<Float, AnimationVector1D>?, accent: Color, font: Int) {
+    val digits = remember(label) { label.replace(".", "").toLongOrNull() }
+    val formatter = remember { java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("es-ES")) }
+    val headline = if (digits == null || entrance == null) label else formatter.format((digits * entrance.value.toDouble()).toLong())
+    Text(headline, modifier = Modifier.graphicsLayer {
+        val t = entrance?.value ?: 0f
+        translationX = (t - 1f) * size.width
+        alpha = (t * 3f).coerceAtMost(1f)
+    }, color = accent, fontSize = font.sp, lineHeight = font.sp,
+        letterSpacing = (-1.6).sp, fontWeight = FontWeight.Black)
 }

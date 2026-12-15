@@ -90,6 +90,19 @@ class AnnualWrappedTest {
         assertEquals(art.size, art.distinct().size)
     }
 
+    @Test fun calendarRespectsMonthlyWinnersAndBreaksStreaksAcrossGaps() {
+        val history = listOf(entry("2026-01-03", 2), entry("2026-02-01", 4), entry("2026-03-01", 3),
+            entry("2026-05-01", 20), entry("2026-04-04", 100).copy(url = "yt_ep:episode"),
+            entry("2026-02-15", 9).copy(title = "Dos", singer = "Luis", url = "query2", spotifyTrackId = "two"))
+        val pages = AnnualWrapped(history, 2026, zone).stories(emptyList())
+        val calendar = pages.single { it.title == "TU CALENDARIO MUSICAL" }
+        assertEquals(listOf("Enero","Febrero","Marzo","Mayo"), calendar.rows.map { it.title })
+        assertTrue(calendar.rows[1].detail.startsWith("Dos"))
+        val streak = pages.single { it.title == "TU RACHA MÁS LARGA" }
+        assertEquals("3 meses", streak.headline)
+        assertEquals(9, streak.trend.sum())
+    }
+
     @Test fun noMusicNoStories() {
         assertTrue(AnnualWrapped(emptyList(), 2026, zone).stories(emptyList()).isEmpty())
     }

@@ -1,6 +1,8 @@
 package com.music.spotui.ui.screens
 
 import androidx.compose.foundation.*
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
 import androidx.compose.material3.Text
@@ -28,9 +30,13 @@ private val foil = Brush.linearGradient(listOf(Color(0xFFB6AEFF), Color(0xFF9FF4
 internal fun LightFrames(song: Boolean, modifier: Modifier, phase: () -> Float) {
     val sheet = ImageBitmap.imageResource(if (song) R.drawable.wrapped_top_song_journey else R.drawable.wrapped_intro)
     Canvas(modifier) {
-        val frame = (phase() * 36).toInt().coerceIn(0,35)
-        drawImage(sheet, IntOffset(frame%6*256+2,frame/6*192+2),IntSize(252,188),
-            dstSize = IntSize(size.width.toInt(),size.height.toInt()),filterQuality = FilterQuality.Low)
+        val position = phase().coerceIn(0f,1f)*35f
+        val frame = position.toInt()
+        val dst = IntSize(size.width.toInt(),size.height.toInt())
+        fun layer(i: Int, opacity: Float) = drawImage(sheet, IntOffset(i%6*256+2,i/6*192+2),
+            IntSize(252,188), dstSize = dst, alpha = opacity, filterQuality = FilterQuality.Low)
+        layer(frame, 1f)
+        if (position > frame) layer(frame + 1, position - frame)
     }
 }
 
@@ -55,6 +61,31 @@ internal fun WrappedScene(story: WrappedStory, year: Int, progress: () -> Float,
         }
         val panel = Modifier.fillMaxSize().safeDrawingPadding().padding(top=70.dp,bottom=22.dp).padding(horizontal=22.dp)
         when {
+            story.title == "TU CALENDARIO MUSICAL" -> {
+                val month by remember(story, progress) {
+                    derivedStateOf { (progress()*story.rows.size).toInt().coerceIn(story.rows.indices) }
+                }
+                Column(panel, horizontalAlignment=Alignment.CenterHorizontally, verticalArrangement=Arrangement.Center) {
+                    Text(story.headline, color=lilac, fontWeight=FontWeight.Black, fontSize=24.sp)
+                    Crossfade(month, animationSpec=tween(300), modifier=Modifier.weight(1f), label="monthlyTop") { i ->
+                        val row = story.rows[i]
+                        Column(Modifier.fillMaxSize(), horizontalAlignment=Alignment.CenterHorizontally,
+                            verticalArrangement=Arrangement.spacedBy(12.dp, Alignment.CenterVertically)) {
+                            Text(row.title, fontWeight=FontWeight.Black, fontSize=38.sp, color=Color.White)
+                            if (row.image.isNotBlank()) GlideImage(row.image, null, Modifier.weight(1f, false)
+                                .widthIn(max=270.dp).aspectRatio(1f).clip(RoundedCornerShape(12.dp)), contentScale=ContentScale.Crop)
+                            Text(row.detail, color=Color.White, fontWeight=FontWeight.Bold, fontSize=20.sp,
+                                textAlign=TextAlign.Center, maxLines=3, overflow=TextOverflow.Ellipsis)
+                            Text(row.note, color=lilac, fontSize=16.sp)
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().padding(vertical=12.dp), horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                        story.rows.forEachIndexed { i, _ ->
+                            Box(Modifier.weight(1f).height(5.dp).background(if (i <= month) lilac else Color.DarkGray,CircleShape))
+                        }
+                    }
+                }
+            }
             artists -> {
                 val rows = remember(story) { story.rows.ifEmpty { listOf(WrappedRow(story.headline,story.caption,story.image)) } }
                 val rank by remember(rows, progress) { derivedStateOf { (rows.lastIndex - (progress()*rows.size*1.22f).toInt()).coerceAtLeast(0) } }
@@ -113,7 +144,9 @@ internal fun WrappedScene(story: WrappedStory, year: Int, progress: () -> Float,
                         story.rows.forEachIndexed { i,r ->
                             GlideImage(r.image,null,Modifier.matchParentSize().graphicsLayer {
                                 val delta = i - ((1-progress())*story.rows.size-.5f).coerceIn(0f,story.rows.lastIndex.toFloat())
-                                translationX = delta * size.width * 1.14f
+                                val distance = abs(delta).coerceAtMost(1f)
+                                val eased = distance*distance*(3f-2f*distance)
+                                translationX = (if (distance < 1f) sign(delta)*eased else delta) * size.width * 1.14f
                                 rotationZ = if(disc) delta*13f else progress()*360f
                             }.clip(if(disc) RoundedCornerShape(6.dp) else CircleShape),contentScale=ContentScale.Crop)
                         }
