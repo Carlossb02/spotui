@@ -6,33 +6,29 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
-    @Test fun interruptedMiddleTrackResumesAfterLaterPrefixWithoutResolvingAgain() = runBlocking {
+    @Test fun middleTrackKeepsWriterWhenThirdResolves() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
-        val events = mutableListOf<String>()
+        val progress = mutableListOf<Int>()
         val middleStarted = CompletableDeferred<Unit>()
-        val laterWaiting = CompletableDeferred<Unit>()
-        var attempts = 0
+        val thirdResolved = CompletableDeferred<Unit>()
         withTimeout(1_000) {
             val middle = launch {
-                pipeline.prepare(resolve = { events += "resolve"; "middle" }, completeCache = {
-                    if (++attempts == 1) {
-                        middleStarted.complete(Unit)
-                        laterWaiting.await()
-                        assertTrue(pipeline.prefixWaiting)
-                        PreloadWrite.YIELDED
-                    } else {
-                        events += "completed"
-                        PreloadWrite.DONE
-                    }
-                }, cache = { events += "prefix" })
+                pipeline.prepare(resolve = { "middle" }) {
+                    progress += 16
+                    middleStarted.complete(Unit)
+                    thirdResolved.await()
+                    progress += 100
+                    PreloadWrite.DONE
+                }
             }
             middleStarted.await()
-            pipeline.prepare(resolve = { "later" }, onResolved = { laterWaiting.complete(Unit) }) {
-                events += it
+            pipeline.prepare(resolve = { "third" }, onResolved = { thirdResolved.complete(Unit) }) {
+                assertEquals(listOf(16, 100), progress)
+                PreloadWrite.DONE
             }
             middle.join()
         }
-        assertEquals(listOf("resolve", "prefix", "later", "completed"), events)
+        assertEquals(listOf(16, 100), progress)
     }
 
     @Test fun retriesStopOnSuccessOrRemovalAndAreBounded() = runBlocking {
@@ -40,8 +36,7 @@ class PlaybackPreloadPipelineTest {
             var count = 0
             PlaybackPreloadPipeline().prepare(resolve = { "url" },
                 beforeCompleteCache = { !removed || count == 0 },
-                completeCache = { if (++count == limit) PreloadWrite.DONE else PreloadWrite.RETRY },
-                cache = {})
+                cache = { if (++count == limit) PreloadWrite.DONE else PreloadWrite.RETRY })
             return count
         }
         assertEquals(2, attempts(2, false))
@@ -54,25 +49,23 @@ class PlaybackPreloadPipelineTest {
         var notifications = 0
         var cached = false
         PlaybackPreloadPipeline().prepare(resolve = { if (++attempts == 1) null else "audio" },
-            retryResolution = { true }, onResolved = { notifications++ }, cache = { cached = true })
+            retryResolution = { true }, onResolved = { notifications++ }, cache = { cached = true; PreloadWrite.DONE })
         assertTrue(cached)
         assertEquals(2, attempts)
         assertEquals(1, notifications)
     }
 
-    @Test fun cancellingPrefixesReleasesPriority() = runBlocking {
+    @Test fun cancellingWaitingTrackReleasesWriterForNextSong() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
         val first = launch(start = CoroutineStart.UNDISPATCHED) {
             pipeline.prepare(resolve = { "first" }) { awaitCancellation() }
         }
         val next = launch(start = CoroutineStart.UNDISPATCHED) {
-            pipeline.prepare(resolve = { "second" }) { awaitCancellation() }
+            pipeline.prepare(resolve = { "second" }) { error("Cancelled writer ran") }
         }
-        assertTrue(pipeline.prefixWaiting)
         next.cancelAndJoin()
-        assertTrue(pipeline.prefixWaiting)
         first.cancelAndJoin()
-        assertFalse(pipeline.prefixWaiting)
+        withTimeout(1000) { pipeline.prepare(resolve = { "third" }) { PreloadWrite.DONE } }
     }
 
     @Test fun signalsResolutionBeforeDownloadingAudio() = runBlocking {
@@ -95,41 +88,19 @@ class PlaybackPreloadPipelineTest {
         }
     }
 
-    @Test fun waitingForFullDownloadHeadroomDoesNotBlockTheNextPlayablePrefix() = runBlocking {
+    @Test fun skipWhileWaitingForHeadroomDoesNotStartWrite() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
         val waiting = CompletableDeferred<Unit>()
         val first = launch {
-            pipeline.prepare(resolve = { "first" }, beforeCompleteCache = { waiting.complete(Unit); awaitCancellation() },
-                completeCache = { error("Must wait for headroom") }, cache = { })
+            pipeline.prepare(resolve = { "first" },
+                beforeCompleteCache = { waiting.complete(Unit); awaitCancellation() },
+                cache = { error("Must wait for headroom") })
         }
         waiting.await()
-        try {
-            var prefix = false
-            withTimeout(1000) { pipeline.prepare(resolve = { "next" }, cache = { prefix = true }) }
-            assertTrue(prefix)
-        } finally { first.cancelAndJoin() }
+        withTimeout(1000) { pipeline.prepare(resolve = { "next" }) { PreloadWrite.DONE } }
+        first.cancelAndJoin()
     }
 
-    @Test fun aSkipCanCancelTheFullDownloadAfterItsPlayablePrefixWasCommitted() = runBlocking {
-        val pipeline = PlaybackPreloadPipeline()
-        val prefix = CompletableDeferred<Unit>(); var prefixSaved = false; var fullStarted = false
-        val request = launch {
-            pipeline.prepare(resolve = { "chosen stream" }, completeCache = { fullStarted = true; awaitCancellation() },
-                cache = { prefixSaved = true; prefix.complete(Unit) })
-        }
-        prefix.await(); request.cancelAndJoin()
-        assertTrue(prefixSaved); assertFalse(fullStarted)
-    }
-    @Test fun theNextPrefixGetsAChanceBeforeThePreviousFullFileDownload() = runBlocking {
-        val pipeline = PlaybackPreloadPipeline()
-        val firstReady = CompletableDeferred<Unit>(); var nextReady = false
-        val first = launch { pipeline.prepare(resolve = { "first" }, completeCache = { awaitCancellation() }, cache = { firstReady.complete(Unit) }) }
-        firstReady.await()
-        try {
-            withTimeout(1000) { pipeline.prepare(resolve = { "second" }, cache = { nextReady = true }) }
-            assertTrue(nextReady)
-        } finally { first.cancelAndJoin() }
-    }
     @Test fun nextRecordingResolvesBeforePreviousAudioDownloadFinishes() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
         val writing = CompletableDeferred<Unit>()
@@ -138,12 +109,12 @@ class PlaybackPreloadPipelineTest {
         val cached = mutableListOf<String>()
         val first = async {
             pipeline.prepare({ "selected-first" }) {
-                writing.complete(Unit); finishWrite.await(); cached += it
+                writing.complete(Unit); finishWrite.await(); cached += it; PreloadWrite.DONE
             }
         }
         writing.await()
         val second = async {
-            pipeline.prepare({ nextResolved.complete(Unit); "selected-second" }) { cached += it }
+            pipeline.prepare({ nextResolved.complete(Unit); "selected-second" }) { cached += it; PreloadWrite.DONE }
         }
         try {
             withTimeout(1000) { nextResolved.await() }
@@ -165,7 +136,7 @@ class PlaybackPreloadPipelineTest {
                 try { delay(5); value } finally { resolving.decrementAndGet() }
             }) {
                 peakWrites.updateAndGet { maxOf(it, writing.incrementAndGet()) }
-                try { delay(10); cached += it } finally { writing.decrementAndGet() }
+                try { delay(10); cached += it; PreloadWrite.DONE } finally { writing.decrementAndGet() }
             }
         } }.awaitAll()
         assertEquals(1, peakResolutions.get()); assertEquals(1, peakWrites.get())
@@ -177,7 +148,7 @@ class PlaybackPreloadPipelineTest {
         val writing = CompletableDeferred<Unit>(); val resolvedNext = CompletableDeferred<Unit>()
         val old = launch { pipeline.prepare({ "old" }) { writing.complete(Unit); awaitCancellation() } }
         writing.await()
-        val next = async { var cached = ""; pipeline.prepare({ resolvedNext.complete(Unit); "next" }) { cached = it }; cached }
+        val next = async { var cached = ""; pipeline.prepare({ resolvedNext.complete(Unit); "next" }) { cached = it; PreloadWrite.DONE }; cached }
         resolvedNext.await(); old.cancelAndJoin()
         assertEquals("next", withTimeout(1000) { next.await() })
     }
