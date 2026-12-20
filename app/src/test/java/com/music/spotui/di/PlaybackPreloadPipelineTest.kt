@@ -6,6 +6,58 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
+    @Test fun pendingLookupKeepsRetryingWithCappedBackoffAndReleasesQueue() = runBlocking {
+        val delays = mutableListOf<Long>()
+        val first = PreloadTurn()
+        val pipeline = PlaybackPreloadPipeline { ms ->
+            assertTrue(first.released.isCompleted)
+            delays += ms
+            yield()
+        }
+        var lookups = 0
+        val writes = mutableListOf<Int>()
+        withTimeout(2000) {
+            val a = launch(start = CoroutineStart.UNDISPATCHED) {
+                pipeline.prepare(resolve = { if (++lookups <= 7) null else 1 },
+                    turn = first, keepPending = { true }) {
+                    writes += it
+                    PreloadWrite.DONE
+                }
+            }
+            pipeline.prepare(resolve = { 2 }, earlier = listOf(first)) {
+                writes += it
+                PreloadWrite.DONE
+            }
+            a.join()
+        }
+        assertEquals(listOf(2, 1), writes)
+        assertEquals(listOf(2000L, 4000L, 8000L, 16000L, 30000L, 30000L, 30000L), delays)
+    }
+
+    @Test fun rejectedUrlIsResolvedAgainBeforeAnotherWrite() = runBlocking {
+        var requests = 0
+        val writes = mutableListOf<Int>()
+        PlaybackPreloadPipeline { yield() }.prepare(resolve = { ++requests },
+            keepPending = { requests < 3 }) {
+            writes += it
+            if (it == 1) PreloadWrite.RENEW else PreloadWrite.DONE
+        }
+        assertEquals(listOf(1, 2), writes)
+    }
+
+    @Test fun failedWritesRetryAfterQuickBudgetButStopWhenRemoved() = runBlocking {
+        var active = true
+        var writes = 0
+        var lookups = 0
+        PlaybackPreloadPipeline { if (lookups == 2) active = false }.prepare(
+            resolve = { ++lookups }, keepPending = { active }) {
+            writes++
+            if (it == 1) PreloadWrite.RETRY else PreloadWrite.RENEW
+        }
+        assertEquals(4, writes)
+        assertEquals(2, lookups)
+    }
+
     @Test fun reversedSchedulingAndReadyMiddleSlotCannotBypassFirst() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
         val turns = List(3) { PreloadTurn() }

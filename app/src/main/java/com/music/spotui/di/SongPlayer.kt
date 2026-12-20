@@ -1342,8 +1342,15 @@ object SongPlayer {
                     com.music.spotui.data.preferences.isPreloadEnabled(appContext) &&
                     (!com.music.spotui.data.preferences.isPreloadWifiOnly(appContext) ||
                         !(appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered)
+                var round = 0
+                var reason = "búsqueda"
                 preloadPipeline.prepare(resolve = {
-                    if (listed && song !in prefetchTargets) return@prepare null
+                    if (!eligible()) return@prepare null
+                    if (!isNetworkAvailable(appContext) && round > 0) {
+                        reason = "sin conexión"
+                        return@prepare null
+                    }
+                    reason = "búsqueda"
                     // Prioritize the current track. Prefetch is never allowed to
                     // compete with stream resolution during a cold start/transition.
                     if (playbackResolving) kotlinx.coroutines.delay(200L)
@@ -1359,7 +1366,8 @@ object SongPlayer {
                     if (!awaitCurrentPlaybackReady(headroomMs = 8_000)) return@prepare null
                     acquireWakeLock(appContext, "spotui:prefetch", 30_000L)
                     try {
-                        withTimeoutOrNull(12_000L) {
+                        // Don't repeatedly cancel a slow first lookup at exactly the same point.
+                        withTimeoutOrNull(if (round == 0) 12_000L else 30_000L) {
                             try { resolveStreamUrl(song, appContext, forPlayback = false) }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (failure: Exception) { Log.d(TAG, "Preload resolution failed", failure); null }
@@ -1367,13 +1375,28 @@ object SongPlayer {
                     } finally {
                         releaseWakeLock("spotui:prefetch")
                     }
-                }, retryResolution = { song in prefetchTargets && eligible() && !playbackResolving },
-                    turn = turn, earlier = earlier, beforeCompleteCache = {
+                }, retryResolution = { song in prefetchTargets && eligible() && !playbackResolving && isNetworkAvailable(appContext) },
+                    turn = turn, earlier = earlier,
+                    keepPending = {
+                        listed && playWhenResolved && eligible() && !song.startsWith("sync_pending:") &&
+                            !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)
+                    },
+                    onRetry = { waitMs ->
+                        round++
+                        preloadStates.update { states ->
+                            val old = states[song]
+                            if (old == null) states else states + (song to old.copy(
+                                state = "Reintento " + round + " en " + waitMs / 1000 + " s · " + reason))
+                        }
+                    },
+                    beforeCompleteCache = {
+                    reason = "esperando al reproductor"
                     eligible() && awaitCurrentPlaybackReady(headroomMs = 90_000)
                 }, cache = { url ->
                     if (!eligible()) PreloadWrite.DONE
                     else {
                         val outcome = cacheQueuedTrack(url, appContext, song)
+                        reason = if (outcome == PreloadWrite.RENEW) "renovar enlace" else "descarga"
                         // A visible row can join the queue while its speculative lookup is running.
                         if (song in prefetchTargets) outcome else PreloadWrite.DONE
                     }
@@ -1634,6 +1657,9 @@ object SongPlayer {
     private val queueWriters = java.util.concurrent.ConcurrentHashMap.newKeySet<androidx.media3.datasource.cache.CacheWriter>()
     private val activeQueueWrites = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    private fun uriIsYoutubeAudio(url: String) =
+        android.net.Uri.parse(url).host?.endsWith(".googlevideo.com") == true
+
     private suspend fun cacheQueuedTrack(url: String, appContext: Context, song: String): PreloadWrite {
         if (!url.startsWith("http")) {
             val bytes=runCatching {java.io.File(android.net.Uri.parse(url).path.orEmpty()).length()}.getOrDefault(0)
@@ -1705,7 +1731,21 @@ object SongPlayer {
                 states + (query to old.copy(state = if (old.bytes > 0) "Partial" else "Failed"))
             }
             Log.d(TAG, "Audio preload incomplete", failure)
-            PreloadWrite.RETRY
+            val http = generateSequence<Throwable>(failure) { it.cause }
+                .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+                .firstOrNull()?.responseCode
+            if (http in listOf(401, 403, 404, 410) && song in prefetchTargets &&
+                song != currentRequest && uriIsYoutubeAudio(url) && streamCache.remove(song, url)) {
+                // Invalidate only the rejected signed URL. Keep the chosen video,
+                // manual override, Drive link and every byte already in SimpleCache.
+                YTPlayerUtils.rejectPlaybackUrl(url)
+                preparedPlayback.remove(song)
+                streamValidatedAt.remove(song)
+                streamExpiresAt.remove(song)
+                if (com.music.spotui.data.preferences.getCachedStream(appContext, song)?.first == url)
+                    com.music.spotui.data.preferences.clearCachedStream(appContext, song)
+                PreloadWrite.RENEW
+            } else PreloadWrite.RETRY
         }
     }
 

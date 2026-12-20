@@ -16,10 +16,12 @@ internal class PreloadTurn {
     }
 }
 
-internal enum class PreloadWrite { DONE, RETRY }
+internal enum class PreloadWrite { DONE, RETRY, RENEW }
 
 /** Audio writes cannot hold up resolution of the following recording. */
-internal class PlaybackPreloadPipeline {
+internal class PlaybackPreloadPipeline(
+    private val waitForRetry: suspend (Long) -> Unit = { delay(it) },
+) {
     private val resolutions = Semaphore(1)
     private val writes = Semaphore(1)
 
@@ -30,40 +32,68 @@ internal class PlaybackPreloadPipeline {
         onResolved: () -> Unit = {},
         turn: PreloadTurn = PreloadTurn(),
         earlier: List<PreloadTurn> = emptyList(),
+        keepPending: () -> Boolean = { false },
+        onRetry: (Long) -> Unit = {},
         cache: suspend (T) -> PreloadWrite,
     ) {
-        try {
-            earlier.forEach { it.resolved.await() }
-            val initial = try {
-                resolutions.withPermit { resolve() }
+        var backoff = 2_000L
+        var first = true
+        do {
+            val complete = try {
+                attempt(resolve, retryResolution, beforeCompleteCache, cache, turn, earlier) {
+                    if (first) onResolved()
+                }
             } finally {
-                turn.resolved.complete(Unit)
-                onResolved()
+                // All further attempts are independent of later tracks.
+                turn.finish()
             }
-            // Resolve ahead, but start the first write strictly in queue order.
-            earlier.forEach { it.released.await() }
-            val value = initial ?: if (retryResolution()) {
-                delay(600)
-                resolutions.withPermit { if (retryResolution()) resolve() else null }
-            } else null
-            if (value == null) return
+            if (complete || !keepPending()) return
+            first = false
+            onRetry(backoff)
+            waitForRetry(backoff)
+            backoff = (backoff * 2).coerceAtMost(30_000L)
+        } while (keepPending())
+    }
 
-            var failures = 0
-            while (beforeCompleteCache()) {
-                when (writes.withPermit { cache(value) }) {
-                    PreloadWrite.DONE -> return
-                    PreloadWrite.RETRY -> {
-                        failures++
-                        if (failures >= 3) return
-                        // Keep priority for a brief interruption, then let later songs
-                        // proceed during the final backoff. Never hold the IO permit here.
-                        if (failures == 2) turn.released.complete(Unit)
-                        delay(400L * failures)
-                    }
+    private suspend fun <T : Any> attempt(
+        resolve: suspend () -> T?,
+        retryResolution: () -> Boolean,
+        beforeCompleteCache: suspend () -> Boolean,
+        cache: suspend (T) -> PreloadWrite,
+        turn: PreloadTurn,
+        earlier: List<PreloadTurn>,
+        onResolved: () -> Unit,
+    ): Boolean {
+        earlier.forEach { it.resolved.await() }
+        val initial = try {
+            resolutions.withPermit { resolve() }
+        } finally {
+            turn.resolved.complete(Unit)
+            onResolved()
+        }
+        // Resolve ahead, but start the first write strictly in queue order.
+        earlier.forEach { it.released.await() }
+        val value = initial ?: if (retryResolution()) {
+            delay(600)
+            resolutions.withPermit { if (retryResolution()) resolve() else null }
+        } else null
+        if (value == null) return false
+
+        var failures = 0
+        while (beforeCompleteCache()) {
+            when (writes.withPermit { cache(value) }) {
+                PreloadWrite.DONE -> return true
+                PreloadWrite.RENEW -> return false
+                PreloadWrite.RETRY -> {
+                    failures++
+                    if (failures >= 3) return false
+                    // Keep priority for a brief interruption, then let later songs
+                    // proceed during the final backoff. Never hold the IO permit here.
+                    if (failures == 2) turn.released.complete(Unit)
+                    delay(400L * failures)
                 }
             }
-        } finally {
-            turn.finish()
         }
+        return false
     }
 }
