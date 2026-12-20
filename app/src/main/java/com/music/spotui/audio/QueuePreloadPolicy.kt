@@ -2,6 +2,18 @@ package com.music.spotui.audio
 
 internal object QueuePreloadPolicy {
     const val MAX_TRACK_BYTES=32L*1024*1024
+    // The player can stop loading at its time/byte limit even with data still missing.
+    // Only progressive music should hold the queue until the whole track is ready.
+    fun canStartQueue(
+        remoteMusic: Boolean, durationMs: Long, positionMs: Long, bufferedMs: Long,
+        reserveMs: Long, cached: Boolean, filling: Boolean
+    ): Boolean {
+        if (remoteMusic && cached) return true
+        if (remoteMusic && filling) return false
+        if (remoteMusic && durationMs > 0) return bufferedMs >= durationMs
+        return bufferedMs - positionMs >= reserveMs || durationMs > 0 && bufferedMs >= durationMs - 500L
+    }
+
     fun next(queue:List<String>,current:Int,count:Int):List<String> =
         if(current !in queue.indices)emptyList() else queue.asSequence().drop(current+1).filter(String::isNotBlank)
             .filterNot {it==queue[current]}.distinct().take(count.coerceIn(1,5)).toList()

@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.Spotidroid" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.Spotidroid" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/splash_background</item>
+    </style>
     <!-- Only an Android Auto styling hint; the car OS owns the playback UI. -->
     <style name="Theme.Spotidroid.Car" parent="Theme.Spotidroid">
         <item name="android:colorAccent">#1ED760</item>

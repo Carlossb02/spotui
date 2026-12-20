@@ -2,6 +2,21 @@ package com.music.spotui.audio
 import org.junit.Assert.*
 import org.junit.Test
 class QueuePreloadPolicyTest {
+    @Test fun musicWaitsForFullCoverageAtEveryQueueStage() {
+        for (reserve in listOf(8_000L, 25_000L, 90_000L)) {
+            assertFalse(QueuePreloadPolicy.canStartQueue(true, 200000, 0, 199999, reserve, false, false))
+            assertTrue(QueuePreloadPolicy.canStartQueue(true, 200000, 0, 200000, reserve, false, false))
+            assertTrue(QueuePreloadPolicy.canStartQueue(true, 200000, 0, 3000, reserve, true, false))
+            assertFalse(QueuePreloadPolicy.canStartQueue(true, 200000, 100000, 200000, reserve, false, true))
+        }
+    }
+
+    @Test fun localPodcastAndUnknownDurationKeepTheirReservePolicy() {
+        assertTrue(QueuePreloadPolicy.canStartQueue(false, 3600000, 10000, 35000, 25000, false, false))
+        assertFalse(QueuePreloadPolicy.canStartQueue(false, 3600000, 10000, 34000, 25000, false, false))
+        assertTrue(QueuePreloadPolicy.canStartQueue(true, -1, 0, 25000, 25000, false, false))
+    }
+
     @Test fun replacingReorderingAndAddingManualSongsRebuildsTheUpcomingWindow() {
         assertEquals(listOf("b", "c"), QueuePreloadPolicy.next(listOf("a", "b", "c"), 0, 2))
         assertEquals(listOf("manual", "c"), QueuePreloadPolicy.next(listOf("a", "manual", "c", "b"), 0, 2))

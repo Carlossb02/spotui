@@ -35,7 +35,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.QueueMusic
-import androidx.compose.ui.graphics.Color
+import com.music.spotui.ui.theme.AppBackground
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -166,7 +166,7 @@ fun App() {
             // Registered before NavHost so destination handlers (search, filters,
             // edit mode) and the navigation stack get first refusal at Back.
             BackHandler(enabled = showPlayerPanel && !playerLast) { collapsePanel() }
-            Row(modifier = Modifier.fillMaxSize().background(Color(0xFF080808))) {
+            Row(modifier = Modifier.fillMaxSize().background(AppBackground)) {
                 Box(modifier = Modifier.weight(1f).fillMaxSize().motionEventSpy { event ->
                     // Only completed gestures count. System Back cancels the touch
                     // stream and must never transfer focus to the pane under it.
@@ -174,7 +174,7 @@ fun App() {
                 }) {
                     Scaffold(
                         modifier = Modifier.fillMaxSize(),
-                        containerColor = Color(0xFF080808),
+                        containerColor = AppBackground,
                         bottomBar = {
                             MainBottomNavigation(
                                 navController = navController,
@@ -226,6 +226,7 @@ fun App() {
         } else {
             Scaffold(
                 modifier = Modifier.fillMaxSize(),
+                containerColor = AppBackground,
                 bottomBar = {
                     MainBottomNavigation(
                         navController = navController,

@@ -319,6 +319,7 @@ object SongPlayer {
                     preloads.forEach { it.cancel() }
                     introWriters.forEach { it.cancel() }
                     preloads.joinAll()
+                    currentFill?.cancelAndJoin()
                     streamResolutions.cancelAllAndJoin()
                     // Downloads may share a raw search: their old results cannot refill the new cache generation.
                     clearCaches(app)
@@ -986,6 +987,7 @@ object SongPlayer {
         val appContext = context.applicationContext
         appCtx = appContext
         purgeLegacyMatchCachesOnce(appContext)
+        cancelCurrentFill()
         foregroundPlaybackJob?.cancel()
         currentRequest = song
         // Release the outgoing podcast's decoder before any new source lookup.
@@ -1283,6 +1285,7 @@ object SongPlayer {
         if(!com.music.spotui.data.preferences.isPreloadEnabled(context) ||
             com.music.spotui.data.preferences.isPreloadWifiOnly(context) &&
             (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered) {
+            cancelCurrentFill()
             prefetchTargets=emptySet();prefetchJobs.values.forEach {it.cancel()};preloadStates.value=emptyMap();return
         }
         val queue=boundState?.queue?.value.orEmpty()
@@ -1383,6 +1386,80 @@ object SongPlayer {
     }
 
     /** Don't start heavy preloading while the current song is still buffering its first bytes. */
+    @Volatile private var currentFill: Job? = null
+    @Volatile private var cachedMusicKey: String? = null
+
+    private fun cancelCurrentFill() {
+        currentFill?.cancel()
+        cachedMusicKey = null
+    }
+
+    private fun remoteMusicKey(p: ExoPlayer): String? {
+        val media = p.currentMediaItem?.localConfiguration ?: return null
+        if (media.uri.scheme != "https" && media.uri.scheme != "http") return null
+        if (com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(currentRequest)) return null
+        return media.customCacheKey
+    }
+
+    private fun musicLength(cache: androidx.media3.datasource.cache.Cache, key: String, uri: android.net.Uri): Long =
+        androidx.media3.datasource.cache.ContentMetadata.getContentLength(cache.getContentMetadata(key))
+            .takeIf { it > 0 } ?: uri.getQueryParameter("clen")?.toLongOrNull() ?: -1L
+
+    // ExoPlayer already writes into this cache from the first read. Let it own
+    // that transfer, then complete gaps (e.g. after a seek) without a second lookup.
+    private fun fillCurrentMusic(p: ExoPlayer) {
+        val ctx = appCtx ?: return
+        val key = remoteMusicKey(p) ?: return
+        val uri = p.currentMediaItem?.localConfiguration?.uri ?: return
+        if (clearingPlaybackCache || !com.music.spotui.data.preferences.isPreloadEnabled(ctx)) return
+        if (com.music.spotui.data.preferences.isPreloadWifiOnly(ctx) &&
+            (ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered) return
+        cancelCurrentFill()
+        currentFill = scope.launch {
+            try {
+                val cache = mediaCache(ctx)
+                withTimeoutOrNull(60_000L) {
+                    while (isActive) {
+                        val canFill = withContext(Dispatchers.Main) {
+                            if (p !== player || p.currentMediaItem?.localConfiguration?.uri != uri ||
+                                !p.playWhenReady || clearingPlaybackCache) throw CancellationException()
+                            !p.isLoading && (p.bufferedPosition - p.currentPosition >= 15_000L ||
+                                p.duration > 0 && p.bufferedPosition >= p.duration)
+                        }
+                        val size = musicLength(cache, key, uri)
+                        if (size > 0 && cache.isCached(key, 0, size)) break
+                        if (!canFill) {
+                            delay(300)
+                            continue
+                        }
+                        if (size !in 1L..com.music.spotui.audio.QueuePreloadPolicy.MAX_TRACK_BYTES) return@withTimeoutOrNull
+                        val source = cacheDataSourceFactory(ctx)
+                            .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_BLOCK_ON_CACHE)
+                            .createDataSource()
+                        val spec = androidx.media3.datasource.DataSpec.Builder()
+                            .setUri(uri).setKey(key).setLength(size).build()
+                        val writer = androidx.media3.datasource.cache.CacheWriter(source, spec, null, null)
+                        try {
+                            kotlinx.coroutines.runInterruptible { writer.cache() }
+                        } finally {
+                            writer.cancel()
+                            runCatching { source.close() }
+                        }
+                        if (!cache.isCached(key, 0, size)) return@withTimeoutOrNull
+                        break
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (p === player && remoteMusicKey(p) == key) cachedMusicKey = key
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.d(TAG, "Current music cache fill unavailable", failure)
+            }
+        }
+    }
+
     private suspend fun awaitCurrentPlaybackReady(timeoutMs: Long = 60_000L, headroomMs: Long = 15_000L): Boolean =
         withTimeoutOrNull(timeoutMs) {
             while (true) {
@@ -1395,8 +1472,14 @@ object SongPlayer {
                         state != androidx.media3.common.Player.STATE_IDLE && state != androidx.media3.common.Player.STATE_ENDED
                     com.music.spotui.audio.PlaybackLoadingPolicy.canPreload(
                         playbackResolving, hasActiveMedia, state == androidx.media3.common.Player.STATE_READY
-                    ) && (!hasActiveMedia || p==null || p.bufferedPosition-p.currentPosition>=headroomMs ||
-                        p.duration>0 && p.bufferedPosition >= p.duration - 500L)
+                    ) && (!hasActiveMedia || p == null || run {
+                        val key = remoteMusicKey(p)
+                        com.music.spotui.audio.QueuePreloadPolicy.canStartQueue(
+                            key != null, p.duration, p.currentPosition, p.bufferedPosition, headroomMs,
+                            cached = key != null && cachedMusicKey == key,
+                            filling = currentFill?.isActive == true
+                        )
+                    })
                 }
                 if (ready) return@withTimeoutOrNull true
                 delay(200L)
@@ -4092,7 +4175,10 @@ object SongPlayer {
                 if(playbackState==androidx.media3.common.Player.STATE_READY)publishKnownTimeline()
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if(isPlaying)publishKnownTimeline()
+                if (isPlaying) {
+                    publishKnownTimeline()
+                    if (p === player && loadedQuery == currentRequest) fillCurrentMusic(p)
+                }
                 val generation = playbackGeneration.get()
                 if (isPlaying && p === player && loadedQuery == currentRequest &&
                     startupTapAtMs > 0L && measuredStartupGeneration != generation) {
@@ -4470,6 +4556,7 @@ object SongPlayer {
             return
         }
         recordAudibleState(false)
+        cancelCurrentFill()
         foregroundPlaybackJob?.cancel()
         foregroundPlaybackJob = null
         autofillJob?.cancel()
@@ -4688,6 +4775,7 @@ object SongPlayer {
     }
 
     fun release() {
+        cancelCurrentFill()
         if (Looper.myLooper() != Looper.getMainLooper()) {
             onPlayerThread { release() }
             return
@@ -4821,14 +4909,30 @@ object SongPlayer {
             val buffered = player?.takeIf { currentRequest.isNotBlank() && loadedQuery == currentRequest }
                 ?.let { (it.bufferedPosition - it.currentPosition).coerceAtLeast(0L) } ?: 0L
             Triple(q.drop(index.coerceAtLeast(0)).take(6),
-                buffered,index)
+                buffered, player?.takeIf { loadedQuery == currentRequest && remoteMusicKey(it) != null }
+                    ?.currentMediaItem?.localConfiguration)
         }
         return buildString {
             appendLine("$currentSource · $currentQuality")
             appendLine("Buffered: ${snapshot.second/1000}s · active preloads: ${prefetchInFlight.size}")
             if (lastAudioError.isNotEmpty()) appendLine(lastAudioError)
             if (lastAudioIncident.isNotEmpty()) appendLine(lastAudioIncident)
+            val active = snapshot.third
+            val activeKey = active?.customCacheKey
+            if (active != null && activeKey != null) {
+                val cache = mediaCache(context)
+                val size = musicLength(cache, activeKey, active.uri)
+                val bytes = cache.getCachedBytes(activeKey, 0, if (size > 0) size else Long.MAX_VALUE)
+                val total = if (size > 0) (size / 1024).toString() else "?"
+                val state = when {
+                    size > 0 && bytes >= size -> "completa"
+                    currentFill?.isActive == true -> "cargando"
+                    else -> "parcial"
+                }
+                appendLine("Canción actual en disco: " + bytes / 1024 + " / " + total + " KB · " + state)
+            }
             snapshot.first.forEach {song->
+                if (activeKey != null && song.url == currentRequest) return@forEach
                 val status=preloadStates.value[song.url]
                 val bytes=streamCache[song.url]?.let {url->
                     val key=com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(trackIdRegistry[song.url],url)
@@ -5505,6 +5609,8 @@ object SongPlayer {
             playbackResolving = false
             currentRequest = nextSong.url
             loadedQuery = nextSong.url
+            cancelCurrentFill()
+            if (incoming.isPlaying) fillCurrentMusic(incoming)
             val localDownload = appCtx?.let { ctx ->
                 com.music.spotui.data.preferences.downloadedPathForQuery(ctx, nextSong.url, nextSong.id, nextSong.spotifyTrackId)
             }?.takeIf { path -> incoming.currentMediaItem?.localConfiguration?.uri == android.net.Uri.fromFile(java.io.File(path)) }
