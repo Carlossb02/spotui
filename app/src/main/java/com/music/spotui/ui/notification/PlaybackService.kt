@@ -292,6 +292,11 @@ class PlaybackService : MediaLibraryService() {
             } else if (bufferingSince != 0L) {
                 val elapsed = now - bufferingSince
                 bufferingSince = 0L
+                if (elapsed >= 800L && playbackState == Player.STATE_READY && SongPlayer.getCurrentPosition() > 0) {
+                    SongPlayer.recordAudioIncident("Recarga de " + elapsed + " ms en " +
+                        SongPlayer.getCurrentPosition() / 1000 + " s, reserva " +
+                        (SongPlayer.exoPlayer?.totalBufferedDuration ?: 0L) / 1000 + " s")
+                }
                 if (elapsed >= 800L) PlaybackLifecycleDiagnostics.record(applicationContext,
                     "buffering durationMs=$elapsed nextState=$playbackState")
             }
@@ -424,20 +429,46 @@ class PlaybackService : MediaLibraryService() {
                     error.message?.contains("Source error", ignoreCase = true) == true ||
                     error.errorCode in 2000..3999
 
-            val rejectedLink = generateSequence(error.cause) { it.cause }
+            val http = generateSequence(error.cause) { it.cause }
                 .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
-                .any { it.responseCode == 403 || it.responseCode == 404 || it.responseCode == 410 }
-            if (rejectedLink || isIoOrSourceError && retries > 0 && com.music.spotui.sync.ConnectionState.online.value) {
+                .firstOrNull()?.responseCode
+            val rejectedLink = http == 403 || http == 404 || http == 410
+            val isPodcastEpisode = com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(songUrl)
+            val active = SongPlayer.exoPlayer
+            val position = SongPlayer.positionForStreamRecovery(songUrl)
+            val networkAudio = !isPodcastEpisode &&
+                active?.currentMediaItem?.localConfiguration?.uri?.host?.endsWith(".googlevideo.com") == true
+            val sameSource = com.music.spotui.audio.PlaybackLoadingPolicy.retrySameSource(
+                retries, position, networkAudio, http, error.errorCode
+            )
+            val incident = "audio error=${error.errorCodeName} http=$http positionMs=$position bufferedMs=${active?.totalBufferedDuration} retry=$retries sameSource=$sameSource"
+            SongPlayer.recordAudioIncident(incident, failure = true)
+            PlaybackLifecycleDiagnostics.record(applicationContext, incident)
+            if (sameSource && active != null) {
+                // Media3 enters IDLE after delivering onPlayerError. Retry on the next looper turn.
+                val failedUri = active.currentMediaItem?.localConfiguration?.uri
+                errorRetryCounts[songUrl] = retries + 1
+                android.os.Handler(active.applicationLooper).post {
+                    if (SongPlayer.exoPlayer === active && active.currentMediaItem?.localConfiguration?.uri == failedUri &&
+                        active.playbackState == Player.STATE_IDLE && SongPlayer.handlesCurrentPlayerOutcome(songUrl) &&
+                        SongPlayer.wantsCurrentAudio() && com.music.spotui.sync.CloudPlayback.remotePlaying() == null) {
+                        active.seekTo(position)
+                        active.prepare()
+                        active.play()
+                    }
+                }
+                return
+            }
+            if (rejectedLink || !networkAudio && isIoOrSourceError && retries > 0 && com.music.spotui.sync.ConnectionState.online.value) {
                 SongPlayer.onPlaybackLinkFailed(songUrl, applicationContext)
             }
-            val isPodcastEpisode = com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(songUrl)
             if (retries < 2 && isIoOrSourceError && songUrl.isNotBlank()) {
                 errorRetryCounts[songUrl] = retries + 1
                 android.util.Log.w("PlaybackService", "Transient loading error for $songUrl (attempt ${retries + 1}), retrying playback instead of skipping...")
                 // Preserve an arbitrary seek, even if the failed source never reached READY.
-                val seekPosition = SongPlayer.positionForStreamRecovery(songUrl)
+                val seekPosition = position
                 if (seekPosition > 0L) SongPlayer.setRestorePoint(songUrl, seekPosition)
-                SongPlayer.invalidateResolvedStream(songUrl)
+                SongPlayer.invalidateResolvedStream(songUrl, preserveMedia = networkAudio && error.errorCode !in 3000..3999)
                 val mediaId = selected?.id?.let { "song/$it" }
                     ?: currentSongState.songId.value.takeIf { it != 0 }?.let { "song/$it" }
                 SongPlayer.playSong(songUrl, applicationContext, mediaId, isRecovery = true)

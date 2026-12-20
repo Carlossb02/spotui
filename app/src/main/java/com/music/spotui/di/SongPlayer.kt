@@ -1348,7 +1348,7 @@ object SongPlayer {
                     // Source resolution can consume the same scarce YouTube connections
                     // as the first audio bytes. Do not even start it until the
                     // foreground track is genuinely READY (not merely queued).
-                    if (!awaitCurrentPlaybackReady(headroomMs = 0)) return@prepare null
+                    if (!awaitCurrentPlaybackReady(headroomMs = 8_000)) return@prepare null
                     acquireWakeLock(appContext, "spotui:prefetch", 30_000L)
                     try {
                         withTimeoutOrNull(45_000L) {
@@ -1360,13 +1360,13 @@ object SongPlayer {
                         releaseWakeLock("spotui:prefetch")
                     }
                 }, onResolved = { resolved.complete(Unit) }, beforeCompleteCache = {
-                    song != currentRequest && (!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 35_000)
+                    song != currentRequest && (!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 90_000)
                 }, completeCache = { url ->
                     if (song != currentRequest && (!listed || song in prefetchTargets)) {
                         cacheIntro(url, appContext, song, position = 0L)
                     }
                 }, cache = { url ->
-                    if ((!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 15_000)) {
+                    if ((!listed || song in prefetchTargets) && awaitCurrentPlaybackReady(headroomMs = 25_000)) {
                         cacheIntro(url, appContext, song, byteLimit = 512 * 1024L)
                     }
                 })
@@ -1395,7 +1395,7 @@ object SongPlayer {
                         state != androidx.media3.common.Player.STATE_IDLE && state != androidx.media3.common.Player.STATE_ENDED
                     com.music.spotui.audio.PlaybackLoadingPolicy.canPreload(
                         playbackResolving, hasActiveMedia, state == androidx.media3.common.Player.STATE_READY
-                    ) && (p==null || p.bufferedPosition-p.currentPosition>=headroomMs ||
+                    ) && (!hasActiveMedia || p==null || p.bufferedPosition-p.currentPosition>=headroomMs ||
                         p.duration>0 && p.bufferedPosition >= p.duration - 500L)
                 }
                 if (ready) return@withTimeoutOrNull true
@@ -4061,7 +4061,7 @@ object SongPlayer {
                 90_000,
                 600_000,
                 650, // Keep a small reserve against jitter on the first network read.
-                5_000
+                2_500 // Resume promptly after a network interruption.
             )
             .build()
 
@@ -4086,6 +4086,9 @@ object SongPlayer {
             }
             override fun onTimelineChanged(timeline:androidx.media3.common.Timeline,reason:Int) {publishKnownTimeline()}
             override fun onPlaybackStateChanged(playbackState:Int) {
+                if (p === player && playbackState == ExoPlayer.STATE_BUFFERING) {
+                    introWriters.forEach { it.cancel() }
+                }
                 if(playbackState==androidx.media3.common.Player.STATE_READY)publishKnownTimeline()
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -4806,6 +4809,12 @@ object SongPlayer {
         }
         boundState?.updateTrackInQueue(song, newTitle, newArtist, newAlbum, newCoverUri)
     }
+    @Volatile private var lastAudioIncident = ""
+    @Volatile private var lastAudioError = ""
+    internal fun recordAudioIncident(event: String, failure: Boolean = false) {
+        val line = "[" + resolutionLogClock.get()!!.format(java.util.Date()) + "] " + event
+        if (failure) lastAudioError = line else lastAudioIncident = line
+    }
     internal suspend fun preloadReport(context:Context):String {
         val snapshot=withContext(Dispatchers.Main) {
             val q=boundState?.queue?.value.orEmpty();val index=boundState?.currentQueueIndex() ?: -1
@@ -4817,6 +4826,8 @@ object SongPlayer {
         return buildString {
             appendLine("$currentSource · $currentQuality")
             appendLine("Buffered: ${snapshot.second/1000}s · active preloads: ${prefetchInFlight.size}")
+            if (lastAudioError.isNotEmpty()) appendLine(lastAudioError)
+            if (lastAudioIncident.isNotEmpty()) appendLine(lastAudioIncident)
             snapshot.first.forEach {song->
                 val status=preloadStates.value[song.url]
                 val bytes=streamCache[song.url]?.let {url->
@@ -4968,6 +4979,11 @@ object SongPlayer {
                     if (webPlaybackActive()) ListeningRecorder.sample(ctx, SpotifyWebPlayer.isPlaying, SpotifyWebPlayer.durationMs)
                     else ListeningRecorder.sample(ctx, !playbackResolving && player?.isPlaying == true, player?.duration ?: 0L)
                     player?.let {
+                        // Recheck during transfers too: the queue can outlive a change of network.
+                        if (it.playWhenReady && introWriters.isNotEmpty() &&
+                            com.music.spotui.audio.PlaybackLoadingPolicy.lowReserve(
+                                it.currentPosition, it.bufferedPosition, it.duration
+                            )) introWriters.forEach { writer -> writer.cancel() }
                         WatchPosition(it.isPlaying, it.playWhenReady, it.duration, it.currentPosition, it.playbackState)
                     }
                 }

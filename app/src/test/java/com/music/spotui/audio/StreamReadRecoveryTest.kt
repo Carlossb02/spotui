@@ -1,0 +1,52 @@
+package com.music.spotui.audio
+
+import java.io.EOFException
+import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import org.junit.Assert.*
+import org.junit.Test
+
+class StreamReadRecoveryTest {
+    @Test fun reconnectsOnlyAtTheFirstUnreadByte() {
+        val read = StreamReadRecovery(1000)
+        read.consumed(300)
+        assertTrue(read.retry(IOException(SocketException("reset")), true))
+        assertEquals(300L, read.received)
+        read.consumed(550)
+        assertTrue(read.truncated)
+        assertTrue(read.retry(EOFException(), true))
+        assertEquals(850L, read.received)
+        read.consumed(150)
+        assertFalse(read.truncated)
+        assertFalse(read.retry(SocketTimeoutException(), true))
+    }
+
+    @Test fun limitsReconnectsAndLeavesUnknownLengthEofAlone() {
+        val read = StreamReadRecovery(-1)
+        assertFalse(read.truncated)
+        assertFalse(read.retry(SocketException(), false))
+        assertFalse(read.retry(IOException("forbidden"), true))
+        repeat(3) { assertTrue(read.retry(SocketTimeoutException(), true)) }
+        assertFalse(read.retry(SocketTimeoutException(), true))
+    }
+
+    @Test fun onlyTransientMidTrackFailuresUseTheSameUrlOnce() {
+        fun retry(code: Int, http: Int? = null, attempt: Int = 0, pos: Long = 1200, remote: Boolean = true) =
+            PlaybackLoadingPolicy.retrySameSource(attempt, pos, remote, http, code)
+        assertTrue(retry(2002))
+        assertTrue(retry(2004, 503))
+        assertFalse(retry(2002, attempt = 1))
+        assertFalse(retry(2001, pos = 0))
+        assertFalse(retry(2002, remote = false))
+        assertFalse(retry(3001))
+        for (status in listOf(403,404,410,416)) assertFalse(retry(2000, status))
+    }
+
+    @Test fun writersYieldBeforeTheCurrentTrackStallsUnlessFullyBuffered() {
+        assertTrue(PlaybackLoadingPolicy.lowReserve(35000, 38000, 190000))
+        assertTrue(PlaybackLoadingPolicy.lowReserve(35000, 38000, -1))
+        assertFalse(PlaybackLoadingPolicy.lowReserve(35000, 38000, 38000))
+        assertFalse(PlaybackLoadingPolicy.lowReserve(35000, 65000, 190000))
+    }
+}

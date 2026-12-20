@@ -7,7 +7,6 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import java.io.EOFException
 import java.io.IOException
-import java.net.ProtocolException
 
 class ResilientPlaybackDataSourceFactory(
     private val upstreamFactory: DataSource.Factory,
@@ -20,8 +19,8 @@ class ResilientPlaybackDataSource(
     private val upstream: DataSource,
 ) : DataSource {
     private var baseDataSpec: DataSpec? = null
-    private var bytesReadFromBase = 0L
-    private var readRetryCount = 0
+    private var recovery = StreamReadRecovery(-1)
+    private var networkAudio = false
 
     override fun addTransferListener(transferListener: TransferListener) {
         upstream.addTransferListener(transferListener)
@@ -29,9 +28,12 @@ class ResilientPlaybackDataSource(
 
     override fun open(dataSpec: DataSpec): Long {
         baseDataSpec = dataSpec
-        bytesReadFromBase = 0L
-        readRetryCount = 0
-        return upstream.open(dataSpec)
+        val length = upstream.open(dataSpec)
+        networkAudio = dataSpec.key?.startsWith("spotui-yt-v3:") == true &&
+            dataSpec.httpMethod == DataSpec.HTTP_METHOD_GET &&
+            dataSpec.uri.host?.endsWith(".googlevideo.com") == true
+        recovery = StreamReadRecovery(if (networkAudio && length >= 0) length else dataSpec.length)
+        return length
     }
 
     override fun read(
@@ -42,12 +44,17 @@ class ResilientPlaybackDataSource(
         while (true) {
             try {
                 val read = upstream.read(buffer, offset, length)
-                if (read > 0) bytesReadFromBase += read
+                if (networkAudio && read == C.RESULT_END_OF_INPUT && recovery.truncated) {
+                    throw EOFException("Unexpected end of audio before declared length")
+                }
+                recovery.consumed(read)
                 return read
             } catch (error: IOException) {
-                if (!error.isRecoverableUnexpectedEnd() || !reopenAfterUnexpectedEnd()) {
-                    throw error
-                }
+                val original = baseDataSpec ?: throw error
+                if (!recovery.retry(error, networkAudio)) throw error
+                runCatching { upstream.close() }
+                if (Thread.currentThread().isInterrupted) throw error
+                upstream.open(original.subrange(recovery.received))
             }
         }
     }
@@ -58,57 +65,7 @@ class ResilientPlaybackDataSource(
 
     override fun close() {
         baseDataSpec = null
-        bytesReadFromBase = 0L
-        readRetryCount = 0
+        networkAudio = false
         upstream.close()
-    }
-
-    private fun reopenAfterUnexpectedEnd(): Boolean {
-        val original = baseDataSpec ?: return false
-        if (readRetryCount >= MAX_READ_RETRIES) return false
-
-        val remainingLength: Long =
-            if (original.length == C.LENGTH_UNSET.toLong()) {
-                C.LENGTH_UNSET.toLong()
-            } else {
-                (original.length - bytesReadFromBase).coerceAtLeast(0L)
-            }
-        if (remainingLength == 0L) return false
-
-        readRetryCount++
-        runCatching { upstream.close() }
-        val retrySpec =
-            original
-                .buildUpon()
-                .setPosition(original.position + bytesReadFromBase)
-                .setLength(remainingLength)
-                .build()
-        upstream.open(retrySpec)
-        return true
-    }
-
-    private fun Throwable.isRecoverableUnexpectedEnd(): Boolean {
-        var current: Throwable? = this
-        while (current != null) {
-            val message = current.message.orEmpty()
-            if (
-                current is ProtocolException &&
-                message.contains("unexpected end of stream", ignoreCase = true)
-            ) {
-                return true
-            }
-            if (
-                current is EOFException &&
-                message.contains("unexpected", ignoreCase = true)
-            ) {
-                return true
-            }
-            current = current.cause
-        }
-        return false
-    }
-
-    private companion object {
-        private const val MAX_READ_RETRIES = 3
     }
 }
