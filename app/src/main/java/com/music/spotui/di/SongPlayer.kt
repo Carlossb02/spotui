@@ -318,7 +318,7 @@ object SongPlayer {
                 withContext(Dispatchers.IO) {
                     val preloads = prefetchJobs.values.toList()
                     preloads.forEach { it.cancel() }
-                    introWriters.forEach { it.cancel() }
+                    queueWriters.forEach { it.cancel() }
                     preloads.joinAll()
                     currentFill?.cancelAndJoin()
                     streamResolutions.cancelAllAndJoin()
@@ -994,7 +994,7 @@ object SongPlayer {
         // Release the outgoing podcast's decoder before any new source lookup.
         com.music.spotui.ui.screens.PodcastVideoSession.stopIfDifferent(
             song.takeIf { it.startsWith("yt_ep:") }?.removePrefix("yt_ep:")?.substringBefore('|'))
-        if (song in activeIntroQueries) prefetchJobs[song]?.cancel()
+        if (song in activeQueueWrites) prefetchJobs[song]?.cancel()
         // Keep the target's in-flight preload so the tap can join it. Stop unrelated
         // speculative work before starting the foreground request.
         prefetchJobs.entries.filter { it.key != song }.forEach { it.value.cancel() }
@@ -1371,16 +1371,12 @@ object SongPlayer {
                 }, retryResolution = { song in prefetchTargets && eligible() && !playbackResolving },
                     onResolved = { resolved.complete(Unit) }, beforeCompleteCache = {
                     eligible() && awaitCurrentPlaybackReady(headroomMs = 90_000)
-                }, completeCache = { url ->
+                }, cache = { url ->
                     if (!eligible()) PreloadWrite.DONE
                     else {
-                        val outcome = cacheIntro(url, appContext, song)
+                        val outcome = cacheQueuedTrack(url, appContext, song)
                         // A visible row can join the queue while its speculative lookup is running.
                         if (song in prefetchTargets) outcome else PreloadWrite.DONE
-                    }
-                }, cache = { url ->
-                    if (eligible() && awaitCurrentPlaybackReady(headroomMs = 25_000) && eligible()) {
-                        cacheIntro(url, appContext, song, byteLimit = 512 * 1024L)
                     }
                 })
             } finally { resolved.complete(Unit) }
@@ -1415,26 +1411,33 @@ object SongPlayer {
         androidx.media3.datasource.cache.ContentMetadata.getContentLength(cache.getContentMetadata(key))
             .takeIf { it > 0 } ?: uri.getQueryParameter("clen")?.toLongOrNull() ?: -1L
 
-    // ExoPlayer already writes into this cache from the first read. Let it own
-    // that transfer, then complete gaps (e.g. after a seek) without a second lookup.
+    private fun musicPreloadAllowed(ctx: Context) =
+        !clearingPlaybackCache && com.music.spotui.data.preferences.isPreloadEnabled(ctx) &&
+            (!com.music.spotui.data.preferences.isPreloadWifiOnly(ctx) ||
+                !(ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered)
+
+    // Start the suffix only once the player has a reserve. Never block its reads.
     private fun fillCurrentMusic(p: ExoPlayer) {
         val ctx = appCtx ?: return
         val key = remoteMusicKey(p) ?: return
         val uri = p.currentMediaItem?.localConfiguration?.uri ?: return
-        if (clearingPlaybackCache || !com.music.spotui.data.preferences.isPreloadEnabled(ctx)) return
-        if (com.music.spotui.data.preferences.isPreloadWifiOnly(ctx) &&
-            (ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered) return
+        if (!musicPreloadAllowed(ctx)) return
+        val split = uri.getQueryParameter("clen")?.toLongOrNull()?.let {
+            com.music.spotui.audio.QueuePreloadPolicy.splitAt(it)
+        }?.takeIf { key.startsWith("spotui-yt-v3:") && uri.host?.endsWith(".googlevideo.com") == true }
         cancelCurrentFill()
         currentFill = scope.launch {
             try {
                 val cache = mediaCache(ctx)
                 withTimeoutOrNull(60_000L) {
+                    var suffixPending = split != null
                     while (isActive) {
                         val canFill = withContext(Dispatchers.Main) {
                             if (p !== player || p.currentMediaItem?.localConfiguration?.uri != uri ||
                                 !p.playWhenReady || clearingPlaybackCache) throw CancellationException()
-                            !p.isLoading && (p.bufferedPosition - p.currentPosition >= 15_000L ||
-                                p.duration > 0 && p.bufferedPosition >= p.duration)
+                            val reserve = p.bufferedPosition - p.currentPosition
+                            if (suffixPending) reserve >= 8_000L || !p.isLoading
+                            else !p.isLoading && (reserve >= 15_000L || p.duration > 0 && p.bufferedPosition >= p.duration)
                         }
                         val size = musicLength(cache, key, uri)
                         if (size > 0 && cache.isCached(key, 0, size)) break
@@ -1443,17 +1446,26 @@ object SongPlayer {
                             continue
                         }
                         if (size !in 1L..com.music.spotui.audio.QueuePreloadPolicy.MAX_TRACK_BYTES) return@withTimeoutOrNull
+                        if (!musicPreloadAllowed(ctx)) return@withTimeoutOrNull
+                        val start = if (suffixPending && split != null && split < size) split else 0L
                         val source = cacheDataSourceFactory(ctx)
+                            .setCacheWriteDataSinkFactory(androidx.media3.datasource.cache.CacheDataSink.Factory()
+                                .setCache(cache).setFragmentSize(512L * 1024))
                             .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_BLOCK_ON_CACHE)
                             .createDataSource()
                         val spec = androidx.media3.datasource.DataSpec.Builder()
-                            .setUri(uri).setKey(key).setLength(size).build()
+                            .setUri(uri).setKey(key).setPosition(start).setLength(size - start)
+                            .setFlags(androidx.media3.datasource.DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION).build()
                         val writer = androidx.media3.datasource.cache.CacheWriter(source, spec, null, null)
                         try {
                             kotlinx.coroutines.runInterruptible { writer.cache() }
                         } finally {
                             writer.cancel()
                             runCatching { source.close() }
+                        }
+                        if (suffixPending) {
+                            suffixPending = false
+                            continue
                         }
                         if (!cache.isCached(key, 0, size)) return@withTimeoutOrNull
                         break
@@ -1578,7 +1590,10 @@ object SongPlayer {
                 .build()
         }
 
-        val resilientFactory = com.music.spotui.audio.ResilientPlaybackDataSourceFactory(resolvingFactory)
+        val resilientFactory = com.music.spotui.audio.ResilientPlaybackDataSourceFactory(resolvingFactory) {
+            !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(currentRequest) &&
+                musicPreloadAllowed(context)
+        }
 
         return com.music.spotui.audio.LiveFlacBitrateDataSourceFactory(
             upstreamFactory = resilientFactory,
@@ -1602,12 +1617,10 @@ object SongPlayer {
         )
     }
 
-    private val introWriters = java.util.concurrent.ConcurrentHashMap.newKeySet<androidx.media3.datasource.cache.CacheWriter>()
-    private val activeIntroQueries = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val queueWriters = java.util.concurrent.ConcurrentHashMap.newKeySet<androidx.media3.datasource.cache.CacheWriter>()
+    private val activeQueueWrites = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    private class PrefixRequested : java.io.InterruptedIOException()
-
-    private suspend fun cacheIntro(url: String, appContext: Context, song: String, byteLimit: Long? = null): PreloadWrite {
+    private suspend fun cacheQueuedTrack(url: String, appContext: Context, song: String): PreloadWrite {
         if (!url.startsWith("http")) {
             val bytes=runCatching {java.io.File(android.net.Uri.parse(url).path.orEmpty()).length()}.getOrDefault(0)
             preloadStates.update { it + (song to PreloadStatus(bytes, bytes, "Downloaded", bytes)) }
@@ -1630,7 +1643,7 @@ object SongPlayer {
             val spec = androidx.media3.datasource.DataSpec.Builder()
                 .setUri(uri)
                 .setKey(stableKey)
-                .setLength(byteLimit?.coerceAtMost(target) ?: target)
+                .setLength(target)
                 .setFlags(androidx.media3.datasource.DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
                 .build()
             var publishedAt=0L
@@ -1645,13 +1658,12 @@ object SongPlayer {
                 if(now-publishedAt>500){publishedAt=now
                     if (boundState?.isBuffering?.value == true)
                         throw java.io.InterruptedIOException("Yield to playback")
-                    if (byteLimit == null && preloadPipeline.prefixWaiting) throw PrefixRequested()
                     // CacheWriter includes the open span before SimpleCache commits it.
                     publish(maxOf(written, cache.getCachedBytes(stableKey, 0, target)), "Loading")
                 }
             }
-            introWriters.add(writer)
-            activeIntroQueries.add(query)
+            queueWriters.add(writer)
+            activeQueueWrites.add(query)
             try {
                 if (clearingPlaybackCache) return PreloadWrite.DONE
                 kotlinx.coroutines.runInterruptible(Dispatchers.IO) { writer.cache() }
@@ -1662,8 +1674,8 @@ object SongPlayer {
                 if (complete) PreloadWrite.DONE else PreloadWrite.RETRY
             } finally {
                 writer.cancel()
-                introWriters.remove(writer)
-                activeIntroQueries.remove(query)
+                queueWriters.remove(writer)
+                activeQueueWrites.remove(query)
                 runCatching { ds.close() }
                 if (query in prefetchTargets && preloadStates.value[query]?.state == "Loading") {
                     publish(cache.getCachedBytes(stableKey, 0, target), "Partial")
@@ -1671,8 +1683,6 @@ object SongPlayer {
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: PrefixRequested) {
-            PreloadWrite.YIELDED
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             val query = song
@@ -4213,7 +4223,7 @@ object SongPlayer {
             override fun onTimelineChanged(timeline:androidx.media3.common.Timeline,reason:Int) {publishKnownTimeline()}
             override fun onPlaybackStateChanged(playbackState:Int) {
                 if (p === player && playbackState == ExoPlayer.STATE_BUFFERING) {
-                    introWriters.forEach { it.cancel() }
+                    queueWriters.forEach { it.cancel() }
                 }
                 if(playbackState==androidx.media3.common.Player.STATE_READY)publishKnownTimeline()
             }
@@ -5140,10 +5150,10 @@ object SongPlayer {
                     else ListeningRecorder.sample(ctx, !playbackResolving && player?.isPlaying == true, player?.duration ?: 0L)
                     player?.let {
                         // Recheck during transfers too: the queue can outlive a change of network.
-                        if (it.playWhenReady && introWriters.isNotEmpty() &&
+                        if (it.playWhenReady && queueWriters.isNotEmpty() &&
                             com.music.spotui.audio.PlaybackLoadingPolicy.lowReserve(
                                 it.currentPosition, it.bufferedPosition, it.duration
-                            )) introWriters.forEach { writer -> writer.cancel() }
+                            )) queueWriters.forEach { writer -> writer.cancel() }
                         WatchPosition(it.isPlaying, it.playWhenReady, it.duration, it.currentPosition, it.playbackState)
                     }
                 }
