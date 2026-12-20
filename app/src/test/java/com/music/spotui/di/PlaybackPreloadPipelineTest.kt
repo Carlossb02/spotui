@@ -6,6 +6,69 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
+    @Test fun reversedSchedulingAndReadyMiddleSlotCannotBypassFirst() = runBlocking {
+        val pipeline = PlaybackPreloadPipeline()
+        val turns = List(3) { PreloadTurn() }
+        val events = mutableListOf<String>()
+        val gate = CompletableDeferred<Unit>()
+        val lastResolved = CompletableDeferred<Unit>()
+        withTimeout(2000) {
+            turns[1].finish() // already on disk
+            val jobs = listOf(2, 0).map { i ->
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    pipeline.prepare(resolve = {
+                        events += "resolve" + i
+                        if (i == 2) lastResolved.complete(Unit)
+                        i
+                    }, turn = turns[i], earlier = turns.take(i),
+                        beforeCompleteCache = { if (i == 0) gate.await(); true }) {
+                        events += "write" + it
+                        PreloadWrite.DONE
+                    }
+                }
+            }
+            lastResolved.await()
+            assertEquals(listOf("resolve0", "resolve2"), events)
+            gate.complete(Unit)
+            jobs.joinAll()
+        }
+        assertEquals(listOf("resolve0", "resolve2", "write0", "write2"), events)
+    }
+
+    @Test fun shortFailureKeepsPriorityButRepeatedFailureLetsNextTrackProceed() = runBlocking {
+        val pipeline = PlaybackPreloadPipeline()
+        val first = PreloadTurn()
+        val events = mutableListOf<Int>()
+        withTimeout(3000) {
+            val a = launch {
+                pipeline.prepare(resolve = { 1 }, turn = first) {
+                    events += it
+                    if (events.count { n -> n == 1 } < 3) PreloadWrite.RETRY else PreloadWrite.DONE
+                }
+            }
+            pipeline.prepare(resolve = { 2 }, earlier = listOf(first)) {
+                events += it
+                PreloadWrite.DONE
+            }
+            a.join()
+        }
+        assertEquals(listOf(1, 1, 2, 1), events)
+    }
+
+    @Test fun cancelledPredecessorCannotStrandNextTrack() = runBlocking {
+        val pipeline = PlaybackPreloadPipeline()
+        val first = PreloadTurn()
+        val a = launch(start = CoroutineStart.UNDISPATCHED) {
+            pipeline.prepare(resolve = { 1 }, turn = first) { awaitCancellation() }
+        }
+        val next = async(start = CoroutineStart.UNDISPATCHED) {
+            pipeline.prepare(resolve = { 2 }, earlier = listOf(first)) { PreloadWrite.DONE }
+        }
+        assertFalse(next.isCompleted)
+        a.cancelAndJoin()
+        withTimeout(1000) { next.await() }
+    }
+
     @Test fun middleTrackKeepsWriterWhenThirdResolves() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
         val progress = mutableListOf<Int>()

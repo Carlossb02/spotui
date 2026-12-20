@@ -570,13 +570,9 @@ fun PlayerScreen(
             }
     }
 
-    // Warm the stream cache for the adjacent tracks so next/previous start instantly.
+    // The queue coordinator owns the order, including manually inserted tracks.
     LaunchedEffect(songId, queueSongs) {
-        val idx = queueSongs.indexOfFirst { it.id == songId }
-        if (idx >= 0) {
-            queueSongs.getOrNull(idx + 1)?.let { SongPlayer.prefetch(it.url, context) }
-            queueSongs.getOrNull(idx - 1)?.let { SongPlayer.prefetch(it.url, context) }
-        }
+        SongPlayer.refreshQueuePreload(context)
     }
 
     // Load the current track's Spotify Canvas (full-screen looping video background).
