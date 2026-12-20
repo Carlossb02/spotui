@@ -6,6 +6,60 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
+    @Test fun interruptedMiddleTrackResumesAfterLaterPrefixWithoutResolvingAgain() = runBlocking {
+        val pipeline = PlaybackPreloadPipeline()
+        val events = mutableListOf<String>()
+        val middleStarted = CompletableDeferred<Unit>()
+        val laterWaiting = CompletableDeferred<Unit>()
+        var attempts = 0
+        withTimeout(1_000) {
+            val middle = launch {
+                pipeline.prepare(resolve = { events += "resolve"; "middle" }, completeCache = {
+                    if (++attempts == 1) {
+                        middleStarted.complete(Unit)
+                        laterWaiting.await()
+                        assertTrue(pipeline.prefixWaiting)
+                        PreloadWrite.YIELDED
+                    } else {
+                        events += "completed"
+                        PreloadWrite.DONE
+                    }
+                }, cache = { events += "prefix" })
+            }
+            middleStarted.await()
+            pipeline.prepare(resolve = { "later" }, onResolved = { laterWaiting.complete(Unit) }) {
+                events += it
+            }
+            middle.join()
+        }
+        assertEquals(listOf("resolve", "prefix", "later", "completed"), events)
+    }
+
+    @Test fun retriesStopOnSuccessOrRemovalAndAreBounded() = runBlocking {
+        suspend fun attempts(limit: Int, removed: Boolean): Int {
+            var count = 0
+            PlaybackPreloadPipeline().prepare(resolve = { "url" },
+                beforeCompleteCache = { !removed || count == 0 },
+                completeCache = { if (++count == limit) PreloadWrite.DONE else PreloadWrite.RETRY },
+                cache = {})
+            return count
+        }
+        assertEquals(2, attempts(2, false))
+        assertEquals(1, attempts(2, true))
+        assertEquals(3, attempts(10, false))
+    }
+
+    @Test fun transientResolutionMissReleasesNextTrackAndRetriesOnce() = runBlocking {
+        var attempts = 0
+        var notifications = 0
+        var cached = false
+        PlaybackPreloadPipeline().prepare(resolve = { if (++attempts == 1) null else "audio" },
+            retryResolution = { true }, onResolved = { notifications++ }, cache = { cached = true })
+        assertTrue(cached)
+        assertEquals(2, attempts)
+        assertEquals(1, notifications)
+    }
+
     @Test fun cancellingPrefixesReleasesPriority() = runBlocking {
         val pipeline = PlaybackPreloadPipeline()
         val first = launch(start = CoroutineStart.UNDISPATCHED) {

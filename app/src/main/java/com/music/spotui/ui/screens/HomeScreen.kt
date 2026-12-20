@@ -167,6 +167,7 @@ fun HomeScreen(navController: NavController, initialFilter: String? = null){
     }
     androidx.compose.runtime.CompositionLocalProvider(LocalHomeFilterScroll provides headerScroll, LocalWrappedSeason provides season) {
     Surface(
+        color = AppBackground,
         modifier = Modifier
             .fillMaxSize()
             .background(Color(AppBackground.toArgb()))
