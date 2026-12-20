@@ -1269,7 +1269,8 @@ object SongPlayer {
 
     private val prefetchJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val preloadPipeline = PlaybackPreloadPipeline()
-    private val prefetchInFlight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Unit>>()
+    private val prefetchInFlight = java.util.concurrent.ConcurrentHashMap<String, PreloadTurn>()
+    private val preloadLock = Any()
     @Volatile private var prefetchTargets: Set<String> = emptySet()
     // One additional visible-row request while the queue is active. It uses
     // the same matcher, resolution semaphore, readiness and network policy.
@@ -1313,24 +1314,22 @@ object SongPlayer {
         registerMetadata(songs.map { it.url to TrackMatchMetadata(it.title, it.singer, it.album) })
     }
 
-    fun prefetch(song: String, context: Context) {
-        prefetchInternal(song, context, listed = false)
-    }
-
+    // Called under preloadLock. Jobs wait for one another only on the IO dispatcher.
     private fun prefetchInternal(
-        song: String, context: Context, listed: Boolean, previousResolution: kotlinx.coroutines.Deferred<Unit>? = null,
-    ): kotlinx.coroutines.Deferred<Unit>? {
+        song: String, context: Context, listed: Boolean, earlier: List<PreloadTurn> = emptyList(),
+    ): PreloadTurn? {
         if (song.isBlank() || clearingPlaybackCache) return null
         val appContext = context.applicationContext
         if (webPlaybackActive()) return null
         if (!com.music.spotui.data.preferences.isPreloadEnabled(appContext)) return null
         if(com.music.spotui.data.preferences.isPreloadWifiOnly(appContext) &&
             (appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered)return null
-        val resolved = kotlinx.coroutines.CompletableDeferred<Unit>()
-        prefetchInFlight.putIfAbsent(song, resolved)?.let { return it }
+        val existing = prefetchJobs[song]
+        if (existing?.isActive == true) prefetchInFlight[song]?.let { return it }
+        val turn = PreloadTurn()
+        prefetchInFlight[song] = turn
         val work = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                previousResolution?.await()
                 // Recheck actual disk coverage after eviction, not just the last progress event.
                 val ready = preloadStates.value[song]
                 val cachedUrl = streamCache[song]
@@ -1360,7 +1359,7 @@ object SongPlayer {
                     if (!awaitCurrentPlaybackReady(headroomMs = 8_000)) return@prepare null
                     acquireWakeLock(appContext, "spotui:prefetch", 30_000L)
                     try {
-                        withTimeoutOrNull(45_000L) {
+                        withTimeoutOrNull(12_000L) {
                             try { resolveStreamUrl(song, appContext, forPlayback = false) }
                             catch (cancelled: CancellationException) { throw cancelled }
                             catch (failure: Exception) { Log.d(TAG, "Preload resolution failed", failure); null }
@@ -1369,7 +1368,7 @@ object SongPlayer {
                         releaseWakeLock("spotui:prefetch")
                     }
                 }, retryResolution = { song in prefetchTargets && eligible() && !playbackResolving },
-                    onResolved = { resolved.complete(Unit) }, beforeCompleteCache = {
+                    turn = turn, earlier = earlier, beforeCompleteCache = {
                     eligible() && awaitCurrentPlaybackReady(headroomMs = 90_000)
                 }, cache = { url ->
                     if (!eligible()) PreloadWrite.DONE
@@ -1379,16 +1378,16 @@ object SongPlayer {
                         if (song in prefetchTargets) outcome else PreloadWrite.DONE
                     }
                 })
-            } finally { resolved.complete(Unit) }
+            } finally { turn.finish() }
         }
         prefetchJobs[song] = work
         work.invokeOnCompletion {
-            resolved.complete(Unit)
-            prefetchInFlight.remove(song, resolved)
+            turn.finish()
+            prefetchInFlight.remove(song, turn)
             prefetchJobs.remove(song, work)
         }
         work.start()
-        return resolved
+        return turn
     }
 
     /** Don't start heavy preloading while the current song is still buffering its first bytes. */
@@ -1510,20 +1509,28 @@ object SongPlayer {
             false
         } ?: false
 
-    fun prefetchList(songs: List<String>, context: Context, count: Int = 5) {
+    private fun prefetchList(songs: List<String>, context: Context, count: Int = 5) = synchronized(preloadLock) {
         val targetSongs = songs.asSequence().filter {it.isNotBlank() && it!=currentRequest}.distinct()
             .take(com.music.spotui.data.preferences.getPreloadSongCount(context).coerceAtMost(count)).toList()
-        val oldTargets = prefetchTargets
+        val oldOrder = prefetchTargets.toList()
+        val unchanged = oldOrder.zip(targetSongs).takeWhile { (a, b) -> a == b }.size
+        // Only the unchanged prefix can keep its old dependencies. In particular,
+        // moving C before B must not leave C waiting on B or reuse a speculative job.
+        if (oldOrder != targetSongs) {
+            val keep = targetSongs.take(unchanged)
+            prefetchJobs.forEach { (query, job) ->
+                if (query !in keep && query != currentRequest) job.cancel()
+            }
+        }
         prefetchTargets = targetSongs.toSet()
         preloadStates.update { previous ->
             prefetchTargets.associateWith { previous[it] ?: PreloadStatus() }
         }
-        (oldTargets - prefetchTargets).filter { it != currentRequest }.forEach { prefetchJobs[it]?.cancel() }
         if (targetSongs.isNotEmpty()) {
             Log.d(TAG, "Preloading next ${targetSongs.size} songs in queue: $targetSongs")
-            var previous: kotlinx.coroutines.Deferred<Unit>? = null
+            val turns = mutableListOf<PreloadTurn>()
             targetSongs.forEach { songUrl ->
-                previous = prefetchInternal(songUrl, context, listed = true, previousResolution = previous) ?: previous
+                prefetchInternal(songUrl, context, listed = true, earlier = turns.toList())?.let(turns::add)
             }
         }
     }
@@ -1538,7 +1545,12 @@ object SongPlayer {
             releaseVisiblePreload()
             visiblePreloadTarget = nextVisible
         }
-        nextVisible?.let { prefetchInternal(it, context, listed = false) }
+        synchronized(preloadLock) {
+            if (nextVisible != null && nextVisible !in prefetchTargets &&
+                prefetchTargets.none { prefetchJobs[it]?.isActive == true }) {
+                prefetchInternal(nextVisible, context, listed = false)
+            }
+        }
     }
 
     fun releaseVisiblePreload() {
@@ -1560,10 +1572,12 @@ object SongPlayer {
             ).also { mediaCache = it }
         }
 
-    private fun cacheDataSourceFactory(context: Context): androidx.media3.datasource.cache.CacheDataSource.Factory {
+    private fun cacheDataSourceFactory(context: Context, queued: Boolean = false): androidx.media3.datasource.cache.CacheDataSource.Factory {
         val http = androidx.media3.datasource.DefaultHttpDataSource.Factory()
             .setUserAgent(com.metrolist.music.utils.YTPlayerUtils.PLAYBACK_USER_AGENT)
             .setAllowCrossProtocolRedirects(true)
+        // Bound stalls, not total download time. A healthy slow transfer keeps its turn.
+        if (queued) http.setConnectTimeoutMs(5_000).setReadTimeoutMs(5_000)
         val upstream = androidx.media3.datasource.DefaultDataSource.Factory(context, http)
         return androidx.media3.datasource.cache.CacheDataSource.Factory()
             .setCache(mediaCache(context))
@@ -1628,7 +1642,7 @@ object SongPlayer {
         }
         if (!com.music.spotui.data.preferences.isPreloadEnabled(appContext)) return PreloadWrite.DONE
         return try {
-            val ds = cacheDataSourceFactory(appContext).setFlags(
+            val ds = cacheDataSourceFactory(appContext, queued = true).setFlags(
                 androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR or
                     androidx.media3.datasource.cache.CacheDataSource.FLAG_BLOCK_ON_CACHE).createDataSource()
             val query = song.ifBlank { currentRequest }
@@ -5288,7 +5302,7 @@ object SongPlayer {
                         lastEndPrefetchKey = key
                         // Deduplicated, low-priority prefetch; never mutates the active track's
                         // source, loading status or normalization metadata.
-                        prefetch(nextSong.url, ctx)
+                        refreshQueuePreload(ctx)
                     }
                 }
 
