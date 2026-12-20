@@ -1,5 +1,7 @@
 package com.music.spotui
 
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+
 import android.content.ComponentName
 import android.content.pm.PackageManager
 import android.os.Build
@@ -176,6 +178,7 @@ class MainActivity : ComponentActivity() {
     @RequiresApi(Build.VERSION_CODES.S)
     override fun onCreate(savedInstanceState: Bundle?){
 
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         com.music.spotui.data.preferences.SpotidroidLanguage.initialize(this)
 
@@ -224,7 +227,7 @@ class MainActivity : ComponentActivity() {
             SpotidroidTheme {
                 // Keep the original Compose navigation and audio session mounted while
                 // Android displays only the video surface in its PiP window.
-                Box(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().background(com.music.spotui.ui.theme.AppBackground)) {
                     // Keep the NavController, back stack and Compose view-model state mounted
                     // during PiP. Merely hide its drawing; never recreate the whole app.
                     Box(Modifier.fillMaxSize().graphicsLayer {
