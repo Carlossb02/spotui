@@ -2,6 +2,14 @@ package com.music.spotui.audio
 import org.junit.Assert.*
 import org.junit.Test
 class QueuePreloadPolicyTest {
+    @Test fun progressDoesNotRoundPartialAudioUpToComplete() {
+        assertNull(QueuePreloadPolicy.percent(3000, -1))
+        assertEquals(0, QueuePreloadPolicy.percent(-1, 2000))
+        assertEquals(25, QueuePreloadPolicy.percent(500, 2000))
+        assertEquals(99, QueuePreloadPolicy.percent(199999, 200000))
+        assertEquals(100, QueuePreloadPolicy.percent(200001, 200000))
+    }
+
     @Test fun musicWaitsForFullCoverageAtEveryQueueStage() {
         for (reserve in listOf(8_000L, 25_000L, 90_000L)) {
             assertFalse(QueuePreloadPolicy.canStartQueue(true, 200000, 0, 199999, reserve, false, false))

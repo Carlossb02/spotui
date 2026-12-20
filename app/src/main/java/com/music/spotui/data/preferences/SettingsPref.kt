@@ -84,6 +84,28 @@ fun setDownloadQuality(c: Context, q: StreamQuality) {
 fun isLibraryGridView(c: Context): Boolean = prefs(c).getBoolean(KEY_LIBRARY_GRID, false)
 fun setLibraryGridView(c: Context, v: Boolean) = prefs(c).edit().putBoolean(KEY_LIBRARY_GRID, v).apply()
 
+private const val SHOW_PRELOAD = "show_preload_progress"
+fun setShowPreload(context: Context, enabled: Boolean) =
+    prefs(context).edit().putBoolean(SHOW_PRELOAD, enabled).apply()
+
+@androidx.compose.runtime.Composable
+internal fun showPreloadProgress(): Boolean {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val settings = androidx.compose.runtime.remember(context) { prefs(context) }
+    var enabled by androidx.compose.runtime.remember(settings) {
+        androidx.compose.runtime.mutableStateOf(settings.getBoolean(SHOW_PRELOAD, false))
+    }
+    // A tablet can keep the player mounted while the settings pane is open.
+    androidx.compose.runtime.DisposableEffect(settings) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { preferences, key ->
+            if (key == SHOW_PRELOAD || key == null) enabled = preferences.getBoolean(SHOW_PRELOAD, false)
+        }
+        settings.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { settings.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    return enabled
+}
+
 fun isPreloadEnabled(c: Context): Boolean = prefs(c).getBoolean(KEY_PRELOAD, true)
 fun setPreloadEnabled(c: Context, v: Boolean) = prefs(c).edit().putBoolean(KEY_PRELOAD, v).apply()
 fun getPreloadSongCount(c:Context)=prefs(c).getInt("preload_next_count",3).coerceIn(1,5)

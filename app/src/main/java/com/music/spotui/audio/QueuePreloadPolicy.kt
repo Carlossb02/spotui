@@ -14,6 +14,12 @@ internal object QueuePreloadPolicy {
         return bufferedMs - positionMs >= reserveMs || durationMs > 0 && bufferedMs >= durationMs - 500L
     }
 
+    fun percent(loaded: Long, total: Long): Int? = when {
+        total <= 0 -> null
+        loaded >= total -> 100
+        else -> (loaded.coerceAtLeast(0L).toDouble() / total * 100).toInt().coerceAtMost(99)
+    }
+
     fun next(queue:List<String>,current:Int,count:Int):List<String> =
         if(current !in queue.indices)emptyList() else queue.asSequence().drop(current+1).filter(String::isNotBlank)
             .filterNot {it==queue[current]}.distinct().take(count.coerceIn(1,5)).toList()

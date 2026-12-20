@@ -39,6 +39,9 @@ import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
@@ -140,6 +143,7 @@ fun QueueContent(
 ) {
     val playerViewModel: PlayerViewModel = hiltViewModel()
     val context = LocalContext.current
+    val showPreload = com.music.spotui.data.preferences.showPreloadProgress()
     val queue by playerViewModel.queue
     val currentId = playerViewModel.currentSongId.value
     val curIdx = playerViewModel.currentSongIndex.value.takeIf { queue.getOrNull(it)?.id == currentId }
@@ -368,6 +372,7 @@ fun QueueContent(
                             QueueRow(
                                 song = song,
                                 highlight = false,
+                                showPreload = showPreload,
                                 onLongClick = { menuSong = song },
                                 onClick = {
                                     val idx = curIdx + 1 + entry.originalIndex
@@ -421,6 +426,7 @@ private fun QueueRow(
     onLongClick: () -> Unit = {},
     dragHandle: Modifier? = null,
     dropTarget: Boolean = false,
+    showPreload: Boolean = false,
 ) {
     val context = LocalContext.current
     Row(
@@ -463,6 +469,7 @@ private fun QueueRow(
                 )
             }
         }
+        if (showPreload) QueuePreloadIndicator(song.url)
         if (!highlight && dragHandle != null) {
             Icon(
                 imageVector = Icons.Default.Menu,
@@ -472,6 +479,29 @@ private fun QueueRow(
                     .size(28.dp)
                     .then(dragHandle)
             )
+        }
+    }
+}
+
+@Composable
+private fun QueuePreloadIndicator(query: String) {
+    val progress by remember(query) {
+        SongPlayer.preloadStatus.map { it[query] }.distinctUntilChanged()
+    }.collectAsState(initial = SongPlayer.preloadStatus.value[query])
+    val status = progress ?: return
+    val percent = com.music.spotui.audio.QueuePreloadPolicy.percent(status.bytes, status.length)
+    val color = if (status.bytes > 0) Color(0xFF1ED760) else Color(0xFFB3B3B3)
+    val label = when {
+        percent != null -> percent.toString() + "%"
+        status.bytes > 0 -> (status.bytes / 1024).toString() + " KB"
+        else -> "0%"
+    }
+    Column(Modifier.padding(horizontal = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(label, color = color, fontSize = 11.sp, maxLines = 1, fontWeight = FontWeight.Medium)
+        if (percent != null || status.bytes == 0L) {
+            Box(Modifier.width(38.dp).height(3.dp).clip(RoundedCornerShape(2.dp)).background(Color(0xFF454545))) {
+                Box(Modifier.fillMaxWidth((percent ?: 0) / 100f).height(3.dp).background(color))
+            }
         }
     }
 }

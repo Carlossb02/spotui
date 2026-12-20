@@ -592,12 +592,16 @@ fun PlayerScreen(
 
 
 
-    LaunchedEffect(songId, songPlayingState) {
+    val showPreload = com.music.spotui.data.preferences.showPreloadProgress()
+    val playingQuery = queueSongs.getOrNull(currentIndex)?.url.orEmpty()
+    var bufferedUntil by remember(playingQuery, showPreload) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(songId, songPlayingState, playingQuery, showPreload) {
         while (true) {
             // Keep playing state continuously reconciled with physical audio engine state
             playerViewModel.syncWithPlayer()
 
             val dur = SongPlayer.getDuration()
+            if (showPreload) bufferedUntil = SongPlayer.bufferedUntil(playingQuery)
             songDurationText = if (dur < 0) "0:00" else playerViewModel.formatDuration(dur)
 
             val pos = SongPlayer.getCurrentPosition()
@@ -904,7 +908,9 @@ fun PlayerScreen(
                                 if (dur > 0f) (SongPlayer.getCurrentPosition()
                                     .toFloat() / dur).coerceIn(0f, 1f) else 0f
                             }
+                            val bufferedDuration = if (bufferedUntil != null) SongPlayer.getDuration() else 0L
                             CustomSlider(
+                                bufferedFraction = if (bufferedDuration > 0) (bufferedUntil ?: 0L).toFloat() / bufferedDuration else 0f,
                                 value = if (isDragging) dragValue else liveFraction,
                                 onValueChange = { newValue ->
                                     isDragging = true
@@ -941,6 +947,16 @@ fun PlayerScreen(
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
                                 )
+                                bufferedUntil?.let { end ->
+                                    val percent = com.music.spotui.audio.QueuePreloadPolicy.percent(end, bufferedDuration)
+                                    if (percent != null) Text(
+                                        text = uiLocalized("Buffered to") + " " + playerViewModel.formatDuration(end) + " · " + percent + "%",
+                                        color = Color(0xFF1ED760), fontSize = 11.sp,
+                                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                }
                                 Text(
                                     text = songDurationText,
                                     color = Color.Gray,
@@ -1435,6 +1451,7 @@ fun CustomSlider(
     onValueChangeCancelled: (() -> Unit)? = null,
     valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
     steps: Int = 0,
+    bufferedFraction: Float = 0f,
     colors: Any? = null, // kept for API compat; unused
 ) {
     var isDragging by remember { mutableStateOf(false) }
@@ -1511,6 +1528,13 @@ fun CustomSlider(
                 color = Color(0xFF535353),
                 start = Offset(0f, trackY),
                 end = Offset(size.width, trackY),
+                strokeWidth = trackHeightPx,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round
+            )
+            if (bufferedFraction > 0f) drawLine(
+                color = Color(0xFF1ED760),
+                start = Offset(0f, trackY),
+                end = Offset(bufferedFraction.coerceAtMost(1f) * size.width, trackY),
                 strokeWidth = trackHeightPx,
                 cap = androidx.compose.ui.graphics.StrokeCap.Round
             )

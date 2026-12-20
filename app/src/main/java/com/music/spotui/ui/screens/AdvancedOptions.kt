@@ -71,6 +71,11 @@ internal fun AdvancedOptionsContent() {
         wifiOnly=it;setPreloadWifiOnly(context,it);SongPlayer.refreshQueuePreload(context)
     }
     SettingsDivider()
+    SettingsSwitchRow(Icons.Default.Visibility, uiLocalized("Show preload progress"),
+        uiLocalized("Show buffered audio in the player and preload progress in the queue."), showPreloadProgress()) {
+        setShowPreload(context, it)
+    }
+    SettingsDivider()
     val preloadTitle=uiLocalized("Audio and preload diagnostics")
     SettingsActionRow(Icons.Default.BugReport,preloadTitle,uiLocalized("Show buffered time, cached bytes and queued work."),enabled=!busy,busy=busy) {
         task(preloadTitle){SongPlayer.preloadReport(context)}

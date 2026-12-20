@@ -43,6 +43,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.text.Normalizer
 import kotlin.math.abs
 import kotlin.math.PI
@@ -1273,7 +1274,7 @@ object SongPlayer {
     // One additional visible-row request while the queue is active. It uses
     // the same matcher, resolution semaphore, readiness and network policy.
     private var visiblePreloadTarget: String? = null
-    internal data class PreloadStatus(val bytes:Long=0,val target:Long=0,val state:String="Waiting")
+    internal data class PreloadStatus(val bytes:Long=0,val target:Long=0,val state:String="Waiting", val length:Long=0)
     private val preloadStates=kotlinx.coroutines.flow.MutableStateFlow<Map<String,PreloadStatus>>(emptyMap())
     internal val preloadStatus=preloadStates.asStateFlow()
     private val resolvedLengths=java.util.concurrent.ConcurrentHashMap<String,Long>()
@@ -1493,7 +1494,9 @@ object SongPlayer {
             .take(com.music.spotui.data.preferences.getPreloadSongCount(context).coerceAtMost(count)).toList()
         val oldTargets = prefetchTargets
         prefetchTargets = targetSongs.toSet()
-        preloadStates.value=preloadStates.value.filterKeys {it in prefetchTargets}
+        preloadStates.update { previous ->
+            prefetchTargets.associateWith { previous[it] ?: PreloadStatus() }
+        }
         (oldTargets - prefetchTargets).filter { it != currentRequest }.forEach { prefetchJobs[it]?.cancel() }
         if (targetSongs.isNotEmpty()) {
             Log.d(TAG, "Preloading next ${targetSongs.size} songs in queue: $targetSongs")
@@ -1596,7 +1599,8 @@ object SongPlayer {
     private suspend fun cacheIntro(url: String, appContext: Context, song: String = "", position: Long = 0L, byteLimit: Long? = null) {
         if (!url.startsWith("http")) {
             val bytes=runCatching {java.io.File(android.net.Uri.parse(url).path.orEmpty()).length()}.getOrDefault(0)
-            preloadStates.value=preloadStates.value+(song to PreloadStatus(bytes,bytes,"Downloaded"));return
+            preloadStates.update { it + (song to PreloadStatus(bytes, bytes, "Downloaded", bytes)) }
+            return
         }
         if (!com.music.spotui.data.preferences.isPreloadEnabled(appContext)) return
         runCatching {
@@ -1618,26 +1622,43 @@ object SongPlayer {
                 .setFlags(androidx.media3.datasource.DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
                 .build()
             var publishedAt=0L
-            val writer = androidx.media3.datasource.cache.CacheWriter(ds, spec, null) {_,_,_->
+            val cache = mediaCache(appContext)
+            fun publish(bytes: Long, state: String) {
+                val length = musicLength(cache, stableKey, spec.uri).takeIf { it > 0 } ?: resolvedLengths[query] ?: 0L
+                val visibleBytes = if (state == "Loading" && length > 0) bytes.coerceAtMost(length - 1) else bytes
+                val status = PreloadStatus(visibleBytes, target, state, length)
+                preloadStates.update { it + (query to status) }
+            }
+            val writer = androidx.media3.datasource.cache.CacheWriter(ds, spec, null) {_,written,_->
                 val now=android.os.SystemClock.elapsedRealtime()
                 if(now-publishedAt>500){publishedAt=now
                     if (boundState?.isBuffering?.value == true || (byteLimit == null && preloadPipeline.prefixWaiting))
                         throw java.io.InterruptedIOException("Yield to playback or queued prefix")
-                    val bytes=mediaCache(appContext).getCachedBytes(stableKey,0,target)
-                    preloadStates.value=preloadStates.value+(query to PreloadStatus(bytes,target,"Loading"))
+                    // CacheWriter includes the open span before SimpleCache commits it.
+                    publish(maxOf(written, cache.getCachedBytes(stableKey, 0, target)), "Loading")
                 }
             }
             introWriters.add(writer)
             activeIntroQueries.add(query)
             try { if (!clearingPlaybackCache)kotlinx.coroutines.runInterruptible(Dispatchers.IO){writer.cache()}
                 val bytes=mediaCache(appContext).getCachedBytes(stableKey,0,target)
-                preloadStates.value=preloadStates.value+(query to PreloadStatus(bytes,target,if(bytes>=target)"Ready" else "Partial"))
-            } finally { writer.cancel();introWriters.remove(writer); activeIntroQueries.remove(query); runCatching { ds.close() } }
+                publish(bytes, if (bytes >= target) "Ready" else "Partial")
+            } finally {
+                writer.cancel()
+                introWriters.remove(writer)
+                activeIntroQueries.remove(query)
+                runCatching { ds.close() }
+                if (query in prefetchTargets && preloadStates.value[query]?.state == "Loading") {
+                    publish(cache.getCachedBytes(stableKey, 0, target), "Partial")
+                }
+            }
         }.onFailure {
             if(it is CancellationException)throw it
             val query=song.ifBlank {currentRequest}
             val old=preloadStates.value[query] ?: PreloadStatus()
-            if(query in prefetchTargets)preloadStates.value=preloadStates.value+(query to old.copy(state=if(old.bytes>0)"Partial" else "Failed"))
+            if (query in prefetchTargets) preloadStates.update { states ->
+                states + (query to old.copy(state = if (old.bytes > 0) "Partial" else "Failed"))
+            }
             Log.d(TAG, "audio preload incomplete: ${it.message}")
         }
     }
@@ -4583,6 +4604,7 @@ object SongPlayer {
     internal fun cancelWorkAfterTaskDismissal() {
         cancelSleepTimer()
         prefetchTargets = emptySet()
+        preloadStates.value = emptyMap()
         prefetchJobs.values.forEach { it.cancel() }
         streamResolutions.cancelAll()
         val downloads = synchronized(downloadLock) {
@@ -4814,6 +4836,18 @@ object SongPlayer {
             return getCurrentPosition().coerceAtLeast(0L)
         }
         return maxOf(getCurrentPosition().coerceAtLeast(0L), stablePositionMs)
+    }
+
+    // Read on the player UI tick. Never advertise the local buffer for remote playback.
+    internal fun bufferedUntil(query: String): Long? {
+        if (query.isBlank() || loadedQuery != query || currentRequest != query || playbackResolving ||
+            webPlaybackActive() || com.music.spotui.sync.CloudPlayback.remoteDuration() != null) return null
+        val p = player ?: return null
+        if (p.duration <= 0 || p.currentMediaItem == null) return null
+        val scheme = p.currentMediaItem?.localConfiguration?.uri?.scheme
+        return if (scheme == "file" || scheme == "content" || cachedMusicKey != null &&
+            cachedMusicKey == p.currentMediaItem?.localConfiguration?.customCacheKey) p.duration
+        else p.bufferedPosition.coerceIn(0L, p.duration)
     }
 
     fun getDuration(): Long {
