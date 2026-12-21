@@ -2,11 +2,6 @@ package com.music.spotui.audio
 
 internal object QueuePreloadPolicy {
     const val MAX_TRACK_BYTES=32L*1024*1024
-    // Reserve disjoint ranges for the player and one optional background reader.
-    // Small tracks cost less to read in one request. Never infer the boundary from bitrate.
-    fun splitAt(bytes: Long): Long? =
-        if (bytes in (1024L * 1024)..MAX_TRACK_BYTES) bytes / 2 else null
-
     // The player can stop loading at its time/byte limit even with data still missing.
     // Only progressive music should hold the queue until the whole track is ready.
     fun canStartQueue(

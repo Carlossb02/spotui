@@ -2,13 +2,6 @@ package com.music.spotui.audio
 import org.junit.Assert.*
 import org.junit.Test
 class QueuePreloadPolicyTest {
-    @Test fun splitRangesHaveNoGapOrOverlapAndIgnoreUnboundedMedia() {
-        assertNull(QueuePreloadPolicy.splitAt(-1))
-        assertNull(QueuePreloadPolicy.splitAt(512 * 1024L))
-        assertNull(QueuePreloadPolicy.splitAt(QueuePreloadPolicy.MAX_TRACK_BYTES + 1))
-        assertEquals(1_500_000L, QueuePreloadPolicy.splitAt(3_000_001L))
-    }
-
     @Test fun progressDoesNotRoundPartialAudioUpToComplete() {
         assertNull(QueuePreloadPolicy.percent(3000, -1))
         assertEquals(0, QueuePreloadPolicy.percent(-1, 2000))
