@@ -990,6 +990,7 @@ object SongPlayer {
         purgeLegacyMatchCachesOnce(appContext)
         cancelCurrentFill()
         foregroundPlaybackJob?.cancel()
+        musicReserve = null
         currentRequest = song
         // Release the outgoing podcast's decoder before any new source lookup.
         com.music.spotui.ui.screens.PodcastVideoSession.stopIfDifferent(
@@ -1399,6 +1400,10 @@ object SongPlayer {
                         return@prepare null
                     }
                     reason = "búsqueda"
+                    if (listed) preloadStates.update { states ->
+                        val status = states[song]
+                        if (status == null) states else states + (song to status.copy(state = "Resolviendo enlace"))
+                    }
                     // Prioritize the current track. Prefetch is never allowed to
                     // compete with stream resolution during a cold start/transition.
                     if (playbackResolving) kotlinx.coroutines.delay(200L)
@@ -1425,12 +1430,17 @@ object SongPlayer {
                     }
                 }, retryResolution = { song in prefetchTargets && eligible() && !playbackResolving && isNetworkAvailable(appContext) },
                     turn = turn, earlier = earlier,
+                    nextInQueue = { song == prefetchTargets.firstOrNull() && isNetworkAvailable(appContext) },
                     keepPending = {
                         listed && playWhenResolved && eligible() && !song.startsWith("sync_pending:") &&
                             !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)
                     },
                     onRetry = { waitMs ->
                         round++
+                        if (song == prefetchTargets.firstOrNull()) {
+                            recordAudioIncident("Precarga siguiente · " + reason + " · reintento " + round +
+                                " en " + waitMs / 1000 + " s")
+                        }
                         preloadStates.update { states ->
                             val old = states[song]
                             if (old == null) states else states + (song to old.copy(
@@ -1654,7 +1664,22 @@ object SongPlayer {
             .setAllowCrossProtocolRedirects(true)
         // Bound stalls, not total download time. A healthy slow transfer keeps its turn.
         if (queued) http.setConnectTimeoutMs(5_000).setReadTimeoutMs(5_000)
-        val upstream = androidx.media3.datasource.DefaultDataSource.Factory(context, http)
+        val transport = if (queued) http else {
+            val probe = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                .setUserAgent(com.metrolist.music.utils.YTPlayerUtils.PLAYBACK_USER_AGENT)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(2_000).setReadTimeoutMs(2_000)
+            androidx.media3.datasource.DataSource.Factory {
+                com.music.spotui.audio.MusicHttpSource(http, probe, safeDuration = { key ->
+                    val reserve = musicReserve
+                    if (reserve != null && reserve.key == key &&
+                        reserve.safeUntil >= SystemClock.elapsedRealtime()) reserve.duration else 0L
+                }) {
+                    !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(currentRequest)
+                }
+            }
+        }
+        val upstream = androidx.media3.datasource.DefaultDataSource.Factory(context, transport)
         return androidx.media3.datasource.cache.CacheDataSource.Factory()
             .setCache(mediaCache(context))
             .setUpstreamDataSourceFactory(upstream)
@@ -4073,7 +4098,9 @@ object SongPlayer {
             }
         }
         val warmAudio: ((String) -> Unit)? =
-            if (forPlayback || currentRequest == query && playbackResolving) audioWarmup::start else null
+            if (forPlayback || currentRequest == query && playbackResolving ||
+                query == prefetchTargets.firstOrNull() && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(query))
+                audioWarmup::start else null
         val tried = mutableSetOf<String>()
         val rejectedRecordings = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         fun streamDurationMs(playback: YTPlayerUtils.PlaybackData): Long? =
@@ -4937,6 +4964,7 @@ object SongPlayer {
             com.music.spotui.sync.CloudPlayback.playbackChanged()
             return
         }
+        musicReserve = null
         // ExoPlayer issues a fresh byte-range request at target; never download the
         // previous timeline to reach it. Existing bytes remain usable in cache.
         stablePositionQuery = currentRequest
@@ -5229,6 +5257,9 @@ object SongPlayer {
         releaseWakeLock("spotui:crossfade")
     }
 
+    private data class MusicReserve(val key: String, val safeUntil: Long, val duration: Long)
+    @Volatile private var musicReserve: MusicReserve? = null
+
     private data class WatchPosition(
         val isPlaying: Boolean, val playWhenReady: Boolean, val duration: Long,
         val position: Long, val playbackState: Int,
@@ -5269,6 +5300,14 @@ object SongPlayer {
                     if (webPlaybackActive()) ListeningRecorder.sample(ctx, SpotifyWebPlayer.isPlaying, SpotifyWebPlayer.durationMs)
                     else ListeningRecorder.sample(ctx, !playbackResolving && player?.isPlaying == true, player?.duration ?: 0L)
                     player?.let {
+                        val reserveMs = it.bufferedPosition - it.currentPosition
+                        musicReserve = if (it.isPlaying && !isCrossfading && !playbackResolving &&
+                            reserveMs >= 10_000L && it.duration > it.bufferedPosition) {
+                            val validFor = (reserveMs - 10_000L).coerceAtMost(1_500L)
+                            remoteMusicKey(it)?.let { key ->
+                                MusicReserve(key, SystemClock.elapsedRealtime() + validFor, cachedDurationMs)
+                            }
+                        } else null
                         val bufferingMusic = it.playbackState == ExoPlayer.STATE_BUFFERING &&
                             it.playWhenReady && playWhenResolved && !playbackResolving && !isCrossfading &&
                             loadedQuery == currentRequest && remoteMusicKey(it) != null &&
@@ -5416,13 +5455,15 @@ object SongPlayer {
                 // 1. Early Stream Pre-Resolution for upcoming track
                 if (cur >= 0 && cur < q.size - 1) {
                     val nextSong = q[cur + 1]
-                    val prefetchTriggerMs = maxOf(10_000L, crossfadeMs.toLong() + 15_000L)
+                    val prefetchTriggerMs = maxOf(30_000L, crossfadeMs.toLong() + 15_000L)
                     val key = "$curSongId:${nextSong.url}"
                     if (pos >= dur - prefetchTriggerMs && key != lastEndPrefetchKey) {
                         lastEndPrefetchKey = key
-                        // Deduplicated, low-priority prefetch; never mutates the active track's
-                        // source, loading status or normalization metadata.
                         refreshQueuePreload(ctx)
+                        // A refresh alone reuses a sleeping job. Wake it now, without
+                        // cancelling a healthy transfer or duplicating the lookup.
+                        if (isNetworkAvailable(ctx) && nextSong.url == prefetchTargets.firstOrNull())
+                            prefetchInFlight[nextSong.url]?.expedite()
                     }
                 }
 

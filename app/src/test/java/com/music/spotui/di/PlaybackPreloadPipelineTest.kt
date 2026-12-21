@@ -6,6 +6,17 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
+    @Test fun approachingEndWakesNextSongWithoutRestartingIt() = runBlocking {
+        val turn = PreloadTurn()
+        assertEquals(30000L, turn.retryDelay(30000, false))
+        assertEquals(6000L, turn.retryDelay(30000, true))
+        val sleeping = launch(start = CoroutineStart.UNDISPATCHED) { turn.waitForRetry(30000) }
+        assertFalse(sleeping.isCompleted)
+        turn.expedite()
+        withTimeout(1000) { sleeping.join() }
+        assertEquals(2000L, turn.retryDelay(30000, true))
+    }
+
     @Test fun pendingLookupKeepsRetryingWithCappedBackoffAndReleasesQueue() = runBlocking {
         val delays = mutableListOf<Long>()
         val first = PreloadTurn()

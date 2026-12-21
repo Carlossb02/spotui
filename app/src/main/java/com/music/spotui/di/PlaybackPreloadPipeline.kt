@@ -4,11 +4,26 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** A ready/cancelled middle slot must not let later slots bypass an earlier one. */
 internal class PreloadTurn {
     val resolved = CompletableDeferred<Unit>()
     val released = CompletableDeferred<Unit>()
+    private val approachingEnd = CompletableDeferred<Unit>()
+
+    fun expedite() { approachingEnd.complete(Unit) }
+
+    fun retryDelay(backoff: Long, next: Boolean): Long = when {
+        approachingEnd.isCompleted -> backoff.coerceAtMost(2_000L)
+        next -> backoff.coerceAtMost(6_000L)
+        else -> backoff
+    }
+
+    suspend fun waitForRetry(ms: Long) {
+        if (approachingEnd.isCompleted) delay(ms.coerceAtMost(2_000L))
+        else withTimeoutOrNull(ms) { approachingEnd.await() }
+    }
 
     fun finish() {
         resolved.complete(Unit)
@@ -20,7 +35,7 @@ internal enum class PreloadWrite { DONE, RETRY, RENEW }
 
 /** Audio writes cannot hold up resolution of the following recording. */
 internal class PlaybackPreloadPipeline(
-    private val waitForRetry: suspend (Long) -> Unit = { delay(it) },
+    private val waitForRetry: (suspend (Long) -> Unit)? = null,
 ) {
     private val resolutions = Semaphore(1)
     private val writes = Semaphore(1)
@@ -33,6 +48,7 @@ internal class PlaybackPreloadPipeline(
         turn: PreloadTurn = PreloadTurn(),
         earlier: List<PreloadTurn> = emptyList(),
         keepPending: () -> Boolean = { false },
+        nextInQueue: () -> Boolean = { false },
         onRetry: (Long) -> Unit = {},
         cache: suspend (T) -> PreloadWrite,
     ) {
@@ -49,8 +65,9 @@ internal class PlaybackPreloadPipeline(
             }
             if (complete || !keepPending()) return
             first = false
-            onRetry(backoff)
-            waitForRetry(backoff)
+            val waitMs = turn.retryDelay(backoff, nextInQueue())
+            onRetry(waitMs)
+            if (waitForRetry != null) waitForRetry.invoke(waitMs) else turn.waitForRetry(waitMs)
             backoff = (backoff * 2).coerceAtMost(30_000L)
         } while (keepPending())
     }
