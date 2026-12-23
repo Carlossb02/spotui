@@ -432,7 +432,7 @@ class PlaybackService : MediaLibraryService() {
             val http = generateSequence(error.cause) { it.cause }
                 .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
                 .firstOrNull()?.responseCode
-            val rejectedLink = http == 403 || http == 404 || http == 410
+            val rejectedLink = http in listOf(401, 403, 404, 410)
             val isPodcastEpisode = com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(songUrl)
             val active = SongPlayer.exoPlayer
             val position = SongPlayer.positionForStreamRecovery(songUrl)
@@ -459,7 +459,12 @@ class PlaybackService : MediaLibraryService() {
                 }
                 return
             }
-            if (rejectedLink || !networkAudio && isIoOrSourceError && retries > 0 && com.music.spotui.sync.ConnectionState.online.value) {
+            // A CDN refusal invalidates a signed URL, not the selected YouTube recording.
+            val renewing = rejectedLink && networkAudio &&
+                active?.currentMediaItem?.localConfiguration?.uri?.let {
+                    SongPlayer.rejectSignedAudio(songUrl, it.toString(), applicationContext)
+                } == true
+            if (!renewing && (rejectedLink || !networkAudio && isIoOrSourceError && retries > 0 && com.music.spotui.sync.ConnectionState.online.value)) {
                 SongPlayer.onPlaybackLinkFailed(songUrl, applicationContext)
             }
             if (retries < 2 && isIoOrSourceError && songUrl.isNotBlank()) {
@@ -468,14 +473,14 @@ class PlaybackService : MediaLibraryService() {
                 // Preserve an arbitrary seek, even if the failed source never reached READY.
                 val seekPosition = position
                 if (seekPosition > 0L) SongPlayer.setRestorePoint(songUrl, seekPosition)
-                SongPlayer.invalidateResolvedStream(songUrl, preserveMedia = networkAudio && error.errorCode !in 3000..3999)
+                if (!renewing) SongPlayer.invalidateResolvedStream(songUrl, preserveMedia = networkAudio && error.errorCode !in 3000..3999)
                 val mediaId = selected?.id?.let { "song/$it" }
                     ?: currentSongState.songId.value.takeIf { it != 0 }?.let { "song/$it" }
                 SongPlayer.playSong(songUrl, applicationContext, mediaId, isRecovery = true)
                 return
             }
             errorRetryCounts.remove(songUrl)
-            if (songUrl.isNotBlank()) {
+            if (songUrl.isNotBlank() && !renewing) {
                 SongPlayer.invalidateResolvedStream(songUrl)
             }
             val message = if (isPodcastEpisode) "No se puede cargar este episodio; vuelve a intentarlo" else null

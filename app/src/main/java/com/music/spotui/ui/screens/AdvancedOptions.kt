@@ -80,6 +80,12 @@ internal fun AdvancedOptionsContent() {
     SettingsActionRow(Icons.Default.BugReport,preloadTitle,uiLocalized("Show buffered time, cached bytes and queued work."),enabled=!busy,busy=busy) {
         task(preloadTitle){SongPlayer.preloadReport(context)}
     }
+    var useLinks by remember { mutableStateOf(useSongLinks(context)) }
+    SettingsSwitchRow(Icons.Default.Link, uiLocalized("Use synced song links"),
+        uiLocalized("Turn off to search YouTube again each time. Downloads and manual choices are kept."), useLinks) {
+        useLinks = it
+        setUseSongLinks(context, it)
+    }
     val matchTitle=uiLocalized("Test current track matching")
     SettingsActionRow(Icons.Default.ManageSearch,matchTitle,uiLocalized("Inspect candidates without changing playback or the manual stream."),enabled=!busy && current()!=null) {
         val song=current() ?: return@SettingsActionRow

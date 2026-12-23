@@ -39,6 +39,16 @@ internal class PlaybackPreloadPipeline(
 ) {
     private val resolutions = Semaphore(1)
     private val writes = Semaphore(1)
+    // Only the immediate successor can use the second slot, and only on recovery.
+    private val headLookup = Semaphore(1)
+    private val headWrite = Semaphore(1)
+
+    private suspend fun <T> runStage(normal: Semaphore, reserve: Semaphore, urgent: Boolean,
+        action: suspend () -> T): T {
+        if (!urgent) return normal.withPermit { action() }
+        if (!normal.tryAcquire()) return reserve.withPermit { action() }
+        return try { action() } finally { normal.release() }
+    }
 
     suspend fun <T : Any> prepare(
         resolve: suspend () -> T?,
@@ -56,7 +66,8 @@ internal class PlaybackPreloadPipeline(
         var first = true
         do {
             val complete = try {
-                attempt(resolve, retryResolution, beforeCompleteCache, cache, turn, earlier) {
+                attempt(resolve, retryResolution, beforeCompleteCache, cache, turn, earlier,
+                    urgent = { !first && nextInQueue() }, nextInQueue = nextInQueue) {
                     if (first) onResolved()
                 }
             } finally {
@@ -79,11 +90,13 @@ internal class PlaybackPreloadPipeline(
         cache: suspend (T) -> PreloadWrite,
         turn: PreloadTurn,
         earlier: List<PreloadTurn>,
+        urgent: () -> Boolean,
+        nextInQueue: () -> Boolean,
         onResolved: () -> Unit,
     ): Boolean {
         earlier.forEach { it.resolved.await() }
         val initial = try {
-            resolutions.withPermit { resolve() }
+            runStage(resolutions, headLookup, urgent(), resolve)
         } finally {
             turn.resolved.complete(Unit)
             onResolved()
@@ -92,13 +105,13 @@ internal class PlaybackPreloadPipeline(
         earlier.forEach { it.released.await() }
         val value = initial ?: if (retryResolution()) {
             delay(600)
-            resolutions.withPermit { if (retryResolution()) resolve() else null }
+            runStage(resolutions, headLookup, nextInQueue()) { if (retryResolution()) resolve() else null }
         } else null
         if (value == null) return false
 
         var failures = 0
         while (beforeCompleteCache()) {
-            when (writes.withPermit { cache(value) }) {
+            when (runStage(writes, headWrite, urgent() || failures > 0 && nextInQueue()) { cache(value) }) {
                 PreloadWrite.DONE -> return true
                 PreloadWrite.RENEW -> return false
                 PreloadWrite.RETRY -> {
@@ -112,5 +125,17 @@ internal class PlaybackPreloadPipeline(
             }
         }
         return false
+    }
+}
+
+// A live network can still hand us a dead CDN endpoint. Do not retry that URL forever.
+internal class EmptyPreloadReads {
+    private var previous: String? = null
+    fun shouldRenew(url: String, bytes: Long, failure: Exception, online: Boolean): Boolean {
+        val noData = online && bytes == 0L && failure is java.io.IOException &&
+            (failure !is java.io.InterruptedIOException || failure is java.net.SocketTimeoutException)
+        val repeated = noData && previous == url
+        previous = url.takeIf { noData && !repeated }
+        return repeated
     }
 }

@@ -14,3 +14,12 @@ internal fun collectionStoryItems(songs: List<SongsModel>, random: Random = Rand
 
 internal fun storyStartPosition(durationMs: Long): Long =
     ((durationMs - STORY_DURATION_MS) / 2).coerceAtLeast(0L)
+
+// Some progressive audio has no seek map. A playable opening clip is preferable to a failed story.
+internal fun storyDuration(actual: Long, metadata: Long, seekable: Boolean, episode: Boolean): Long? =
+    when {
+        episode && (!seekable || actual <= 0) -> null
+        actual > 0 -> actual
+        metadata > 0 -> metadata
+        else -> STORY_DURATION_MS
+    }

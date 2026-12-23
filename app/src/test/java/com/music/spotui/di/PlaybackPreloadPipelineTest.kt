@@ -282,4 +282,58 @@ class PlaybackPreloadPipelineTest {
     @Test fun aMissNeverStartsAnAudioDownload() = runBlocking {
         PlaybackPreloadPipeline().prepare<String>({ null }) { error("A miss cannot be cached") }
     }
+    @Test fun stalledNextTrackCanRecoverWhileLaterWriterIsBusy() = runBlocking {
+        val followerStarted = CompletableDeferred<Unit>()
+        val pipeline = PlaybackPreloadPipeline { followerStarted.await() }
+        val head = PreloadTurn()
+        var attempts = 0
+        withTimeout(2000) {
+            val first = launch(start = CoroutineStart.UNDISPATCHED) {
+                pipeline.prepare(resolve = { ++attempts }, turn = head,
+                    nextInQueue = { true }, keepPending = { true }) {
+                    if (it == 1) PreloadWrite.RENEW else PreloadWrite.DONE
+                }
+            }
+            val later = launch {
+                pipeline.prepare(resolve = { 3 }, earlier = listOf(head)) {
+                    followerStarted.complete(Unit)
+                    awaitCancellation()
+                }
+            }
+            first.join()
+            later.cancelAndJoin()
+        }
+        assertEquals(2, attempts)
+    }
+
+    @Test fun delayedLaterLookupCannotStarveImmediateSuccessor() = runBlocking {
+        val lookup = CompletableDeferred<Unit>()
+        val pipeline = PlaybackPreloadPipeline { lookup.await() }
+        var attempts = 0
+        withTimeout(2000) {
+            val first = launch(start = CoroutineStart.UNDISPATCHED) {
+                pipeline.prepare(resolve = { if (++attempts == 1) null else "audio" },
+                    nextInQueue = { true }, keepPending = { true }) { PreloadWrite.DONE }
+            }
+            val later = launch {
+                pipeline.prepare<String>(resolve = { lookup.complete(Unit); awaitCancellation() }) { PreloadWrite.DONE }
+            }
+            first.join()
+            later.cancelAndJoin()
+        }
+        assertEquals(2, attempts)
+    }
+
+    @Test fun renewOnlyAfterTwoEmptyNetworkFailuresOnSameUrl() {
+        val reads = EmptyPreloadReads()
+        val timeout = java.net.SocketTimeoutException()
+        assertFalse(reads.shouldRenew("a", 0, timeout, true))
+        assertFalse(reads.shouldRenew("b", 0, timeout, true))
+        assertTrue(reads.shouldRenew("b", 0, timeout, true))
+        repeat(2) {
+            assertFalse(reads.shouldRenew("a", 0, timeout, false))
+            assertFalse(reads.shouldRenew("a", 0, java.io.InterruptedIOException(), true))
+            assertFalse(reads.shouldRenew("a", 128, timeout, true))
+        }
+    }
 }

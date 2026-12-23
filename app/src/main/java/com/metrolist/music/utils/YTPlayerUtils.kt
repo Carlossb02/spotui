@@ -304,8 +304,14 @@ object YTPlayerUtils {
     private val playbackWork = com.music.spotui.util.SharedWork<Pair<Long, PlaybackKey>, Result<PlaybackData>>(extractionScope)
     private val rejectedMediaUrls = com.music.spotui.util.ExpiringLruCache<String, Unit>(32, 90_000L)
 
-    internal fun rejectPlaybackUrl(url: String) {
+    private val renewingVideos = com.music.spotui.util.ExpiringLruCache<String, Unit>(16, 90_000L)
+    internal fun rejectPlaybackUrl(url: String, videoId: String? = null) {
         rejectedMediaUrls.put(url, Unit)
+        if (!videoId.isNullOrBlank()) {
+            renewingVideos.put(videoId, Unit)
+            extractionCache.remove(extractionKey(videoId))
+            invalidateRecentVideoResponse(videoId)
+        }
     }
 
     private fun wasRejected(url: String): Boolean = rejectedMediaUrls.get(url) != null
@@ -327,6 +333,7 @@ object YTPlayerUtils {
             playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality, connectivityManager, skipValidation,
                 prioritizeMusicStartup)
                 .onSuccess { data ->
+                    renewingVideos.remove(videoId)
                     val ttl = minOf(60_000L, (data.streamExpiresInSeconds.toLong() - 90L).coerceAtLeast(0L) * 1000L)
                     if (ttl > 0 && data.videoDetails?.videoId == videoId) synchronized(extractionGeneration) {
                         if (epoch == extractionGeneration.get()) playbackCache.put(key,
@@ -388,7 +395,8 @@ object YTPlayerUtils {
             (targetFormat.url?.startsWith("https://") == true ||
                 !(targetFormat.signatureCipher ?: targetFormat.cipher).isNullOrBlank()) &&
             languageMatchesUrl(targetFormat, trackLang(targetFormat))
-        val selectedDirectUrl = if (directEligible && fastAnonymousMusic) {
+        val renewing = !skipValidation && renewingVideos.get(videoId) != null
+        val selectedDirectUrl = if (directEligible && (fastAnonymousMusic || renewing)) {
             // A completed extraction is not necessarily a playable URL.
             // Give the exact audio format a bounded, independent check.
             withTimeoutOrNull(700L) {
@@ -543,11 +551,11 @@ object YTPlayerUtils {
             Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
         }
         val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
-        if (prioritizeMusicStartup && wasRejected(activeUrl) || checkMusicMedia && !directVerified &&
+        if (wasRejected(activeUrl) || (checkMusicMedia || renewing) && !directVerified &&
             !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
             return null
         }
-        return ResolvedClientAudio(format, activeUrl, directVerified, checkMusicMedia)
+        return ResolvedClientAudio(format, activeUrl, directVerified, checkMusicMedia || renewing)
     }
 
     private data class PlaybackAuth(
