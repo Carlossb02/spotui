@@ -83,7 +83,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -175,7 +175,8 @@ private fun CollectionStoryPager(
     } }
     val player = players[page % 2]
     val slot = slots[page % 2]
-    val lookups = remember { mutableMapOf<String, Job>() }
+    val lookups = remember { mutableMapOf<String, Deferred<String?>>() }
+    val visuals = remember { mutableMapOf<String, kotlinx.coroutines.Job>() }
     var foreground by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     var muted by remember { mutableStateOf(restoredIndex >= 0 && resumeMuted) }
     var artistMenu by remember { mutableStateOf(false) }
@@ -302,12 +303,9 @@ private fun CollectionStoryPager(
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
             override fun onPlayerError(error: PlaybackException) {
                 if (restoreStoryAudio()) return
-                val code = generateSequence<Throwable>(error) { it.cause }
-                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
-                    .firstOrNull()?.responseCode
                 val query = playingQuery
                 if (query != null) audioCache.get(query)?.let { durationCache.remove(it) }
-                if (query != null && code in listOf(401, 403, 404, 410)) {
+                if (query != null && error.isDeniedStoryAudio()) {
                     audioCache.get(query)?.let { rejectedAudio.put(query, it) }
                     audioCache.remove(query)
                 }
@@ -337,7 +335,7 @@ private fun CollectionStoryPager(
     LaunchedEffect(page) { artistMenu = false }
     LaunchedEffect(page, failure, audioAttempt) {
         if (failure && audioAttempt == 0) {
-            delay(400)
+            if (rejectedAudio.get(active.url) == null) delay(400)
             audioCache.remove(active.url)
             audioAttempt++
         }
@@ -455,6 +453,7 @@ private fun CollectionStoryPager(
         // A swipe must not cancel an in-flight lookup just as the visible player joins it.
         val keep = upcoming.map { it.url } + if (foreground) listOf(active.url) else emptyList()
         for (key in lookups.keys.toList()) if (key !in keep) lookups.remove(key)?.cancel()
+        for (key in visuals.keys.toList()) if (key !in keep) visuals.remove(key)?.cancel()
         val spare = players[1 - page % 2]
         val ahead = slots[1 - page % 2]
         ahead.url = null
@@ -464,18 +463,26 @@ private fun CollectionStoryPager(
         spare.clearMediaItems()
         val next = upcoming.firstOrNull() ?: return@LaunchedEffect
         upcoming.forEachIndexed { index, song ->
-            if (lookups[song.url]?.isActive != true) {
-                lookups[song.url] = lookupScope.launch {
+            if (visuals[song.url]?.isActive != true) {
+                visuals[song.url] = lookupScope.launch {
                     if (index > 0) delay(850)
                     launch { canvasFor(song) }
                     launch { episodeVideoId(song)?.let { videoFor(it) } }
-                    audioFor(song)
+                }
+            }
+            if (lookups[song.url]?.isActive != true && audioCache.get(song.url) == null) {
+                lookups[song.url] = lookupScope.async {
+                    if (index > 0) delay(300)
+                    audioFor(song, activePreview = index == 0)
                 }
             }
         }
-        while (audioCache.get(next.url) == null && lookups[next.url]?.isActive == true) delay(40)
-        val url = audioCache.get(next.url) ?: return@LaunchedEffect
-        try {
+        // Never wait for Canvas or the podcast video before preparing music.
+        // If a speculative second lookup missed, promote it to a full lookup now.
+        val pending = lookups[next.url]
+        val resolved = audioCache.get(next.url) ?: pending?.await()
+        var url = resolved ?: audioFor(next, activePreview = true) ?: return@LaunchedEffect
+        suspend fun prepareAhead(url: String) {
             val factory = mediaFactory()
             fun source() = factory.createMediaSource(MediaItem.fromUri(url))
             val episode = PodcastResumeStore.isEpisode(next.url)
@@ -485,7 +492,7 @@ private fun CollectionStoryPager(
                 withTimeoutOrNull(6_000L) {
                     while (spare.duration <= 0 && spare.playerError == null) delay(50)
                     spare.duration.takeIf { it > 0 && spare.isCurrentMediaItemSeekable }
-                }?.also { durationCache.put(url, it) } ?: run { spare.stop(); return@LaunchedEffect }
+                }?.also { durationCache.put(url, it) } ?: run { spare.stop(); return }
             }
             val start = storyStartPosition(length)
             fun clipped(media: MediaSource) = ClippingMediaSource.Builder(media)
@@ -500,6 +507,26 @@ private fun CollectionStoryPager(
             spare.setMediaSource(clipped(media))
             spare.prepare()
             ahead.url = next.url
+        }
+        try {
+            prepareAhead(url)
+            // Spare players have no visible listener. Renew a rejected music URL
+            // while this story is still playing instead of retrying it on swipe.
+            if (podcast == null && ahead.url != null) {
+                val error = withTimeoutOrNull(12_000L) {
+                    while (spare.playerError == null && spare.playbackState != Player.STATE_READY) delay(80)
+                    spare.playerError
+                }
+                if (error != null) {
+                    ahead.url = null
+                    spare.stop()
+                    durationCache.remove(url)
+                    audioCache.remove(next.url)
+                    if (error.isDeniedStoryAudio()) rejectedAudio.put(next.url, url)
+                    url = audioFor(next, activePreview = true) ?: return@LaunchedEffect
+                    prepareAhead(url)
+                }
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -631,6 +658,12 @@ private fun CollectionStoryPager(
     menu?.let { song -> SongOptionsSheet(song, navController, context, onDismiss = { menu = null }) }
     savedIn?.let { song -> SavedInSheet(song = song, context = context, onDismiss = { savedIn = null }) }
 }
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun PlaybackException.isDeniedStoryAudio(): Boolean =
+    generateSequence<Throwable>(this) { it.cause }
+        .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+        .firstOrNull()?.responseCode in listOf(401, 403, 404, 410)
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private class StorySlot(var url: String? = null, var fallback: MediaSource? = null)

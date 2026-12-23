@@ -4,6 +4,10 @@ internal object QueuePreloadPolicy {
     const val MAX_TRACK_BYTES=32L*1024*1024
     // The player can stop loading at its time/byte limit even with data still missing.
     // Only progressive music should hold the queue until the whole track is ready.
+    // Only the next lookup may overlap the current fill. Full downloads still wait.
+    fun canResolveNext(queued: String?, next: String?, bufferedMs: Long, positionMs: Long, reserveMs: Long) =
+        queued != null && queued == next && bufferedMs - positionMs >= reserveMs
+
     fun canStartQueue(
         remoteMusic: Boolean, durationMs: Long, positionMs: Long, bufferedMs: Long,
         reserveMs: Long, cached: Boolean, filling: Boolean
