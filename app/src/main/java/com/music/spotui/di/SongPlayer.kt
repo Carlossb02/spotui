@@ -1433,7 +1433,7 @@ object SongPlayer {
                     // Source resolution can consume the same scarce YouTube connections
                     // as the first audio bytes. Do not even start it until the
                     // foreground track is genuinely READY (not merely queued).
-                    if (!awaitCurrentPlaybackReady(headroomMs = 8_000)) return@prepare null
+                    if (!awaitCurrentPlaybackReady(headroomMs = 8_000, lookup = song.takeIf { isNextMusic(it) })) return@prepare null
                     val wakeTag = "spotui:prefetch:" + System.identityHashCode(turn)
                     acquireWakeLock(appContext, wakeTag, 30_000L)
                     try {
@@ -1586,7 +1586,7 @@ object SongPlayer {
         }
     }
 
-    private suspend fun awaitCurrentPlaybackReady(timeoutMs: Long = 60_000L, headroomMs: Long = 15_000L): Boolean =
+    private suspend fun awaitCurrentPlaybackReady(timeoutMs: Long = 60_000L, headroomMs: Long = 15_000L, lookup: String? = null): Boolean =
         withTimeoutOrNull(timeoutMs) {
             while (true) {
                 val ready = withContext(Dispatchers.Main) {
@@ -1600,7 +1600,9 @@ object SongPlayer {
                         playbackResolving, hasActiveMedia, state == androidx.media3.common.Player.STATE_READY
                     ) && (!hasActiveMedia || p == null || run {
                         val key = remoteMusicKey(p)
-                        com.music.spotui.audio.QueuePreloadPolicy.canStartQueue(
+                        (key != null && com.music.spotui.audio.QueuePreloadPolicy.canResolveNext(
+                            lookup, prefetchTargets.firstOrNull(), p.bufferedPosition, p.currentPosition, headroomMs
+                        )) || com.music.spotui.audio.QueuePreloadPolicy.canStartQueue(
                             key != null, p.duration, p.currentPosition, p.bufferedPosition, headroomMs,
                             cached = key != null && cachedMusicKey == key,
                             filling = currentFill?.isActive == true
@@ -1935,14 +1937,23 @@ object SongPlayer {
             // Drive, direct links and cached candidates need no speculative search.
         ) { metadata ->
             var attempt = 0
+            var previousCost = 0L
             val maxAttempts = if (forPlayback || preview || isNextMusic(song)) 3 else 1
             while (attempt < maxAttempts) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val retry = attempt > 0
                 if (retry) acquireWakeLock(appContext, "spotui:retry_resolve", 15_000L)
                 val value = try {
-                    if (retry) delay(1000L * attempt)
-                    doResolveStreamUrl(song, appContext, forPlayback, metadata, fresh = fresh, preview = preview)
+                    if (retry) delay(if (com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song))
+                        1000L * attempt else musicRetryDelay(attempt, previousCost))
+                    val start = android.os.SystemClock.elapsedRealtime()
+                    try {
+                        doResolveStreamUrl(song, appContext, forPlayback, metadata, fresh = fresh, preview = preview)
+                    } finally {
+                        previousCost = android.os.SystemClock.elapsedRealtime() - start
+                        Log.i("SpotidroidStartup", "audio attempt=" + (attempt + 1) + " cost=" + previousCost +
+                            "ms playback=" + forPlayback + " preview=" + preview)
+                    }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -2367,7 +2378,7 @@ object SongPlayer {
         }
 
         val playback = resolveYtPlayback(song, quality.audioQuality, appContext, forPlayback = forPlayback,
-            metadataLookup = metadataLookup, savedLink = savedLink?.takeUnless { it.manual }, fresh = fresh)
+            metadataLookup = metadataLookup, savedLink = savedLink?.takeUnless { it.manual }, fresh = fresh, preview = preview)
         if (playback == null) {
             if (forPlayback) {
                 val cacheKey = videoCandidateCacheKey(song,YouTube.SearchFilter.FILTER_SONG)
@@ -4204,6 +4215,7 @@ object SongPlayer {
         metadataLookup: (suspend () -> TrackMatchMetadata?)? = null,
         savedLink: SongLinkEdit? = null,
         fresh: Boolean = false,
+        preview: Boolean = false,
     ): YTPlayerUtils.PlaybackData? {
         lastYtFailureReason = null
         val connectivityManager =
@@ -4215,7 +4227,7 @@ object SongPlayer {
             }
         }
         val warmAudio: ((String) -> Unit)? =
-            if (forPlayback || currentRequest == query && playbackResolving ||
+            if (forPlayback || preview || currentRequest == query && playbackResolving ||
                 query == prefetchTargets.firstOrNull() && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(query))
                 audioWarmup::start else null
         val tried = mutableSetOf<String>()
@@ -4236,7 +4248,7 @@ object SongPlayer {
             val slots = if (skipValidation || warmAudio == null) 2 else 3
             return orderedFirstNotNull(uniqueIds, parallelism = slots) { videoId, index ->
                         if (index == 2 && slots == 3) delay(250L)
-                        if (forPlayback) {
+                        if (forPlayback && currentRequest == query && playbackResolving) {
                             updateResolveStatus(true, "Resolving YouTube stream ${index + 1}/${uniqueIds.size}...")
                         }
                         try {

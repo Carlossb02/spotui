@@ -6,6 +6,13 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class OrderedPlaybackResolutionTest {
+    @Test fun slowFailuresCountTowardsBackoffWithoutDroppingRetries() {
+        assertEquals(1000L, musicRetryDelay(1, 0))
+        assertEquals(150L, musicRetryDelay(1, 1600))
+        assertEquals(1200L, musicRetryDelay(2, 800))
+        assertEquals(150L, musicRetryDelay(2, 8000))
+    }
+
     @Test fun fastestCandidateDoesNotReplaceFirstMatchingRecording() = runBlocking {
         val result = orderedFirstNotNull(listOf("preferred", "faster"), 2) { value, index ->
             delay(if (index == 0) 50 else 1)

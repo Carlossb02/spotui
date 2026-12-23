@@ -2,6 +2,13 @@ package com.music.spotui.audio
 import org.junit.Assert.*
 import org.junit.Test
 class QueuePreloadPolicyTest {
+    @org.junit.Test fun onlyNextLinkCanOverlapCurrentDownloadWithReserve() {
+        check(!QueuePreloadPolicy.canResolveNext("a", "a", 9000L, 2000L, 8000L))
+        check(!QueuePreloadPolicy.canResolveNext("b", "a", 12000L, 2000L, 8000L))
+        check(!QueuePreloadPolicy.canResolveNext(null, null, 12000L, 2000L, 8000L))
+        check(QueuePreloadPolicy.canResolveNext("a", "a", 10000L, 2000L, 8000L))
+    }
+
     @Test fun progressDoesNotRoundPartialAudioUpToComplete() {
         assertNull(QueuePreloadPolicy.percent(3000, -1))
         assertEquals(0, QueuePreloadPolicy.percent(-1, 2000))

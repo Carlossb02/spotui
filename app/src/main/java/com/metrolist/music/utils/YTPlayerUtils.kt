@@ -330,9 +330,18 @@ object YTPlayerUtils {
         cached()?.let { return Result.success(it) }
         return playbackWork.await(epoch to key) {
             cached()?.let { return@await Result.success(it) }
-            playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality, connectivityManager, skipValidation,
-                prioritizeMusicStartup)
-                .onSuccess { data ->
+            suspend fun extract() = playerResponseForPlaybackUnshared(videoId, playlistId, audioQuality,
+                connectivityManager, skipValidation, prioritizeMusicStartup)
+            val first = extract()
+            // Previously the player would have tried to renew this recording after
+            // failing to open it. Keep that opportunity before moving down the ranking.
+            val result = if (first.exceptionOrNull() is DeniedAudio) {
+                renewingVideos.put(videoId, Unit)
+                invalidateRecentVideoResponse(videoId)
+                extractionCache.remove(extractionKey(videoId))
+                extract()
+            } else first
+            result.onSuccess { data ->
                     renewingVideos.remove(videoId)
                     val ttl = minOf(60_000L, (data.streamExpiresInSeconds.toLong() - 90L).coerceAtLeast(0L) * 1000L)
                     if (ttl > 0 && data.videoDetails?.videoId == videoId) synchronized(extractionGeneration) {
@@ -341,6 +350,12 @@ object YTPlayerUtils {
                     }
                 }
         }
+    }
+
+    private class DeniedAudio : java.io.IOException("CDN denied the selected recording")
+    private class AudioProbes {
+        val checked = HashMap<String, Boolean>()
+        var denied = false
     }
 
     private data class ResolvedClientAudio(
@@ -367,7 +382,7 @@ object YTPlayerUtils {
         poToken: PoTokenResult?,
         skipValidation: Boolean,
         prioritizeMusicStartup: Boolean,
-        checkedMediaUrls: HashMap<String, Boolean>,
+        checkedMediaUrls: AudioProbes,
     ): ResolvedClientAudio? {
         // 1. Find target format and itag using InnerTube response (which has audioTrack metadata for language selection)
         val targetFormat = findFormat(
@@ -550,11 +565,14 @@ object YTPlayerUtils {
         } else {
             Timber.tag(TAG).d("Skipping n-transform (not required for this client/content)")
         }
-        val checkMusicMedia = fastAnonymousMusic && !skipValidation && !isPrivatelyOwnedTrack
-        if (wasRejected(activeUrl) || (checkMusicMedia || renewing) && !directVerified &&
-            !checkedMediaUrls.getOrPut(activeUrl) { validateStatus(activeUrl, rejectDenied = true) }) {
-            return null
-        }
+        // Use the playback HTTP stack on the first attempt too. The generic probe
+        // accepts expired signatures (403/410), forcing a full player restart.
+        val checkMusicMedia = !skipValidation && !isPrivatelyOwnedTrack
+        if (wasRejected(activeUrl)) return null
+        if ((checkMusicMedia || renewing) && !directVerified &&
+            !checkedMediaUrls.checked.getOrPut(activeUrl) {
+                validateStatus(activeUrl, rejectDenied = true) { checkedMediaUrls.denied = true }
+            }) return null
         return ResolvedClientAudio(format, activeUrl, directVerified, checkMusicMedia || renewing)
     }
 
@@ -789,7 +807,7 @@ object YTPlayerUtils {
         // behavior when a request fails.
         val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val prefetchedResponses = java.util.HashMap<Int, Deferred<PlayerResponse?>>()
-        val checkedMediaUrls = HashMap<String, Boolean>()
+        val checkedMediaUrls = AudioProbes()
         fun queueFallback(index: Int) {
             if (index !in STREAM_FALLBACK_CLIENTS.indices || index in prefetchedResponses) return
             val nextClient = STREAM_FALLBACK_CLIENTS[index]
@@ -953,6 +971,7 @@ object YTPlayerUtils {
 
         if (streamUrl == null) {
             Timber.tag(logTag).e("Could not find stream url")
+            if (checkedMediaUrls.denied) throw DeniedAudio()
             throw Exception("Could not find stream url")
         }
 
@@ -1199,7 +1218,7 @@ object YTPlayerUtils {
         } catch (_: Exception) { false }
     }
 
-    internal fun validateStatus(url: String, rejectDenied: Boolean = false): Boolean {
+    internal fun validateStatus(url: String, rejectDenied: Boolean = false, onDenied: () -> Unit = {}): Boolean {
         Timber.tag(logTag).d("Validating stream URL status via GET Range bytes=0-0")
         try {
             val code = if (rejectDenied) {
@@ -1210,6 +1229,7 @@ object YTPlayerUtils {
                 YouTube.cookie?.let { requestBuilder.addHeader("Cookie", it) }
                 quickProbeClient.newCall(requestBuilder.build()).execute().use { it.code }
             }
+            if (rejectDenied && code in listOf(401, 403, 404, 410)) onDenied()
             val accepted = code in 200..299 || code == 405 || code == 400 ||
                 !rejectDenied && (code == 403 || code == 410)
             Timber.tag(logTag).d("Stream URL validation: code=$code accepted=$accepted")
