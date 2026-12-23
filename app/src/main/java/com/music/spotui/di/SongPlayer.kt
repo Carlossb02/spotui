@@ -687,6 +687,7 @@ object SongPlayer {
         YTPlayerUtils.clearExtractionCache()
         streamCache.remove(song)
         renewing.remove(song)
+        preloadStates.update { it - song }
         preparedPlayback.remove(song)
         sourceCache.remove(song)
         qualityCache.remove(song)
@@ -1330,7 +1331,10 @@ object SongPlayer {
     // One additional visible-row request while the queue is active. It uses
     // the same matcher, resolution semaphore, readiness and network policy.
     @Volatile private var visiblePreloadTarget: String? = null
-    internal data class PreloadStatus(val bytes:Long=0,val target:Long=0,val state:String="Waiting", val length:Long=0)
+    internal data class PreloadStatus(
+        val bytes: Long = 0, val target: Long = 0, val state: String = "Waiting",
+        val length: Long = 0, val cacheKey: String? = null,
+    )
     private val preloadStates=kotlinx.coroutines.flow.MutableStateFlow<Map<String,PreloadStatus>>(emptyMap())
     internal val preloadStatus=preloadStates.asStateFlow()
     private val resolvedLengths=java.util.concurrent.ConcurrentHashMap<String,Long>()
@@ -1392,9 +1396,10 @@ object SongPlayer {
             try {
                 // Recheck actual disk coverage after eviction, not just the last progress event.
                 val ready = preloadStates.value[song]
-                val cachedUrl = streamCache[song]
-                if (ready?.state == "Ready" && ready.target > 0 && cachedUrl != null) {
-                    val key = playbackCacheKey(song, cachedUrl)
+                if (ready?.state == "Ready" && ready.target > 0 && ready.cacheKey != null) {
+                    // This is the media span we actually wrote, even in fresh-search mode.
+                    // It may suppress a duplicate prefetch but never selects the next recording.
+                    val key = ready.cacheKey
                     if (withContext(Dispatchers.IO) { mediaCache(appContext).isCached(key, 0, ready.target) }) return@launch
                 }
                 fun eligible() = song != currentRequest && (!listed || song in prefetchTargets) &&
@@ -1403,6 +1408,7 @@ object SongPlayer {
                     (!com.music.spotui.data.preferences.isPreloadWifiOnly(appContext) ||
                         !(appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered)
                 var round = 0
+                val emptyReads = EmptyPreloadReads()
                 var reason = "búsqueda"
                 preloadPipeline.prepare(resolve = {
                     if (!eligible()) return@prepare null
@@ -1428,7 +1434,8 @@ object SongPlayer {
                     // as the first audio bytes. Do not even start it until the
                     // foreground track is genuinely READY (not merely queued).
                     if (!awaitCurrentPlaybackReady(headroomMs = 8_000)) return@prepare null
-                    acquireWakeLock(appContext, "spotui:prefetch", 30_000L)
+                    val wakeTag = "spotui:prefetch:" + System.identityHashCode(turn)
+                    acquireWakeLock(appContext, wakeTag, 30_000L)
                     try {
                         // Don't repeatedly cancel a slow first lookup at exactly the same point.
                         withTimeoutOrNull(if (round == 0 && !isNextMusic(song)) 12_000L else 30_000L) {
@@ -1441,7 +1448,7 @@ object SongPlayer {
                             catch (failure: Exception) { Log.d(TAG, "Preload resolution failed", failure); null }
                         }
                     } finally {
-                        releaseWakeLock("spotui:prefetch")
+                        releaseWakeLock(wakeTag)
                     }
                 }, retryResolution = { song in prefetchTargets && eligible() && !playbackResolving && isNetworkAvailable(appContext) },
                     turn = turn, earlier = earlier,
@@ -1468,7 +1475,7 @@ object SongPlayer {
                 }, cache = { url ->
                     if (!eligible()) PreloadWrite.DONE
                     else {
-                        val outcome = cacheQueuedTrack(url, appContext, song)
+                        val outcome = cacheQueuedTrack(url, appContext, song, emptyReads)
                         reason = if (outcome == PreloadWrite.RENEW) "renovar enlace" else "descarga"
                         // A visible row can join the queue while its speculative lookup is running.
                         if (song in prefetchTargets) outcome else PreloadWrite.DONE
@@ -1637,7 +1644,8 @@ object SongPlayer {
 
     /** A settled screen may warm one row independently of the active queue. */
     fun prefetchVisible(songs: List<String>, context: Context) {
-        if (!com.music.spotui.ui.notification.ManualPlaybackRun.visible) return
+        if (!com.music.spotui.ui.notification.ManualPlaybackRun.visible ||
+            !com.music.spotui.data.preferences.useSongLinks(context)) return
         val nextVisible = if (com.music.spotui.data.preferences.getPreloadSongCount(context) > 0) {
             songs.firstOrNull { it.isNotBlank() && it != currentRequest && it !in prefetchTargets }
         } else null
@@ -1759,7 +1767,7 @@ object SongPlayer {
     private fun uriIsYoutubeAudio(url: String) =
         android.net.Uri.parse(url).host?.endsWith(".googlevideo.com") == true
 
-    private suspend fun cacheQueuedTrack(url: String, appContext: Context, song: String): PreloadWrite {
+    private suspend fun cacheQueuedTrack(url: String, appContext: Context, song: String, emptyReads: EmptyPreloadReads): PreloadWrite {
         if (!url.startsWith("http")) {
             val bytes=runCatching {java.io.File(android.net.Uri.parse(url).path.orEmpty()).length()}.getOrDefault(0)
             preloadStates.update { it + (song to PreloadStatus(bytes, bytes, "Downloaded", bytes)) }
@@ -1786,7 +1794,7 @@ object SongPlayer {
             fun publish(bytes: Long, state: String, goal: Long = target) {
                 val length = length()
                 val visibleBytes = if (state == "Loading" && length > 0) bytes.coerceAtMost(length - 1) else bytes
-                val status = PreloadStatus(visibleBytes, goal, state, length)
+                val status = PreloadStatus(visibleBytes, goal, state, length, stableKey)
                 preloadStates.update { it + (query to status) }
             }
             val reader = if (music) com.music.spotui.audio.QueueAudioRead() else null
@@ -1859,7 +1867,9 @@ object SongPlayer {
             val http = generateSequence<Throwable>(failure) { it.cause }
                 .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
                 .firstOrNull()?.responseCode
-            if (http in listOf(401, 403, 404, 410) && song in prefetchTargets &&
+            val stalled = http == null && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) &&
+                emptyReads.shouldRenew(url, old.bytes, failure, isNetworkAvailable(appContext))
+            if ((stalled || http in listOf(401, 403, 404, 410)) && song in prefetchTargets &&
                 song != currentRequest && rejectSignedAudio(song, url, appContext)) {
                 PreloadWrite.RENEW
             } else PreloadWrite.RETRY
@@ -5274,8 +5284,8 @@ object SongPlayer {
             snapshot.first.forEach {song->
                 if (activeKey != null && song.url == currentRequest) return@forEach
                 val status=preloadStates.value[song.url]
-                val bytes=streamCache[song.url]?.let {url->
-                    val key=com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(trackIdRegistry[song.url],url)
+                val writtenKey = status?.cacheKey ?: streamCache[song.url]?.let { playbackCacheKey(song.url, it) }
+                val bytes = writtenKey?.let { key ->
                     mediaCache(context).getCachedBytes(key,0,com.music.spotui.audio.QueuePreloadPolicy.MAX_TRACK_BYTES)
                 } ?: 0L
                 appendLine("${song.title}: ${bytes/1024} KB · ${status?.state ?: "Current / not queued"} · target=${(status?.target ?: 0)/1024} KB")
