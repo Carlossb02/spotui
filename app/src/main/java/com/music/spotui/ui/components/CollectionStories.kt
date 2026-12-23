@@ -87,6 +87,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.ensureActive
 
 @OptIn(ExperimentalGlideComposeApi::class)
 @Composable
@@ -224,10 +225,22 @@ private fun CollectionStoryPager(
         navController.navigate(com.music.spotui.ui.navigation.artistRoute(name, id))
     }
 
-    suspend fun audioFor(song: SongsModel): String? = audioCache.get(song.url)
-        ?: resolveStoryContent(10_000L) {
-            withContext(Dispatchers.IO) { SongPlayer.resolveCollectionStory(song, context.applicationContext) }
-        }?.also { audioCache.put(song.url, it) }
+    val rejectedAudio = remember { ExpiringLruCache<String, String>(8, 4 * 60_000L) }
+    var playingQuery by remember { mutableStateOf<String?>(null) }
+    suspend fun audioFor(song: SongsModel, activePreview: Boolean = false): String? {
+        val rejected = rejectedAudio.get(song.url)
+        audioCache.get(song.url)?.takeUnless { it == rejected }?.let { return it }
+        // A visible story must have time to complete metadata plus the ordered YouTube search.
+        val budget = if (activePreview && !PodcastResumeStore.isEpisode(song.url)) 30_000L else 10_000L
+        return resolveStoryContent(budget) {
+            withContext(Dispatchers.IO) {
+                SongPlayer.resolveCollectionStory(song, context.applicationContext, rejected)
+            }
+        }?.also {
+            rejectedAudio.remove(song.url)
+            audioCache.put(song.url, it)
+        }
+    }
 
     fun episodeVideoId(song: SongsModel): String? = song.url.takeIf { it.startsWith("yt_ep:") }
         ?.removePrefix("yt_ep:")?.substringBefore('|')?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }
@@ -253,7 +266,7 @@ private fun CollectionStoryPager(
         }?.also { canvasCache.put(id, it) }
     }
     suspend fun mediaFactory(video: Boolean = false) = withContext(Dispatchers.IO) {
-        ProgressiveMediaSource.Factory(StoryMediaCache.factory(context.applicationContext, video))
+        ProgressiveMediaSource.Factory(StoryMediaCache.factory(context.applicationContext, video, music = !video && podcast == null))
     }
 
     fun restoreStoryAudio(): Boolean {
@@ -272,7 +285,16 @@ private fun CollectionStoryPager(
             override fun onPlaybackStateChanged(playbackState: Int) { status = playbackState }
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
             override fun onPlayerError(error: PlaybackException) {
-                if (!restoreStoryAudio()) failure = true
+                if (restoreStoryAudio()) return
+                val code = generateSequence<Throwable>(error) { it.cause }
+                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.responseCode
+                val query = playingQuery
+                if (query != null && code in listOf(401, 403, 404, 410)) {
+                    audioCache.get(query)?.let { rejectedAudio.put(query, it) }
+                    audioCache.remove(query)
+                }
+                failure = true
             }
         }
         val observer = LifecycleEventObserver { _, event ->
@@ -316,7 +338,8 @@ private fun CollectionStoryPager(
         val song = active
         val videoId = episodeVideoId(song)
         val preview = videoId?.let { id -> async { videoFor(id) } }
-        val audio = audioFor(song)
+        playingQuery = song.url
+        val audio = audioFor(song, activePreview = true)
         if (audio.isNullOrBlank()) {
             preview?.cancel()
             failure = true
@@ -542,7 +565,7 @@ private fun CollectionStoryPager(
 internal object StoryMediaCache {
     private var cache: androidx.media3.datasource.cache.SimpleCache? = null
 
-    @Synchronized fun factory(context: android.content.Context, video: Boolean): androidx.media3.datasource.DataSource.Factory {
+    @Synchronized fun factory(context: android.content.Context, video: Boolean, music: Boolean = false): androidx.media3.datasource.DataSource.Factory {
         val upstream = if (video) DefaultDataSource.Factory(context,
             androidx.media3.datasource.DefaultHttpDataSource.Factory().setUserAgent(PodcastVideoStreams.USER_AGENT))
         else DefaultDataSource.Factory(context)
@@ -553,6 +576,7 @@ internal object StoryMediaCache {
                 androidx.media3.database.StandaloneDatabaseProvider(context),
             )
         }.getOrNull()?.also { cache = it } ?: return upstream
+        if (music) return SongPlayer.storyMusicFactory(context, store)
         return androidx.media3.datasource.cache.CacheDataSource.Factory()
             .setCache(store)
             .setUpstreamDataSourceFactory(upstream)
@@ -693,7 +717,8 @@ private suspend fun resolveStoryContent(timeoutMs: Long, resolve: suspend () -> 
         try {
             resolve()
         } catch (cancelled: CancellationException) {
-            throw cancelled
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            null
         } catch (failure: Exception) {
             android.util.Log.d("CollectionStories", "Preview source unavailable", failure)
             null
