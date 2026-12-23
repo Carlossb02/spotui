@@ -1,6 +1,6 @@
 package com.music.spotui.ui.notification
 
-/** Lifetime of a run opened from the Activity. A service bind cannot open a run. */
+/** Lifetime of a run opened from the Activity or an explicit playback command. A service bind cannot open a run. */
 internal object ManualPlaybackRun {
     @Volatile var opened = false
         private set
@@ -8,6 +8,8 @@ internal object ManualPlaybackRun {
         private set
     var foregroundGeneration = 0L
         private set
+
+    fun startFromController() { opened = true }
 
     fun show() {
         foregroundGeneration++

@@ -83,7 +83,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -161,7 +161,10 @@ private fun CollectionStoryPager(
     val videoCache = remember { ExpiringLruCache<String, String>(8, 4 * 60_000L) }
     val lookupScope = rememberCoroutineScope()
     val videoLookups = remember(lookupScope) { SharedWork<String, String?>(lookupScope) }
-    val player = remember {
+    // Only the visible player owns audio focus. The other holds the next clipped source.
+    val page = pager.settledPage
+    val slots = remember { Array(2) { StorySlot() } }
+    val players = remember { List(2) {
         ExoPlayer.Builder(context).setLoadControl(
             DefaultLoadControl.Builder().setBufferDurationsMs(2_500, 12_000, 350, 700).build(),
         ).build().apply {
@@ -169,7 +172,10 @@ private fun CollectionStoryPager(
             setHandleAudioBecomingNoisy(true)
             repeatMode = Player.REPEAT_MODE_ONE
         }
-    }
+    } }
+    val player = players[page % 2]
+    val slot = slots[page % 2]
+    val lookups = remember { mutableMapOf<String, Job>() }
     var foreground by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     var muted by remember { mutableStateOf(restoredIndex >= 0 && resumeMuted) }
     var artistMenu by remember { mutableStateOf(false) }
@@ -188,7 +194,6 @@ private fun CollectionStoryPager(
     var failure by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var restore by remember { mutableStateOf<(() -> Unit)?>(null) }
-    val page = pager.settledPage
     var audioAttempt by remember(page) { mutableIntStateOf(0) }
     val active = clips[page % clips.size]
     val canPlayPreview = foreground && !pager.isScrollInProgress && !paused && menu == null && savedIn == null && !artistMenu
@@ -285,6 +290,12 @@ private fun CollectionStoryPager(
         return true
     }
 
+    DisposableEffect(players) {
+        onDispose {
+            players.forEach { it.release() }
+            restore?.invoke()
+        }
+    }
     DisposableEffect(player, lifecycle) {
         val events = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) { status = playbackState }
@@ -315,11 +326,10 @@ private fun CollectionStoryPager(
         onDispose {
             lifecycle.removeObserver(observer)
             player.removeListener(events)
-            player.release()
-            restore?.invoke()
+            player.pause()
         }
     }
-    LaunchedEffect(muted) { player.volume = if (muted) 0f else 1f }
+    LaunchedEffect(player, muted) { player.volume = if (muted) 0f else 1f }
     LaunchedEffect(page, preparedPage, playPreview) { player.playWhenReady = playPreview }
     LaunchedEffect(page, foreground) {
         canvas = if (foreground) canvasFor(active)?.let { page to it } else null
@@ -335,76 +345,91 @@ private fun CollectionStoryPager(
     LaunchedEffect(page, audioAttempt) {
         preparedPage = null
         player.playWhenReady = false
-        player.stop()
-        player.clearMediaItems()
+        val warm = slot.url == active.url && audioAttempt == 0 && player.playerError == null &&
+            player.playbackState in listOf(Player.STATE_BUFFERING, Player.STATE_READY)
+        slot.url = null
+        if (!warm) {
+            player.stop()
+            player.clearMediaItems()
+        }
+        status = player.playbackState
         progress = 0f
         failure = false
         hasVideo = false
         audioFallback = null
         val song = active
         val videoId = episodeVideoId(song)
-        val preview = videoId?.let { id -> async { videoFor(id) } }
         playingQuery = song.url
-        val audio = audioFor(song, activePreview = true)
-        if (audio.isNullOrBlank()) {
-            preview?.cancel()
-            failure = true
-            return@LaunchedEffect
-        }
-        val factory = mediaFactory()
-        val videoFactory = videoId?.let { mediaFactory(video = true) }
-        fun source(url: String) = factory.createMediaSource(MediaItem.fromUri(url))
-        // Music can open directly at the clip, without preparing the full stream first.
-        val knownDuration = if (videoId == null && audioAttempt == 0) song.durationMs.toLong().takeIf { it > 0 } else null
-        var seekable = true
-        val actualDuration = durationCache.get(audio) ?: knownDuration ?: run {
-            player.setMediaSource(source(audio))
-            player.prepare()
-            withTimeoutOrNull(6_000L) {
-                while (!failure && (player.duration <= 0 || !player.isCurrentMediaItemSeekable)) {
-                    if (videoId == null && player.playbackState == Player.STATE_READY) break
-                    delay(50)
-                }
-                seekable = player.isCurrentMediaItemSeekable
-                if (failure) null else storyDuration(player.duration, song.durationMs.toLong(), seekable, videoId != null)
-            }?.also { if (seekable) durationCache.put(audio, it) }
-        }
-        if (actualDuration == null) {
-            preview?.cancel()
-            player.stop()
-            failure = true
-            return@LaunchedEffect
-        }
-        val start = if (seekable) storyStartPosition(actualDuration) else 0L
-        fun clip(media: MediaSource): MediaSource = ClippingMediaSource.Builder(media)
-            .setStartPositionMs(start).setEndPositionMs(start + STORY_DURATION_MS).build()
-        fun selectMedia(video: String?, position: Long) {
-            val audioSource = source(audio)
-            audioFallback = if (video != null) clip(source(audio)) else null
-            hasVideo = video != null
-            val media = if (video == null) audioSource else MergingMediaSource(
-                true, audioSource, FilteringMediaSource(
-                    checkNotNull(videoFactory).createMediaSource(MediaItem.fromUri(video)), C.TRACK_TYPE_VIDEO,
-                ),
-            )
-            player.setMediaSource(clip(media), position)
-            player.prepare()
+        if (warm) {
+            audioFallback = slot.fallback
+            hasVideo = audioFallback != null
+            slot.fallback = null
+            if (restore == null) restore = SongPlayer.pauseForCollectionStories()
+            preparedPage = page
             player.playWhenReady = latestCanPlayPreview
-        }
-        if (restore == null) restore = SongPlayer.pauseForCollectionStories()
-        val target = if (page == initialPage) pendingPosition.coerceIn(
-            0L, (minOf(actualDuration, STORY_DURATION_MS) - 1L).coerceAtLeast(0L)
-        ) else 0L
-        pendingPosition = 0L
-        val readyVideo = if (preview?.isCompleted == true) preview.await() else null
-        selectMedia(readyVideo, target)
-        preparedPage = page
-        if (readyVideo == null) {
-            val lateVideo = preview?.await()
-            if (lateVideo != null && !failure) {
-                val position = player.currentPosition.coerceIn(0L,
-                    (minOf(actualDuration, STORY_DURATION_MS) - 1L).coerceAtLeast(0L))
-                selectMedia(lateVideo, position)
+        } else {
+            val preview = videoId?.let { id -> async { videoFor(id) } }
+            val audio = audioFor(song, activePreview = true)
+            if (audio.isNullOrBlank()) {
+                preview?.cancel()
+                failure = true
+                return@LaunchedEffect
+            }
+            val factory = mediaFactory()
+            val videoFactory = videoId?.let { mediaFactory(video = true) }
+            fun source(url: String) = factory.createMediaSource(MediaItem.fromUri(url))
+            // Music can open directly at the clip, without preparing the full stream first.
+            val knownDuration = if (videoId == null && audioAttempt == 0) song.durationMs.toLong().takeIf { it > 0 } else null
+            var seekable = true
+            val actualDuration = durationCache.get(audio) ?: knownDuration ?: run {
+                player.setMediaSource(source(audio))
+                player.prepare()
+                withTimeoutOrNull(6_000L) {
+                    while (!failure && (player.duration <= 0 || !player.isCurrentMediaItemSeekable)) {
+                        if (videoId == null && player.playbackState == Player.STATE_READY) break
+                        delay(50)
+                    }
+                    seekable = player.isCurrentMediaItemSeekable
+                    if (failure) null else storyDuration(player.duration, song.durationMs.toLong(), seekable, videoId != null)
+                }?.also { if (seekable) durationCache.put(audio, it) }
+            }
+            if (actualDuration == null) {
+                preview?.cancel()
+                player.stop()
+                failure = true
+                return@LaunchedEffect
+            }
+            val start = if (seekable) storyStartPosition(actualDuration) else 0L
+            fun clip(media: MediaSource): MediaSource = ClippingMediaSource.Builder(media)
+                .setStartPositionMs(start).setEndPositionMs(start + STORY_DURATION_MS).build()
+            fun selectMedia(video: String?, position: Long) {
+                val audioSource = source(audio)
+                audioFallback = if (video != null) clip(source(audio)) else null
+                hasVideo = video != null
+                val media = if (video == null) audioSource else MergingMediaSource(
+                    true, audioSource, FilteringMediaSource(
+                        checkNotNull(videoFactory).createMediaSource(MediaItem.fromUri(video)), C.TRACK_TYPE_VIDEO,
+                    ),
+                )
+                player.setMediaSource(clip(media), position)
+                player.prepare()
+                player.playWhenReady = latestCanPlayPreview
+            }
+            if (restore == null) restore = SongPlayer.pauseForCollectionStories()
+            val target = if (page == initialPage) pendingPosition.coerceIn(
+                0L, (minOf(actualDuration, STORY_DURATION_MS) - 1L).coerceAtLeast(0L)
+            ) else 0L
+            pendingPosition = 0L
+            val readyVideo = if (preview?.isCompleted == true) preview.await() else null
+            selectMedia(readyVideo, target)
+            preparedPage = page
+            if (readyVideo == null) {
+                val lateVideo = preview?.await()
+                if (lateVideo != null && !failure) {
+                    val position = player.currentPosition.coerceIn(0L,
+                        (minOf(actualDuration, STORY_DURATION_MS) - 1L).coerceAtLeast(0L))
+                    selectMedia(lateVideo, position)
+                }
             }
         }
         // Watch subsequent stalls too, including a stalled network read on a loop.
@@ -417,41 +442,69 @@ private fun CollectionStoryPager(
             } ?: true
             if (stalled && !restoreStoryAudio()) {
                 player.stop()
-                durationCache.remove(audio)
+                audioCache.get(song.url)?.let { durationCache.remove(it) }
                 audioCache.remove(song.url)
                 failure = true
             }
         }
     }
     LaunchedEffect(page, foreground) {
-        if (!foreground || clips.size < 2 || (podcast == null && !com.music.spotui.data.preferences.useSongLinks(context))) return@LaunchedEffect
-        val next = clips[(page + 1) % clips.size]
-        coroutineScope {
-            launch { canvasFor(next) }
-            launch { episodeVideoId(next)?.let { videoFor(it) } }
-            launch {
-                val url = audioFor(next) ?: return@launch
-                val factory = mediaFactory()
-                val probe = ExoPlayer.Builder(context).build()
-                try {
-                    probe.setMediaSource(factory.createMediaSource(MediaItem.fromUri(url)))
-                    probe.prepare()
-                    val length = withTimeoutOrNull(6_000L) {
-                        while (probe.duration <= 0 && probe.playerError == null) delay(50)
-                        probe.duration.takeIf { it > 0 && probe.isCurrentMediaItemSeekable }
-                    } ?: return@launch
-                    durationCache.put(url, length)
-                    val start = storyStartPosition(length)
-                    probe.setMediaSource(ClippingMediaSource.Builder(factory.createMediaSource(MediaItem.fromUri(url)))
-                        .setStartPositionMs(start).setEndPositionMs(start + STORY_DURATION_MS).build())
-                    probe.prepare()
-                    delay(7_000L)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    android.util.Log.d("CollectionStories", "Could not preload next story", failure)
-                } finally { probe.release() }
+        val upcoming = if (foreground && (podcast != null ||
+            com.music.spotui.data.preferences.useSongLinks(context)))
+            storyLookahead(page, clips.size).map { clips[it] } else emptyList()
+        // A swipe must not cancel an in-flight lookup just as the visible player joins it.
+        val keep = upcoming.map { it.url } + if (foreground) listOf(active.url) else emptyList()
+        for (key in lookups.keys.toList()) if (key !in keep) lookups.remove(key)?.cancel()
+        val spare = players[1 - page % 2]
+        val ahead = slots[1 - page % 2]
+        ahead.url = null
+        ahead.fallback = null
+        spare.pause()
+        spare.stop()
+        spare.clearMediaItems()
+        val next = upcoming.firstOrNull() ?: return@LaunchedEffect
+        upcoming.forEachIndexed { index, song ->
+            if (lookups[song.url]?.isActive != true) {
+                lookups[song.url] = lookupScope.launch {
+                    if (index > 0) delay(850)
+                    launch { canvasFor(song) }
+                    launch { episodeVideoId(song)?.let { videoFor(it) } }
+                    audioFor(song)
+                }
             }
+        }
+        while (audioCache.get(next.url) == null && lookups[next.url]?.isActive == true) delay(40)
+        val url = audioCache.get(next.url) ?: return@LaunchedEffect
+        try {
+            val factory = mediaFactory()
+            fun source() = factory.createMediaSource(MediaItem.fromUri(url))
+            val episode = PodcastResumeStore.isEpisode(next.url)
+            val length = durationCache.get(url) ?: next.durationMs.toLong().takeIf { !episode && it > 0 } ?: run {
+                spare.setMediaSource(source())
+                spare.prepare()
+                withTimeoutOrNull(6_000L) {
+                    while (spare.duration <= 0 && spare.playerError == null) delay(50)
+                    spare.duration.takeIf { it > 0 && spare.isCurrentMediaItemSeekable }
+                }?.also { durationCache.put(url, it) } ?: run { spare.stop(); return@LaunchedEffect }
+            }
+            val start = storyStartPosition(length)
+            fun clipped(media: MediaSource) = ClippingMediaSource.Builder(media)
+                .setStartPositionMs(start).setEndPositionMs(start + STORY_DURATION_MS).build()
+            val id = episodeVideoId(next)
+            val video = id?.let { videoFor(it) }
+            val media = if (video != null) {
+                val stream = mediaFactory(video = true).createMediaSource(MediaItem.fromUri(video))
+                ahead.fallback = clipped(source())
+                MergingMediaSource(true, source(), FilteringMediaSource(stream, C.TRACK_TYPE_VIDEO))
+            } else source()
+            spare.setMediaSource(clipped(media))
+            spare.prepare()
+            ahead.url = next.url
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            spare.stop()
+            android.util.Log.d("CollectionStories", "Could not preload next story", error)
         }
     }
     LaunchedEffect(page, foreground, playing) {
@@ -537,11 +590,6 @@ private fun CollectionStoryPager(
                         }) { Icon(Icons.Default.Share, "Compartir", tint = Color.White) }
                         IconButton(onClick = { menu = song }) { Icon(Icons.Default.MoreVert, "Más opciones", tint = Color.White) }
                     }
-                    if (selected && failure) {
-                        TextButton(onClick = { audioCache.remove(active.url); audioAttempt++ }) {
-                            Text("Reintentar audio", color = Color.White)
-                        }
-                    }
                     val saved = if (selected) rememberTrackSaved(song, false) else false
                     val label = if (PodcastResumeStore.isEpisode(song.url)) "Escuchar episodio" else "Escuchar canción"
                     Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color.White.copy(alpha = .14f))
@@ -585,6 +633,10 @@ private fun CollectionStoryPager(
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private class StorySlot(var url: String? = null, var fallback: MediaSource? = null)
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 internal object StoryMediaCache {
     private var cache: androidx.media3.datasource.cache.SimpleCache? = null
 
