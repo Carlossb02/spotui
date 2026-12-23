@@ -7,6 +7,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CollectionStoryPolicyTest {
+    @Test fun rollingWindowWrapsWithoutPreloadingTheCurrentClip() {
+        assertEquals(emptyList<Int>(), storyLookahead(0, 1))
+        assertEquals(listOf(0), storyLookahead(1, 2))
+        assertEquals(listOf(0, 1), storyLookahead(4, 5))
+        assertEquals(listOf(2, 0), storyLookahead(Int.MAX_VALUE, 3))
+    }
+
     @Test
     fun shuffledStoriesContainOnlyUniquePlayableCollectionItems() {
         val songs = (1..25).map { id -> SongsModel().copy(id = id, url = "track-$id") }

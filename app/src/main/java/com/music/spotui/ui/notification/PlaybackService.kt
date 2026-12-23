@@ -543,9 +543,9 @@ class PlaybackService : MediaLibraryService() {
         val restoredSong = if (currentSongState.queue.value.isEmpty() && !SongPlayer.isResolvingOrPlaying()) {
             com.music.spotui.data.preferences.loadLastPlayback(applicationContext)?.let { (savedSong, positionMs) ->
                 val savedQueue = com.music.spotui.data.preferences.loadLastQueue(applicationContext)
-                val restoredQueue = savedQueue.ifEmpty { listOf(savedSong) }
+                val cursor = com.music.spotui.data.preferences.loadLastQueueIndex(applicationContext, savedQueue, savedSong.id)
+                val (restoredQueue, idx) = resumeQueue(savedSong, savedQueue, cursor)
                 currentSongState.updateQueue(restoredQueue, isManualEdit = true)
-                val idx = com.music.spotui.data.preferences.loadLastQueueIndex(applicationContext, restoredQueue, savedSong.id)
                 currentSongState.updateSongState(savedSong.coverUri, savedSong.title,
                     savedSong.singer, false, savedSong.id, idx, savedSong.album)
                 SongPlayer.setRestorePoint(savedSong.url, positionMs)
@@ -554,6 +554,18 @@ class PlaybackService : MediaLibraryService() {
         } else null
         SongPlayer.ensureCreated(this)
         val base = SongPlayer.exoPlayer ?: return
+        // Publish an idle timeline for legacy browsers, without opening a network
+        // source or taking audio focus. AutoPlayer routes Play through SongPlayer.
+        if (base.mediaItemCount == 0 && !SongPlayer.isResolvingOrPlaying()) {
+            currentBrowseTrack()?.let { track ->
+                val saved = com.music.spotui.data.preferences.loadLastPlayback(applicationContext)
+                val position = saved?.takeIf { it.first.url == track.song.url }?.second?.coerceAtLeast(0L) ?: 0L
+                SongPlayer.registerTracksForResolution(listOf(track.song), applicationContext)
+                val item = playable(track.song)
+                base.playWhenReady = false
+                base.setMediaItem(item.buildUpon().setUri("spotidroid-resume://item/" + track.song.id).build(), position)
+            }
+        }
         base.addListener(playerListener)
 
         // Tapping the notification opens the app (back on the Now Playing screen).
@@ -691,6 +703,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private val mediaControlReceiver: BroadcastReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (!ManualPlaybackRun.opened) return
             android.util.Log.d(
                 "PlaybackService",
                 "BroadcastReceiver: action=${intent.action} extras=${intent.extras?.keySet()}"
@@ -748,6 +761,16 @@ class PlaybackService : MediaLibraryService() {
         private val sessionListeners = java.util.concurrent.CopyOnWriteArraySet<Player.Listener>()
         private val listenerWrappers = java.util.concurrent.ConcurrentHashMap<Player.Listener, Player.Listener>()
 
+        private fun resumeOnly() = base.currentMediaItem?.localConfiguration?.uri?.scheme == "spotidroid-resume"
+
+        override fun prepare() {
+            if (!resumeOnly()) super.prepare()
+        }
+
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            if (playWhenReady) play() else pause()
+        }
+
         override fun getPlaybackState(): Int {
             if (SongPlayer.isCrossfadeActive()) {
                 val incoming = SongPlayer.getSecondaryPlayerForService()
@@ -761,7 +784,7 @@ class PlaybackService : MediaLibraryService() {
                     return Player.STATE_BUFFERING
                 }
             }
-            return super.getPlaybackState()
+            return if (resumeOnly()) Player.STATE_READY else super.getPlaybackState()
         }
 
         override fun getPlayWhenReady(): Boolean {
@@ -912,6 +935,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun play() {
+            ManualPlaybackRun.startFromController()
             SongPlayer.play()
         }
 
@@ -936,11 +960,14 @@ class PlaybackService : MediaLibraryService() {
         // MediaSession/Android Auto seeks use the same pending-seek path as the UI.
         // Forwarding a seek to a stale ExoPlayer item would otherwise lose it.
         override fun seekTo(positionMs: Long) {
-            SongPlayer.seekTo(positionMs)
+            if (resumeOnly() && !SongPlayer.isResolvingOrPlaying()) {
+                currentBrowseTrack()?.let { SongPlayer.setRestorePoint(it.song.url, positionMs) }
+                super.seekTo(positionMs)
+            } else SongPlayer.seekTo(positionMs)
         }
 
         override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
-            if (mediaItemIndex == currentMediaItemIndex) SongPlayer.seekTo(positionMs)
+            if (mediaItemIndex == currentMediaItemIndex) seekTo(positionMs)
         }
 
         override fun pause() {
@@ -1020,11 +1047,14 @@ class PlaybackService : MediaLibraryService() {
 
     /** Advance the in-app queue one step in the given direction and start it. */
     private fun advance(forward: Boolean) {
+        ManualPlaybackRun.startFromController()
         if (forward) SongPlayer.next(applicationContext) else SongPlayer.previous(applicationContext)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? {
-        if (!ManualPlaybackRun.opened || closing) return null
+        // Legacy Auto binds with a placeholder identity. Authorize the real
+        // controller in onConnect, keeping browsing separate from starting playback.
+        if (closing) return null
         initializeSession()
         return mediaSession
     }
@@ -1132,6 +1162,9 @@ class PlaybackService : MediaLibraryService() {
             session: MediaSession,
             controller: MediaSession.ControllerInfo
         ): MediaSession.ConnectionResult {
+            if (!ManualPlaybackRun.opened && controller.packageName != packageName &&
+                !controller.isTrusted && !session.isAutoCompanionController(controller) &&
+                !session.isAutomotiveController(controller)) return MediaSession.ConnectionResult.reject()
             val baseResult = super.onConnect(session, controller)
             val sessionCommands = baseResult.availableSessionCommands.buildUpon()
                 .add(SessionCommand("ACTION_CLOSE", Bundle.EMPTY))
@@ -1200,7 +1233,7 @@ class PlaybackService : MediaLibraryService() {
             val resultParams = LibraryParams.Builder().setExtras(extras)
                 .setRecent(params?.isRecent == true).setOffline(params?.isOffline == true)
                 .setSuggested(params?.isSuggested == true).build()
-            return Futures.immediateFuture(LibraryResult.ofItem(folder(ROOT, getString(R.string.app_name), logoUri), resultParams))
+            return Futures.immediateFuture(LibraryResult.ofItem(folder(if (params?.isRecent == true) "auto_resume" else ROOT, getString(R.string.app_name), logoUri), resultParams))
         }
 
         override fun onGetChildren(
@@ -1228,7 +1261,8 @@ class PlaybackService : MediaLibraryService() {
             browser: MediaSession.ControllerInfo,
             mediaId: String,
         ): ListenableFuture<LibraryResult<MediaItem>> = Futures.immediateFuture(
-            trackById.get(mediaId)?.let { LibraryResult.ofItem(playable(it.song, mediaId), null) }
+            (trackById.get(mediaId) ?: currentBrowseTrack()?.takeIf { mediaId == "song/" + it.song.id })
+                ?.let { LibraryResult.ofItem(playable(it.song, mediaId), null) }
                 ?: folderById.get(mediaId)?.let { LibraryResult.ofItem(it, null) }
                 ?: LibraryResult.ofError(androidx.media3.session.SessionError.ERROR_BAD_VALUE),
         )
@@ -1244,14 +1278,19 @@ class PlaybackService : MediaLibraryService() {
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             val requested = mediaItems.getOrNull(startIndex) ?: mediaItems.firstOrNull()
-            val selection = requested?.let { trackById.get(it.mediaId) }
+            val selection = requested?.let { item ->
+                currentBrowseTrack()?.takeIf { item.mediaId == "song/" + it.song.id }
+                    ?: trackById.get(item.mediaId)
+            }
             val resolvedQueue: List<MediaItem>
             val resolvedIndex: Int
             if (selection != null) {
+                ManualPlaybackRun.startFromController()
                 val song = selection.song
+                SongPlayer.registerTracksForResolution(listOf(song), applicationContext)
                 currentSongState.updateQueue(selection.queue, startSongId = song.id)
                 val queue = currentSongState.queue.value
-                val idx = queue.indexOfFirst { it === song }.coerceAtLeast(0)
+                val idx = queue.indexOfFirst { it.url == song.url }.coerceAtLeast(0)
                 currentSongState.updateSongState(
                     song.coverUri, song.title, song.singer, true,
                     song.id, idx, song.album,
@@ -1261,8 +1300,8 @@ class PlaybackService : MediaLibraryService() {
                 }
                 ensureCurrentArtwork()
                 SongPlayer.playSong(song.url, applicationContext, "song/${song.id}")
-                resolvedQueue = queue.map { playable(it) }
-                resolvedIndex = idx
+                resolvedQueue = listOf(playable(song))
+                resolvedIndex = 0
             } else {
                 resolvedQueue = mediaItems
                 resolvedIndex = startIndex.coerceAtLeast(0)
@@ -1288,7 +1327,7 @@ class PlaybackService : MediaLibraryService() {
                     .takeIf { it != 0 } ?: persisted?.first?.id
                 val idx = currentSongState.currentQueueIndex().takeIf { it in currentQueue.indices }
                     ?: com.music.spotui.data.preferences.loadLastQueueIndex(applicationContext, currentQueue, curId ?: 0)
-                val items = currentQueue.map { playable(it) }
+                val items = listOf(playable(currentQueue[idx]))
                 val song = currentQueue[idx]
                 val position = if (currentSongState.queue.value.isNotEmpty())
                     SongPlayer.getCurrentPosition().coerceAtLeast(0L)
@@ -1302,12 +1341,13 @@ class PlaybackService : MediaLibraryService() {
                     )
                 }
                 if (isForPlayback) {
+                    ManualPlaybackRun.startFromController()
                     ensureCurrentArtwork()
                     if (position > 0L) SongPlayer.setRestorePoint(song.url, position)
                     SongPlayer.playSong(song.url, applicationContext, "song/${song.id}")
                 }
                 return Futures.immediateFuture(
-                    MediaSession.MediaItemsWithStartPosition(items, idx, position)
+                    MediaSession.MediaItemsWithStartPosition(items, 0, position)
                 )
             }
             return super.onPlaybackResumption(mediaSession, controller, isForPlayback)
@@ -1365,7 +1405,9 @@ class PlaybackService : MediaLibraryService() {
                     folder(NODE_LIBRARY, "Biblioteca")
                 )
 
-                parentId == NODE_HOME -> listOf(
+                parentId == "auto_resume" -> listOfNotNull(resumeItem())
+                parentId == NODE_HOME -> listOfNotNull(
+                    resumeItem(),
                     folder(NODE_RECENTS, "Escuchado recientemente"),
                     folder(NODE_PINNED, "Fijados"),
                     folder(NODE_LIKED, "Canciones que te gustan"),
@@ -1410,11 +1452,17 @@ class PlaybackService : MediaLibraryService() {
                     com.music.spotui.data.preferences.getLocalSongs(applicationContext)
                 )
 
-                parentId == NODE_PODCASTS ->
-                    com.music.spotui.data.preferences.SubscribedPodcastPref
+                parentId == "auto_episodes" -> registerTracks(parentId, recentEpisodes())
+
+                parentId == NODE_PODCASTS -> {
+                    val shows = com.music.spotui.data.preferences.SubscribedPodcastPref
                         .getSubscribedPodcasts(applicationContext)
                         .filter { it.id.isNotBlank() && !it.id.startsWith("itunes:") }
-                        .map { show ->
+                    val recent = recentEpisodes()
+                    val shortcut = if (recent.isEmpty()) emptyList() else listOf(
+                        folder("auto_episodes", "Últimos episodios", recent.first().coverUri)
+                    )
+                    shortcut + shows.map { show ->
                             folder(
                                 "podcast/${android.net.Uri.encode(show.id)}",
                                 show.name,
@@ -1422,7 +1470,8 @@ class PlaybackService : MediaLibraryService() {
                                 mediaType = MediaMetadata.MEDIA_TYPE_PODCAST,
                                 subtitle = show.publisher,
                             )
-                        }
+                    }
+                }
 
                 parentId.startsWith("podcast/") -> {
                     val id = parentId.removePrefix("podcast/")
@@ -1433,12 +1482,18 @@ class PlaybackService : MediaLibraryService() {
                     else {
                         // Return the first YouTube page quickly. Do not wait for all
                         // podcast continuations while the driver is browsing.
-                        val episodes = kotlinx.coroutines.withTimeoutOrNull(7_500L) {
-                            com.music.spotui.providers.PodcastProvider
-                                .getShowEpisodesFlow(show.id, show.name)
-                                .firstOrNull { it.isNotEmpty() }
-                        }.orEmpty()
-                        registerTracks(parentId, episodes)
+                        val cached = com.music.spotui.data.api.FollowingReleaseFeed
+                            .cachedEpisodes(applicationContext, listOf(show.id))
+                        val episodes = try {
+                            kotlinx.coroutines.withTimeoutOrNull(if (cached.isEmpty()) 7_000L else 1_500L) {
+                                com.music.spotui.providers.PodcastProvider
+                                    .getShowEpisodesFlow(show.id, show.name)
+                                    .firstOrNull { it.isNotEmpty() }
+                            }
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) { null }
+                        registerTracks(parentId, episodes ?: cached)
                     }
                 }
 
@@ -1570,6 +1625,22 @@ class PlaybackService : MediaLibraryService() {
             }
         }
         return latest
+    }
+
+    private fun recentEpisodes(): List<SongsModel> {
+        val ids = com.music.spotui.data.preferences.SubscribedPodcastPref
+            .getSubscribedPodcasts(applicationContext).map { it.id }
+        return com.music.spotui.data.api.FollowingReleaseFeed.cachedEpisodes(applicationContext, ids).take(100)
+    }
+
+    private fun currentBrowseTrack(): BrowseTrack? {
+        val queue = currentSongState.queue.value
+        val index = currentSongState.currentQueueIndex()
+        return if (index in queue.indices) BrowseTrack(queue, index) else null
+    }
+
+    private fun resumeItem(): MediaItem? = currentBrowseTrack()?.let { track ->
+        playable(track.song).also { trackById.put(it.mediaId, track) }
     }
 
     private fun registerTracks(parentId: String, songs: List<SongsModel>): List<MediaItem> {

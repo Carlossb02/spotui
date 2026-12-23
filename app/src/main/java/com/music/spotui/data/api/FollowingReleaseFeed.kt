@@ -26,6 +26,28 @@ internal data class FollowingFeedState<T>(val items: List<T> = emptyList(), val 
 /** Cached, bounded background discovery. Only tiny read watermarks enter device sync. */
 internal class FollowingReleaseFeed(private val context: Context, private val scope: CoroutineScope) {
     companion object {
+        private const val CACHE_NAME = "followed_release_cache_v2"
+
+        // A car browser can read recent episodes without starting the refresh collector.
+        fun cachedEpisodes(context: Context, showIds: List<String>, now: Long = System.currentTimeMillis()): List<SongsModel> {
+            val store = context.getSharedPreferences(CACHE_NAME, 0)
+            return showIds.flatMap { id ->
+                val data = store.getString("podcast:" + id, null) ?: return@flatMap emptyList()
+                val rows = runCatching { JSONObject(data).optJSONArray("rows") }.getOrNull()
+                decodeEpisodes(rows, now).filter { it.showId == id }
+            }.sortedByDescending { it.publishedAt }.distinctBy { it.song.url }.map { it.song }
+        }
+
+        private fun decodeEpisodes(rows: JSONArray?, now: Long): List<FollowedEpisode> {
+            if (rows == null) return emptyList()
+            return (0 until rows.length()).mapNotNull { runCatching { episode(rows.getJSONObject(it)) }.getOrNull() }
+                .filter { withinLastMonth(it.publishedAt, now) }
+        }
+
+        private fun episode(o: JSONObject) = FollowedEpisode(SongsModel(o.getInt("id"),o.getString("title"),o.getString("album"),
+            o.getString("singer"),o.getString("cover"),o.getString("url"), durationMs=o.optInt("duration"),
+            description=o.optString("description"),releaseDate=o.optString("date")),o.getString("show"),o.getLong("published"))
+
         @Volatile private var shared:FollowingReleaseFeed?=null
         fun stopRefresh() { shared?.cancelRefresh() }
         @Synchronized fun get(context:Context):FollowingReleaseFeed = shared ?: FollowingReleaseFeed(
@@ -43,7 +65,7 @@ internal class FollowingReleaseFeed(private val context: Context, private val sc
     private val musicState = MutableStateFlow(FollowingFeedState<FollowedMusicRelease>())
     val podcasts = podcastState.asStateFlow()
     val music = musicState.asStateFlow()
-    private val cache = context.getSharedPreferences("followed_release_cache_v2", 0)
+    private val cache = context.getSharedPreferences(CACHE_NAME, 0)
     private val dates = context.getSharedPreferences("episode_publication_times_v1", 0)
     private val permits = Semaphore(2)
     private val datePermits = Semaphore(2)
@@ -87,17 +109,12 @@ internal class FollowingReleaseFeed(private val context: Context, private val sc
         musicState.update { it.copy(loading = false) }
     }
 
-    private fun episode(o: JSONObject) = FollowedEpisode(SongsModel(o.getInt("id"),o.getString("title"),o.getString("album"),
-        o.getString("singer"),o.getString("cover"),o.getString("url"), durationMs=o.optInt("duration"),
-        description=o.optString("description"),releaseDate=o.optString("date")),o.getString("show"),o.getLong("published"))
     private fun wire(e: FollowedEpisode) = JSONObject().put("id",e.song.id).put("title",e.song.title).put("album",e.song.album)
         .put("singer",e.song.singer).put("cover",e.song.coverUri).put("url",e.song.url).put("duration",e.song.durationMs)
         .put("description",e.song.description).put("date",e.song.releaseDate).put("show",e.showId).put("published",e.publishedAt)
     private fun cachedRows(key: String): JSONObject? = runCatching { JSONObject(cache.getString(key,null) ?: return null) }.getOrNull()
-    private fun episodes(key: String, now: Long): List<FollowedEpisode> = cachedRows(key)?.optJSONArray("rows")?.let { rows ->
-        (0 until rows.length()).mapNotNull { runCatching { episode(rows.getJSONObject(it)) }.getOrNull() }
-            .filter { withinLastMonth(it.publishedAt,now) }
-    }.orEmpty()
+    private fun episodes(key: String, now: Long): List<FollowedEpisode> =
+        decodeEpisodes(cachedRows(key)?.optJSONArray("rows"), now)
 
     private suspend fun loadPodcasts(shows: List<PodcastModel>, now: Long, force: Boolean) = coroutineScope {
         val ids = shows.map { it.id }.toSet()

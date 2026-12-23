@@ -12,6 +12,9 @@ internal fun collectionStoryItems(songs: List<SongsModel>, random: Random = Rand
     songs.asSequence().filter(::supportsCollectionStory).distinctBy { it.url }.toList()
         .shuffled(random)
 
+internal fun storyLookahead(page: Int, size: Int): List<Int> =
+    (1..minOf(2, size - 1)).map { ((page.toLong() + it) % size).toInt() }
+
 internal fun storyStartPosition(durationMs: Long): Long =
     ((durationMs - STORY_DURATION_MS) / 2).coerceAtLeast(0L)
 
