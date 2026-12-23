@@ -29,6 +29,9 @@ import java.net.Proxy
  * resolve the audio stream) and the NewPipe fallback deobfuscation.
  */
 object YouTube {
+    class SearchRefused(val status: Int, val retryAfter: String?) :
+        java.io.IOException("YouTube search HTTP " + status)
+
     private val innerTube = InnerTube()
 
     var locale: YouTubeLocale
@@ -68,7 +71,18 @@ object YouTube {
         }
 
     suspend fun search(query: String, filter: SearchFilter): Result<SearchResult> = runCatching {
-        val response = innerTube.search(WEB_REMIX, query, filter.value).body<SearchResponse>()
+        val http = try {
+            innerTube.search(WEB_REMIX, query, filter.value)
+        } catch (failure: io.ktor.client.plugins.ResponseException) {
+            val status = failure.response.status.value
+            if (status in listOf(403, 429, 503)) throw SearchRefused(status, failure.response.headers["Retry-After"])
+            throw failure
+        }
+        if (http.headers["Content-Type"]?.startsWith("text/html", ignoreCase = true) == true) {
+            http.bodyAsText()
+            throw SearchRefused(http.status.value, http.headers["Retry-After"])
+        }
+        val response = http.body<SearchResponse>()
         val contents = response.contents?.tabbedSearchResultsRenderer?.tabs?.firstOrNull()
             ?.tabRenderer?.content?.sectionListRenderer?.contents.orEmpty()
 

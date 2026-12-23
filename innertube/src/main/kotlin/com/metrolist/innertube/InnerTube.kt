@@ -33,6 +33,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  */
 @OptIn(ExperimentalEncodingApi::class)
 class InnerTube {
+    private val connections = okhttp3.ConnectionPool(10, 5, java.util.concurrent.TimeUnit.MINUTES)
     private var httpClient = createClient()
 
     var locale = YouTubeLocale(
@@ -80,13 +81,7 @@ class InnerTube {
         engine {
             config {
                 // Connection pool settings for better connection reuse
-                connectionPool(
-                    okhttp3.ConnectionPool(
-                        10, // maxIdleConnections
-                        5, // keepAliveDuration
-                        java.util.concurrent.TimeUnit.MINUTES
-                    )
-                )
+                connectionPool(connections)
                 
                 // Timeout configurations
                 connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -195,6 +190,18 @@ class InnerTube {
         params: String? = null,
         continuation: String? = null,
     ) = withRetry {
+        try {
+            searchRequest(client, query, params, continuation)
+        } catch (failure: IOException) {
+            // Retire stale idle sockets after a transport failure, never on a server refusal.
+            // Active streams, credentials, proxy and rate limits stay intact.
+            if (failure !is java.net.UnknownHostException && failure !is javax.net.ssl.SSLException)
+                connections.evictAll()
+            throw failure
+        }
+    }
+
+    private suspend fun searchRequest(client: YouTubeClient, query: String?, params: String?, continuation: String?) =
         httpClient.post("search") {
             ytClient(client, setLogin = useLoginForBrowse)
             setBody(
@@ -211,7 +218,6 @@ class InnerTube {
             parameter("continuation", continuation)
             parameter("ctoken", continuation)
         }
-    }
 
     suspend fun player(
         client: YouTubeClient,
