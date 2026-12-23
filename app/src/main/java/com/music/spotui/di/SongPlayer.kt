@@ -1195,7 +1195,11 @@ object SongPlayer {
                 startPrefetch()
                 startPositionWatch()
             } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
+                currentCoroutineContext().ensureActive()
+                withContext(Dispatchers.Main) {
+                    if (playbackGeneration.get() == requestGeneration && playbackResolving)
+                        finishFailedPlayback(song, "Se interrumpió la búsqueda de audio. Pulsa reproducir para reintentar.")
+                }
             } catch (e: Exception) {
                 if (playbackGeneration.get() != requestGeneration) return@launch
                 Log.e(TAG, "playSong failed for query: $song", e)
@@ -1940,9 +1944,29 @@ object SongPlayer {
             null
         }
         try {
-            val shared = streamResolutions.result(song) { resolve() }
-            // A foreground request may inherit a one-attempt speculative miss.
-            val value = shared.value ?: if ((forPlayback || isNextMusic(song)) && shared.reused) streamResolutions.await(song) { resolve() } else null
+            suspend fun lookup(): String? {
+                val shared = streamResolutions.result(song) { resolve() }
+                // A foreground request may inherit a one-attempt speculative miss.
+                return shared.value ?: if ((forPlayback || isNextMusic(song)) && shared.reused)
+                    streamResolutions.await(song) { resolve() } else null
+            }
+            val value = if (!forPlayback || com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)) {
+                lookup()
+            } else awaitMusicResolution(
+                onInterrupted = {
+                    recordAudioIncident("Búsqueda compartida interrumpida · reintentando")
+                    if (currentRequest == song) updateResolveStatus(true, "Reintentando búsqueda…")
+                },
+                onTimeout = {
+                    if (currentRequest == song) {
+                        val phase = boundState?.resolveStatus?.value.orEmpty()
+                        recordAudioIncident("Tiempo agotado al resolver audio · " + phase, failure = true)
+                        updateResolveStatus(false)
+                        boundState?.updateResolveError("La búsqueda ha tardado demasiado. Pulsa reproducir para reintentar.")
+                    }
+                },
+                lookup = ::lookup,
+            )
             if (value != null && forPlayback && currentRequest == song) {
                 sourceCache[song]?.let { source ->
                     currentSource = source
@@ -3519,7 +3543,7 @@ object SongPlayer {
             }
         }
         if (forPlayback) {
-            updateResolveStatus(true, "Searching YouTube videos...")
+            updateResolveStatus(true, "Comprobando datos de la canción…")
         }
 
         var wantExplicit = explicitRegistry[query]
@@ -3609,6 +3633,7 @@ object SongPlayer {
 
             val metadataWaitStarted = android.os.SystemClock.elapsedRealtime()
             val exactMeta = metadataDeferred.await()
+            if (forPlayback && currentRequest == query) updateResolveStatus(true, "Buscando grabación en YouTube…")
             wantExplicit=explicitRegistry[query] ?: wantExplicit
             searchText=if(wantExplicit==true)"$baseSearchText explicit" else baseSearchText
             cacheKey=videoCandidateCacheKey(query,filter)
@@ -4056,6 +4081,7 @@ object SongPlayer {
             }
 
             val videoHits = if (combined && (!requireTrustedAlternative || videoFallbackEnabled)) {
+                if (forPlayback && currentRequest == query) updateResolveStatus(true, "Comparando versiones de vídeo…")
                 // Search video alternatives after a miss or ambiguous explicit-edition metadata.
                 plan.videoQueries.forEach { q -> videoSearches.getValue(q).start() }
                 val orderedHits = LinkedHashMap<String, SongItem>()
