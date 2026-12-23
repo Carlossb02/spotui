@@ -84,6 +84,11 @@ fun setDownloadQuality(c: Context, q: StreamQuality) {
 fun isLibraryGridView(c: Context): Boolean = prefs(c).getBoolean(KEY_LIBRARY_GRID, false)
 fun setLibraryGridView(c: Context, v: Boolean) = prefs(c).edit().putBoolean(KEY_LIBRARY_GRID, v).apply()
 
+private const val USE_SONG_LINKS = "use_synced_song_links"
+internal fun useSongLinks(context: Context): Boolean = prefs(context).getBoolean(USE_SONG_LINKS, true)
+internal fun setUseSongLinks(context: Context, enabled: Boolean) =
+    prefs(context).edit().putBoolean(USE_SONG_LINKS, enabled).apply()
+
 private const val SHOW_PRELOAD = "show_preload_progress"
 fun setShowPreload(context: Context, enabled: Boolean) =
     prefs(context).edit().putBoolean(SHOW_PRELOAD, enabled).apply()

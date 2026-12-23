@@ -173,7 +173,7 @@ private fun CollectionStoryPager(
     var foreground by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     var muted by remember { mutableStateOf(restoredIndex >= 0 && resumeMuted) }
     var artistMenu by remember { mutableStateOf(false) }
-    var paused by remember { mutableStateOf(restoredIndex >= 0 && resumePaused) }
+    var paused by remember(pager.settledPage) { mutableStateOf(restoredIndex >= 0 && pager.settledPage == initialPage && resumePaused) }
     var preparedPage by remember { mutableStateOf<Int?>(null) }
     var menu by remember { mutableStateOf<SongsModel?>(null) }
     var savedIn by remember { mutableStateOf<SongsModel?>(null) }
@@ -229,12 +229,13 @@ private fun CollectionStoryPager(
     var playingQuery by remember { mutableStateOf<String?>(null) }
     suspend fun audioFor(song: SongsModel, activePreview: Boolean = false): String? {
         val rejected = rejectedAudio.get(song.url)
-        audioCache.get(song.url)?.takeUnless { it == rejected }?.let { return it }
+        if (!activePreview || PodcastResumeStore.isEpisode(song.url) || com.music.spotui.data.preferences.useSongLinks(context))
+            audioCache.get(song.url)?.takeUnless { it == rejected }?.let { return it }
         // A visible story must have time to complete metadata plus the ordered YouTube search.
-        val budget = if (activePreview && !PodcastResumeStore.isEpisode(song.url)) 30_000L else 10_000L
+        val budget = if (activePreview && !PodcastResumeStore.isEpisode(song.url)) 45_000L else 10_000L
         return resolveStoryContent(budget) {
             withContext(Dispatchers.IO) {
-                SongPlayer.resolveCollectionStory(song, context.applicationContext, rejected)
+                SongPlayer.resolveCollectionStory(song, context.applicationContext, rejected, activePreview)
             }
         }?.also {
             rejectedAudio.remove(song.url)
@@ -266,7 +267,11 @@ private fun CollectionStoryPager(
         }?.also { canvasCache.put(id, it) }
     }
     suspend fun mediaFactory(video: Boolean = false) = withContext(Dispatchers.IO) {
-        ProgressiveMediaSource.Factory(StoryMediaCache.factory(context.applicationContext, video, music = !video && podcast == null))
+        val music = !video && podcast == null
+        val factory = StoryMediaCache.factory(context.applicationContext, video, music = music)
+        if (music) ProgressiveMediaSource.Factory(factory,
+            androidx.media3.extractor.DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
+        else ProgressiveMediaSource.Factory(factory)
     }
 
     fun restoreStoryAudio(): Boolean {
@@ -290,6 +295,7 @@ private fun CollectionStoryPager(
                     .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
                     .firstOrNull()?.responseCode
                 val query = playingQuery
+                if (query != null) audioCache.get(query)?.let { durationCache.remove(it) }
                 if (query != null && code in listOf(401, 403, 404, 410)) {
                     audioCache.get(query)?.let { rejectedAudio.put(query, it) }
                     audioCache.remove(query)
@@ -319,7 +325,7 @@ private fun CollectionStoryPager(
         canvas = if (foreground) canvasFor(active)?.let { page to it } else null
     }
     LaunchedEffect(page) { artistMenu = false }
-    LaunchedEffect(page, failure) {
+    LaunchedEffect(page, failure, audioAttempt) {
         if (failure && audioAttempt == 0) {
             delay(400)
             audioCache.remove(active.url)
@@ -348,13 +354,20 @@ private fun CollectionStoryPager(
         val factory = mediaFactory()
         val videoFactory = videoId?.let { mediaFactory(video = true) }
         fun source(url: String) = factory.createMediaSource(MediaItem.fromUri(url))
-        val actualDuration = durationCache.get(audio) ?: run {
+        // Music can open directly at the clip, without preparing the full stream first.
+        val knownDuration = if (videoId == null && audioAttempt == 0) song.durationMs.toLong().takeIf { it > 0 } else null
+        var seekable = true
+        val actualDuration = durationCache.get(audio) ?: knownDuration ?: run {
             player.setMediaSource(source(audio))
             player.prepare()
             withTimeoutOrNull(6_000L) {
-                while ((player.duration <= 0 || !player.isCurrentMediaItemSeekable) && !failure) delay(50)
-                player.duration.takeIf { it > 0 && player.isCurrentMediaItemSeekable }
-            }?.also { durationCache.put(audio, it) }
+                while (!failure && (player.duration <= 0 || !player.isCurrentMediaItemSeekable)) {
+                    if (videoId == null && player.playbackState == Player.STATE_READY) break
+                    delay(50)
+                }
+                seekable = player.isCurrentMediaItemSeekable
+                if (failure) null else storyDuration(player.duration, song.durationMs.toLong(), seekable, videoId != null)
+            }?.also { if (seekable) durationCache.put(audio, it) }
         }
         if (actualDuration == null) {
             preview?.cancel()
@@ -362,7 +375,7 @@ private fun CollectionStoryPager(
             failure = true
             return@LaunchedEffect
         }
-        val start = storyStartPosition(actualDuration)
+        val start = if (seekable) storyStartPosition(actualDuration) else 0L
         fun clip(media: MediaSource): MediaSource = ClippingMediaSource.Builder(media)
             .setStartPositionMs(start).setEndPositionMs(start + STORY_DURATION_MS).build()
         fun selectMedia(video: String?, position: Long) {
@@ -394,14 +407,24 @@ private fun CollectionStoryPager(
                 selectMedia(lateVideo, position)
             }
         }
-        delay(10_000L)
-        if (status == Player.STATE_BUFFERING && !restoreStoryAudio()) {
-            player.stop()
-            failure = true
+        // Watch subsequent stalls too, including a stalled network read on a loop.
+        while (!failure) {
+            delay(500L)
+            if (status != Player.STATE_BUFFERING || !latestCanPlayPreview) continue
+            val stalled = withTimeoutOrNull(10_000L) {
+                while (status == Player.STATE_BUFFERING && latestCanPlayPreview && !failure) delay(200L)
+                false
+            } ?: true
+            if (stalled && !restoreStoryAudio()) {
+                player.stop()
+                durationCache.remove(audio)
+                audioCache.remove(song.url)
+                failure = true
+            }
         }
     }
     LaunchedEffect(page, foreground) {
-        if (!foreground || clips.size < 2) return@LaunchedEffect
+        if (!foreground || clips.size < 2 || (podcast == null && !com.music.spotui.data.preferences.useSongLinks(context))) return@LaunchedEffect
         val next = clips[(page + 1) % clips.size]
         coroutineScope {
             launch { canvasFor(next) }
