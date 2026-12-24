@@ -12,6 +12,10 @@ internal object PlaybackLoadingPolicy {
     fun lowReserve(position: Long, buffered: Long, duration: Long): Boolean =
         buffered - position < 12_000L && !(duration > 0 && buffered >= duration - 500L)
 
+    fun renewImmediately(music: Boolean, host: String?, code: Int?) =
+        music && host?.endsWith(".googlevideo.com", ignoreCase = true) == true &&
+            code in listOf(401, 403, 404, 410)
+
     fun retrySameSource(attempt: Int, position: Long, networkAudio: Boolean, http: Int?, errorCode: Int): Boolean =
         attempt == 0 && position > 0 && networkAudio &&
             if (http != null) http == 408 || http in 500..599

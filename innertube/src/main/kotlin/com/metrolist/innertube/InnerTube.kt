@@ -61,7 +61,7 @@ class InnerTube {
     var useLoginForBrowse: Boolean = false
 
     @OptIn(ExperimentalSerializationApi::class)
-    private fun createClient() = HttpClient(OkHttp) {
+    private fun createClient(isolated: Boolean = false) = HttpClient(OkHttp) {
         expectSuccess = true
 
         install(ContentNegotiation) {
@@ -81,7 +81,7 @@ class InnerTube {
         engine {
             config {
                 // Connection pool settings for better connection reuse
-                connectionPool(connections)
+                connectionPool(if (isolated) okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.SECONDS) else connections)
                 
                 // Timeout configurations
                 connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -95,7 +95,7 @@ class InnerTube {
                 retryOnConnectionFailure(true)
                 
                 // Cache configuration for better performance
-                cache(
+                if (!isolated) cache(
                     okhttp3.Cache(
                         directory = java.io.File(System.getProperty("java.io.tmpdir"), "http_cache"),
                         maxSize = 50L * 1024L * 1024L // 50 MB
@@ -189,20 +189,24 @@ class InnerTube {
         query: String? = null,
         params: String? = null,
         continuation: String? = null,
+        freshConnection: Boolean = false,
     ) = withRetry {
+        val transport = if (freshConnection) createClient(isolated = true) else httpClient
         try {
-            searchRequest(client, query, params, continuation)
+            searchRequest(transport, client, query, params, continuation)
         } catch (failure: IOException) {
             // Retire stale idle sockets after a transport failure, never on a server refusal.
             // Active streams, credentials, proxy and rate limits stay intact.
-            if (failure !is java.net.UnknownHostException && failure !is javax.net.ssl.SSLException)
+            if (!freshConnection && failure !is java.net.UnknownHostException && failure !is javax.net.ssl.SSLException)
                 connections.evictAll()
             throw failure
+        } finally {
+            if (freshConnection) transport.close()
         }
     }
 
-    private suspend fun searchRequest(client: YouTubeClient, query: String?, params: String?, continuation: String?) =
-        httpClient.post("search") {
+    private suspend fun searchRequest(transport: HttpClient, client: YouTubeClient, query: String?, params: String?, continuation: String?) =
+        transport.post("search") {
             ytClient(client, setLogin = useLoginForBrowse)
             setBody(
                 SearchBody(

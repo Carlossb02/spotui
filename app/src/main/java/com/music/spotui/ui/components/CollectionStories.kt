@@ -277,6 +277,7 @@ private fun CollectionStoryPager(
         val factory = StoryMediaCache.factory(context.applicationContext, video, music = music)
         if (music) ProgressiveMediaSource.Factory(factory,
             androidx.media3.extractor.DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
+            .setLoadErrorHandlingPolicy(com.music.spotui.audio.MusicLoadErrorPolicy { true })
         else ProgressiveMediaSource.Factory(factory)
     }
 

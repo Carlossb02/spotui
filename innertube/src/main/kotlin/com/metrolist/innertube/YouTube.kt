@@ -70,9 +70,9 @@ object YouTube {
             innerTube.useLoginForBrowse = value
         }
 
-    suspend fun search(query: String, filter: SearchFilter): Result<SearchResult> = runCatching {
+    suspend fun search(query: String, filter: SearchFilter, freshConnection: Boolean = false): Result<SearchResult> = runCatching {
         val http = try {
-            innerTube.search(WEB_REMIX, query, filter.value)
+            innerTube.search(WEB_REMIX, query, filter.value, freshConnection = freshConnection)
         } catch (failure: io.ktor.client.plugins.ResponseException) {
             val status = failure.response.status.value
             if (status in listOf(403, 429, 503)) throw SearchRefused(status, failure.response.headers["Retry-After"])

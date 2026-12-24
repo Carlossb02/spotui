@@ -64,9 +64,13 @@ internal class PlaybackPreloadPipeline(
     ) {
         var backoff = 2_000L
         var first = true
+        var renewed = false
         do {
+            var rejected = false
             val complete = try {
-                attempt(resolve, retryResolution, beforeCompleteCache, cache, turn, earlier,
+                attempt(resolve, retryResolution, beforeCompleteCache, { value ->
+                    cache(value).also { rejected = it == PreloadWrite.RENEW }
+                }, turn, earlier,
                     urgent = { !first && nextInQueue() }, nextInQueue = nextInQueue) {
                     if (first) onResolved()
                 }
@@ -76,10 +80,15 @@ internal class PlaybackPreloadPipeline(
             }
             if (complete || !keepPending()) return
             first = false
-            val waitMs = turn.retryDelay(backoff, nextInQueue())
+            // A replacement URL gets one immediate attempt. Persistent failures
+            // still back off, including any rate limits enforced by the resolver.
+            val waitMs = if (rejected && !renewed) {
+                renewed = true
+                0L
+            } else turn.retryDelay(backoff, nextInQueue())
             onRetry(waitMs)
             if (waitForRetry != null) waitForRetry.invoke(waitMs) else turn.waitForRetry(waitMs)
-            backoff = (backoff * 2).coerceAtMost(30_000L)
+            if (waitMs > 0) backoff = (backoff * 2).coerceAtMost(30_000L)
         } while (keepPending())
     }
 

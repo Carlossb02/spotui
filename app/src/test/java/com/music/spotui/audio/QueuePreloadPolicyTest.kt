@@ -2,6 +2,20 @@ package com.music.spotui.audio
 import org.junit.Assert.*
 import org.junit.Test
 class QueuePreloadPolicyTest {
+    @Test fun nextWriteHasReserveAndCannotBeOvertaken() {
+        assertTrue(QueuePreloadPolicy.canWriteNext("a", "a", 35000, 10000, 120000))
+        assertFalse(QueuePreloadPolicy.canWriteNext("a", "a", 34999, 10000, 120000))
+        assertFalse(QueuePreloadPolicy.canWriteNext("b", "a", 35000, 10000, 120000))
+        assertTrue(QueuePreloadPolicy.canWriteNext("a", "a", 19700, 10000, 20000))
+    }
+
+    @Test fun onlyExplicitMusicCdnRefusalsSkipTheDefaultTransportWait() {
+        assertTrue(PlaybackLoadingPolicy.renewImmediately(true, "cdn.googlevideo.com", 403))
+        assertFalse(PlaybackLoadingPolicy.renewImmediately(true, "cdn.googlevideo.com", 429))
+        assertFalse(PlaybackLoadingPolicy.renewImmediately(false, "cdn.googlevideo.com", 403))
+        assertFalse(PlaybackLoadingPolicy.renewImmediately(true, "other.test", 403))
+    }
+
     @org.junit.Test fun onlyNextLinkCanOverlapCurrentDownloadWithReserve() {
         check(!QueuePreloadPolicy.canResolveNext("a", "a", 9000L, 2000L, 8000L))
         check(!QueuePreloadPolicy.canResolveNext("b", "a", 12000L, 2000L, 8000L))

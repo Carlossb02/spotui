@@ -34,6 +34,19 @@ internal class MusicHttpSource(
             dataSpec.key?.startsWith("spotui-yt-v3:") != true ||
             dataSpec.uri.host?.endsWith(".googlevideo.com") != true || !isMusic()) return source.open(dataSpec)
 
+        return try {
+            openMusic(dataSpec)
+        } catch (failure: IOException) {
+            // A stale pooled socket can fail before the first byte. Reopen this
+            // exact request once without discarding the recording or cached spans.
+            if (failure is HttpDataSource.InvalidResponseCodeException ||
+                !StreamReadRecovery(-1).retry(failure, networkAudio = true)) throw failure
+            close()
+            openMusic(dataSpec)
+        }
+    }
+
+    private fun openMusic(dataSpec: DataSpec): Long {
         val header = MusicRangePolicy.initialHeader(dataSpec.position, dataSpec.length,
             dataSpec.uri.getQueryParameter("clen")?.toLongOrNull(),
             dataSpec.httpRequestHeaders.keys.any { it.equals("Range", true) })
