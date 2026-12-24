@@ -263,7 +263,16 @@ object YTPlayerUtils {
     private val extractionWork = com.music.spotui.util.SharedWork<String, List<Pair<Int, String>>>(extractionScope)
     private val extractionCache = com.music.spotui.util.ExpiringLruCache<String, List<Pair<Int, String>>>(16, 60_000L)
     private val extractionGeneration = java.util.concurrent.atomic.AtomicLong()
-    private fun extractionKey(videoId: String) = "${YouTube.locale}|${YouTube.proxy}|${YouTube.visitorData}|$videoId"
+    // A cold retry must not join an extraction for the rejected signature.
+    // Other recordings retain their cached responses and in-flight work.
+    private val videoRevisions = com.music.spotui.util.ExpiringLruCache<String, Long>(128, 10 * 60_000L)
+    private val revision = java.util.concurrent.atomic.AtomicLong()
+    internal fun invalidateRecording(videoId: String) {
+        videoRevisions.put(videoId, revision.incrementAndGet())
+        invalidateRecentVideoResponse(videoId)
+    }
+
+    private fun extractionKey(videoId: String) = videoRevisions.get(videoId).toString() + "|" + "${YouTube.locale}|${YouTube.proxy}|${YouTube.visitorData}|$videoId"
     private suspend fun extractedStreams(videoId: String): List<Pair<Int, String>> {
         val epoch = extractionGeneration.get()
         val key = extractionKey(videoId)
@@ -296,7 +305,7 @@ object YTPlayerUtils {
         val streamUrl: String,
         val streamExpiresInSeconds: Int,
     )
-    private data class PlaybackKey(val video: String, val playlist: String?, val quality: AudioQuality,
+    private data class PlaybackKey(val video: String, val revision: Long?, val playlist: String?, val quality: AudioQuality,
         val metered: Boolean, val locale: String, val cookie: String?, val visitor: String?,
         val skipValidation: Boolean, val prioritizeMusicStartup: Boolean)
     private data class ReadyPlayback(val data: PlaybackData, val expiresAt: Long)
@@ -309,8 +318,7 @@ object YTPlayerUtils {
         rejectedMediaUrls.put(url, Unit)
         if (!videoId.isNullOrBlank()) {
             renewingVideos.put(videoId, Unit)
-            extractionCache.remove(extractionKey(videoId))
-            invalidateRecentVideoResponse(videoId)
+            invalidateRecording(videoId)
         }
     }
 
@@ -322,7 +330,7 @@ object YTPlayerUtils {
         prioritizeMusicStartup: Boolean = false,
     ): Result<PlaybackData> {
         val epoch = extractionGeneration.get()
-        val key = PlaybackKey(videoId, playlistId, audioQuality, connectivityManager.isActiveNetworkMetered,
+        val key = PlaybackKey(videoId, videoRevisions.get(videoId), playlistId, audioQuality, connectivityManager.isActiveNetworkMetered,
             YouTube.locale.toString(), YouTube.cookie, YouTube.visitorData, skipValidation, prioritizeMusicStartup)
         fun cached(): PlaybackData? = playbackCache.get(key)?.takeIf {
             android.os.SystemClock.elapsedRealtime() < it.expiresAt && !wasRejected(it.data.streamUrl)
@@ -337,8 +345,8 @@ object YTPlayerUtils {
             // failing to open it. Keep that opportunity before moving down the ranking.
             val result = if (first.exceptionOrNull() is DeniedAudio) {
                 renewingVideos.put(videoId, Unit)
-                invalidateRecentVideoResponse(videoId)
                 extractionCache.remove(extractionKey(videoId))
+                invalidateRecentVideoResponse(videoId)
                 extract()
             } else first
             result.onSuccess { data ->

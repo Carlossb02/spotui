@@ -2,7 +2,14 @@ package com.music.spotui.di
 
 import java.util.concurrent.ConcurrentHashMap
 
-/** Reuse an already selected recording only while its inputs and signed URL remain valid. */
+/** A complete local span needs its original identity, even after the URL expires. */
+internal data class QueueAudio<I>(val input: I, val url: String, val key: String,
+    val bytes: Long, val source: String, val quality: String, val videoId: String?) {
+    fun reusable(current: I, linkedVideo: String?, covered: (String, Long) -> Boolean): Boolean =
+        bytes > 0 && current == input && (linkedVideo == null || linkedVideo == videoId) &&
+            covered(key, bytes)
+}
+
 internal class PreparedPlaybackCache<K, I, V : Any> {
     private data class Entry<I, V>(val input: I, val value: V, val expiresAt: Long)
     private val entries = ConcurrentHashMap<K, Entry<I, V>>()

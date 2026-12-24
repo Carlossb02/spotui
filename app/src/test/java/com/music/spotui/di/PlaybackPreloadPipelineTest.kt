@@ -6,6 +6,16 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
+    @Test fun renewImmediatelyOnceThenBackOff() = runBlocking {
+        var requests = 0
+        val delays = mutableListOf<Long>()
+        PlaybackPreloadPipeline { delays += it }.prepare(
+            resolve = { ++requests }, keepPending = { requests < 3 }
+        ) { PreloadWrite.RENEW }
+        assertEquals(3, requests)
+        assertEquals(listOf(0L, 2000L), delays)
+    }
+
     @Test fun approachingEndWakesNextSongWithoutRestartingIt() = runBlocking {
         val turn = PreloadTurn()
         assertEquals(30000L, turn.retryDelay(30000, false))

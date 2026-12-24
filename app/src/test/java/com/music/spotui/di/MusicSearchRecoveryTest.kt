@@ -5,6 +5,62 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicSearchRecoveryTest {
+    @Test fun freshConnectionOnlyAfterCooldownThenNormalReuse() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery { clock }
+        recovery.refused(429, null)
+        recovery.refused(429, null)
+        assertEquals(1000L, recovery.remainingMs())
+        assertTrue(recovery.search<String> { error("too early") }.isEmpty())
+        clock = 1000
+        recovery.search<String> { fresh ->
+            assertTrue(fresh)
+            recovery.refused(429, null)
+            emptyList()
+        }
+        assertEquals(2000L, recovery.remainingMs())
+        clock += 2000
+        recovery.search { fresh -> assertTrue(fresh); listOf("success") }
+        assertEquals(listOf("next"), recovery.search { fresh -> assertFalse(fresh); listOf("next") })
+    }
+    @Test fun queuedAudioNeedsSameEditQualityVersionAndEveryByte() {
+        val audio = QueueAudio("edited/high", "expired", "key", 4096L, "YouTube", "high", "video")
+        assertTrue(audio.reusable("edited/high", "video") { key, bytes -> key == "key" && bytes == 4096L })
+        assertTrue(audio.reusable("edited/high", null) { _, _ -> true })
+        assertFalse(audio.reusable("edited/high", "alternative") { _, _ -> true })
+        assertFalse(audio.reusable("edited/low", "video") { _, _ -> true })
+        assertFalse(audio.reusable("edited/high", "video") { _, bytes -> bytes <= 4095L })
+    }
+
+    @Test fun activePlayerRecoversAfterRepeatedRefusalsAndExtendedDeadline() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery { clock }
+        var calls = 0
+        val result = recovery.recover({ true }, { clock += it }, keepRetrying = true) {
+            when (++calls) {
+                1 -> { recovery.refused(429, null); null }
+                2 -> { recovery.refused(429, "120"); null }
+                else -> "ready"
+            }
+        }
+        assertEquals("ready", result)
+        assertEquals(121000L, clock)
+        assertEquals(3, calls)
+    }
+
+    @Test fun stopDuringSecondWaitPreventsRestart() = runBlocking {
+        var active = true
+        var clock = 0L
+        var calls = 0
+        val recovery = MusicSearchRecovery { clock }
+        recovery.recover<String>({ active }, { clock += it; active = calls < 2 }, keepRetrying = true) {
+            calls++
+            recovery.refused(429, "2")
+            null
+        }
+        assertEquals(2, calls)
+    }
+
     @Test fun rejectionThenRecoveryUsesOneAutomaticRetry() = runBlocking {
         var clock = 50L
         val recovery = MusicSearchRecovery { clock }

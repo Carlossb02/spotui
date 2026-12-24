@@ -262,6 +262,7 @@ object SongPlayer {
             resolutionCacheGeneration++
             streamCache.clear()
             preparedPlayback.clear()
+            queuedAudio.clear()
             sourceCache.clear()
             qualityCache.clear()
             qualityTierCache.clear()
@@ -465,6 +466,29 @@ object SongPlayer {
     private val qualityTierCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private data class PreparedMatchInput(val spotifyId: String?, val metadata: TrackMatchMetadata?,
         val duration: Int?, val tier: String)
+    // Keep the result of the queue's own selection even after the visible queue
+    // window advances. The cache span, identity and current overrides are rechecked.
+    private val queuedAudio = com.music.spotui.util.ExpiringLruCache<String, QueueAudio<PreparedMatchInput>>(12, 12 * 60 * 60_000L)
+
+    private fun queueInput(song: String, context: Context): PreparedMatchInput {
+        val alt = alternativeStreamForPlayback(song, context)
+        val tier = com.music.spotui.data.preferences.currentStreamingQuality(context).name +
+            "|" + explicitRegistry[song] + "|" + matchCacheVersion(song) + "|" + alt?.type + "|" + alt?.value +
+            "|" + com.music.spotui.data.preferences.useSongLinks(context)
+        return preparedMatchInput(song, tier)
+    }
+
+    private fun cachedQueueAudio(song: String, context: Context): QueueAudio<PreparedMatchInput>? {
+        val entry = queuedAudio.get(song) ?: return null
+        val linkedVideo = if (com.music.spotui.data.preferences.useSongLinks(context))
+            driveLink(song)?.videoId else null
+        return entry.takeIf {
+            it.reusable(queueInput(song, context), linkedVideo) { key, bytes ->
+                runCatching { mediaCache(context).isCached(key, 0, bytes) }.getOrDefault(false)
+            }
+        }
+    }
+
     private val preparedPlayback = PreparedPlaybackCache<String, PreparedMatchInput, String>()
     private fun preparedMatchInput(query: String, tier: String) = PreparedMatchInput(
         trackIdRegistry[query] ?: spotifyTrackIdForPlayback(query),
@@ -683,12 +707,16 @@ object SongPlayer {
     }
 
     fun invalidateResolvedStream(song: String, preserveMedia:Boolean=false) {
-        // A rejected CDN URL must not be served again by the exact-video warmup cache.
-        YTPlayerUtils.clearExtractionCache()
+        // A track edit must not cancel unrelated queue or story work.
+        val video = appCtx?.let { StreamSelections.get(it, song)?.videoId }
+            ?: videoIdFromYouTubeLink(song) ?: song.removePrefix("yt_local:").takeIf { song.startsWith("yt_local:") }
+        if (!video.isNullOrBlank()) YTPlayerUtils.invalidateRecording(video)
+        resolvedLengths.remove(song)
         streamCache.remove(song)
         renewing.remove(song)
         preloadStates.update { it - song }
         preparedPlayback.remove(song)
+        queuedAudio.remove(song)
         sourceCache.remove(song)
         qualityCache.remove(song)
         qualityTierCache.remove(song)
@@ -740,6 +768,7 @@ object SongPlayer {
         refreshLink: Boolean = false,
     ) {
         com.music.spotui.data.api.ResolvedSongArtwork.invalidate(context,song)
+        StreamSelections.get(context, song.url)?.videoId?.let(YTPlayerUtils::invalidateRecording)
         StreamSelections.clear(context,song.url)
         failedDriveOverrides.remove(song.url)
         val key = driveLinkKey(song.url, song.spotifyTrackId.ifBlank {
@@ -807,6 +836,7 @@ object SongPlayer {
             }
         }
 
+        refreshEditedPreload(songUrl, appContext)
         val currentPlayingId = boundState?.songId?.value
         val isCurrentlyPlaying = (songId != null && songId != 0 && currentPlayingId == songId) ||
                 (boundState?.songUrl?.value == songUrl && songUrl.isNotBlank())
@@ -832,6 +862,20 @@ object SongPlayer {
                 "Cache cleared for '$title'",
                 android.widget.Toast.LENGTH_SHORT
             ).show()
+        }
+    }
+
+    private fun refreshEditedPreload(query: String, context: Context) {
+        if (query == currentRequest || query !in prefetchTargets) return
+        val old = synchronized(preloadLock) { prefetchJobs[query]?.also { it.cancel() } }
+        scope.launch {
+            old?.join()
+            if (query == currentRequest || query !in prefetchTargets) return@launch
+            // A cancelled writer may have published its last partial span in finally.
+            preloadStates.update { it - query }
+            withContext(Dispatchers.Main) {
+                if (query != currentRequest && query in prefetchTargets) refreshQueuePreload(context)
+            }
         }
     }
 
@@ -1397,10 +1441,7 @@ object SongPlayer {
                 // Recheck actual disk coverage after eviction, not just the last progress event.
                 val ready = preloadStates.value[song]
                 if (ready?.state == "Ready" && ready.target > 0 && ready.cacheKey != null) {
-                    // This is the media span we actually wrote, even in fresh-search mode.
-                    // It may suppress a duplicate prefetch but never selects the next recording.
-                    val key = ready.cacheKey
-                    if (withContext(Dispatchers.IO) { mediaCache(appContext).isCached(key, 0, ready.target) }) return@launch
+                    if (cachedQueueAudio(song, appContext)?.key == ready.cacheKey) return@launch
                 }
                 fun eligible() = song != currentRequest && (!listed || song in prefetchTargets) &&
                     !clearingPlaybackCache && !webPlaybackActive() &&
@@ -1410,6 +1451,7 @@ object SongPlayer {
                 var round = 0
                 val emptyReads = EmptyPreloadReads()
                 var reason = "búsqueda"
+                var selectedInput: PreparedMatchInput? = null
                 preloadPipeline.prepare(resolve = {
                     if (!eligible()) return@prepare null
                     if (!isNetworkAvailable(appContext) && round > 0) {
@@ -1430,6 +1472,7 @@ object SongPlayer {
                     if (playbackResolving) return@prepare null
                     // The queue may have moved on while we waited for a slot.
                     if (listed && song !in prefetchTargets) return@prepare null
+                    currentCoroutineContext().ensureActive()
                     // Source resolution can consume the same scarce YouTube connections
                     // as the first audio bytes. Do not even start it until the
                     // foreground track is genuinely READY (not merely queued).
@@ -1439,7 +1482,11 @@ object SongPlayer {
                     try {
                         // Don't repeatedly cancel a slow first lookup at exactly the same point.
                         withTimeoutOrNull(if (round == 0 && !isNextMusic(song)) 12_000L else 30_000L) {
-                            try { resolveStreamUrl(song, appContext, forPlayback = false) }
+                            try {
+                                resolveStreamUrl(song, appContext, forPlayback = false)?.also {
+                                    selectedInput = queueInput(song, appContext)
+                                }
+                            }
                             catch (cancelled: CancellationException) {
                                 // A cancelled shared lookup can be retried, a removed queue entry cannot.
                                 currentCoroutineContext().ensureActive()
@@ -1471,11 +1518,11 @@ object SongPlayer {
                     },
                     beforeCompleteCache = {
                     reason = "esperando al reproductor"
-                    eligible() && awaitCurrentPlaybackReady(headroomMs = 90_000)
+                    eligible() && awaitCurrentPlaybackReady(headroomMs = 90_000, nextWrite = song.takeIf { isNextMusic(it) })
                 }, cache = { url ->
                     if (!eligible()) PreloadWrite.DONE
                     else {
-                        val outcome = cacheQueuedTrack(url, appContext, song, emptyReads)
+                        val outcome = cacheQueuedTrack(url, appContext, song, emptyReads, selectedInput)
                         reason = if (outcome == PreloadWrite.RENEW) "renovar enlace" else "descarga"
                         // A visible row can join the queue while its speculative lookup is running.
                         if (song in prefetchTargets) outcome else PreloadWrite.DONE
@@ -1586,7 +1633,7 @@ object SongPlayer {
         }
     }
 
-    private suspend fun awaitCurrentPlaybackReady(timeoutMs: Long = 60_000L, headroomMs: Long = 15_000L, lookup: String? = null): Boolean =
+    private suspend fun awaitCurrentPlaybackReady(timeoutMs: Long = 60_000L, headroomMs: Long = 15_000L, lookup: String? = null, nextWrite: String? = null): Boolean =
         withTimeoutOrNull(timeoutMs) {
             while (true) {
                 val ready = withContext(Dispatchers.Main) {
@@ -1600,7 +1647,9 @@ object SongPlayer {
                         playbackResolving, hasActiveMedia, state == androidx.media3.common.Player.STATE_READY
                     ) && (!hasActiveMedia || p == null || run {
                         val key = remoteMusicKey(p)
-                        (key != null && com.music.spotui.audio.QueuePreloadPolicy.canResolveNext(
+                        (key != null && com.music.spotui.audio.QueuePreloadPolicy.canWriteNext(
+                            nextWrite, prefetchTargets.firstOrNull(), p.bufferedPosition, p.currentPosition, p.duration
+                        )) || (key != null && com.music.spotui.audio.QueuePreloadPolicy.canResolveNext(
                             lookup, prefetchTargets.firstOrNull(), p.bufferedPosition, p.currentPosition, headroomMs
                         )) || com.music.spotui.audio.QueuePreloadPolicy.canStartQueue(
                             key != null, p.duration, p.currentPosition, p.bufferedPosition, headroomMs,
@@ -1769,7 +1818,7 @@ object SongPlayer {
     private fun uriIsYoutubeAudio(url: String) =
         android.net.Uri.parse(url).host?.endsWith(".googlevideo.com") == true
 
-    private suspend fun cacheQueuedTrack(url: String, appContext: Context, song: String, emptyReads: EmptyPreloadReads): PreloadWrite {
+    private suspend fun cacheQueuedTrack(url: String, appContext: Context, song: String, emptyReads: EmptyPreloadReads, selectedInput: PreparedMatchInput?): PreloadWrite {
         if (!url.startsWith("http")) {
             val bytes=runCatching {java.io.File(android.net.Uri.parse(url).path.orEmpty()).length()}.getOrDefault(0)
             preloadStates.update { it + (song to PreloadStatus(bytes, bytes, "Downloaded", bytes)) }
@@ -1843,6 +1892,13 @@ object SongPlayer {
                 }
                 val bytes = cache.getCachedBytes(stableKey, 0, goal)
                 val complete = cache.isCached(stableKey, 0, goal)
+                currentCoroutineContext().ensureActive()
+                if (complete && music && selectedInput != null && selectedInput == queueInput(song, appContext) &&
+                    goal > 0 && goal == length() && goal < com.music.spotui.audio.QueuePreloadPolicy.MAX_TRACK_BYTES) {
+                    queuedAudio.put(song, QueueAudio(selectedInput, url, stableKey, goal,
+                        sourceCache[song] ?: "YouTube", qualityCache[song].orEmpty(),
+                        StreamSelections.get(appContext, song)?.videoId))
+                }
                 publish(bytes, if (complete) "Ready" else "Partial", goal)
                 if (complete) PreloadWrite.DONE else PreloadWrite.RETRY
             } finally {
@@ -1886,10 +1942,11 @@ object SongPlayer {
     private val renewing = com.music.spotui.util.ExpiringLruCache<String, String>(16, 90_000L)
     internal fun rejectSignedAudio(song: String, url: String, context: Context): Boolean {
         if (!uriIsYoutubeAudio(url)) return false
+        if (queuedAudio.get(song)?.url == url) queuedAudio.remove(song)
         val videoId = if (song.startsWith("yt_local:")) song.removePrefix("yt_local:")
             else StreamSelections.get(context, song)?.videoId
         YTPlayerUtils.rejectPlaybackUrl(url, videoId)
-        if (streamCache.remove(song, url)) {
+        if (streamCache.remove(song, url) || !streamCache.containsKey(song)) {
             if (!videoId.isNullOrBlank()) renewing.put(song, videoId)
             preparedPlayback.remove(song)
             streamValidatedAt.remove(song)
@@ -1929,6 +1986,16 @@ object SongPlayer {
         val fresh = !com.music.spotui.data.preferences.useSongLinks(appContext) &&
             !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) &&
             !song.startsWith("yt_local:") && videoIdFromYouTubeLink(song) == null
+        if (forPlayback && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)) {
+            cachedQueueAudio(song, appContext)?.let { ready ->
+                currentSource = ready.source
+                currentQuality = ready.quality
+                boundState?.updateResolveDetailNote("Audio completo de la cola · " + ready.quality)
+                boundState?.updateResolveError(null)
+                updateResolveStatus(false)
+                return ready.url
+            }
+        }
         val workKey = if (fresh) "fresh:$song" else song
         val startedAtMs = android.os.SystemClock.elapsedRealtime()
         suspend fun resolve(): String? = withResolutionPreparation(
@@ -1980,9 +2047,16 @@ object SongPlayer {
                 lookup()
             } else searchRecovery.recover(
                 active = { currentRequest == song && playWhenResolved },
+                keepRetrying = true,
                 wait = { ms ->
+                    boundState?.updateResolveError(null)
                     updateResolveStatus(true, "YouTube ha limitado las búsquedas. Reintentando en " + (ms + 999) / 1000 + " s…")
-                    delay(ms)
+                    var left = ms
+                    while (left > 0L && currentRequest == song && playWhenResolved) {
+                        val slice = minOf(left, 1_000L)
+                        delay(slice)
+                        left -= slice
+                    }
                 }
             ) {
                 awaitMusicResolution(
@@ -2389,8 +2463,10 @@ object SongPlayer {
                     cachedCandidates.isEmpty() -> "No matching song found on YouTube"
                     else -> lastYtFailureReason ?: "All candidates failed to resolve"
                 }
-                boundState?.updateResolveError(reason)
-                updateResolveStatus(false)
+                if (searchRecovery.remainingMs() == 0L) {
+                    boundState?.updateResolveError(reason)
+                    updateResolveStatus(false)
+                }
             }
             return null
         }
@@ -3525,8 +3601,8 @@ object SongPlayer {
             val result = rawYtSearch.run(onTimeout = { attempt ->
                 Log.w("SpotidroidStartup", "YouTube search timeout attempt=$attempt filter=" + filter.value)
             }) {
-                if (searchRecovery.remainingMs() > 0) return@run emptyList<SongItem>()
-                YouTube.search(q, filter)
+                searchRecovery.search { freshConnection ->
+                    YouTube.search(q, filter, freshConnection)
                     .onFailure { failure ->
                         if (failure is YouTube.SearchRefused) {
                             searchRecovery.refused(failure.status, failure.retryAfter)
@@ -3538,6 +3614,7 @@ object SongPlayer {
                         Log.w(TAG, "YouTube search failed", failure)
                     }
                     .getOrNull()?.items?.filterIsInstance<SongItem>().orEmpty()
+                }
             }
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             synchronized(resolutionCacheLock) {
@@ -4490,7 +4567,9 @@ object SongPlayer {
                 androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
                     com.music.spotui.deezer.DeezerAwareDataSourceFactory(createResilientDataSourceFactory(context)),
                     androidx.media3.extractor.DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
-                ),
+                ).setLoadErrorHandlingPolicy(com.music.spotui.audio.MusicLoadErrorPolicy {
+                    !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(currentRequest)
+                }),
             )
             .setLoadControl(loadControl)
             .setRenderersFactory(renderers)
@@ -5254,10 +5333,12 @@ object SongPlayer {
     fun updateTrackInQueue(song: com.music.spotui.data.entity.SongsModel, newTitle: String, newArtist: String, newAlbum: String, newCoverUri: String) {
         appCtx?.let {context->
             com.music.spotui.data.api.ResolvedSongArtwork.invalidate(context,song)
-            StreamSelections.clear(context,song.url)
             invalidateResolvedStream(song.url,preserveMedia=true)
+            StreamSelections.clear(context,song.url)
         }
         boundState?.updateTrackInQueue(song, newTitle, newArtist, newAlbum, newCoverUri)
+        if (song.title == newTitle && song.singer == newArtist && song.album == newAlbum)
+            appCtx?.let { refreshEditedPreload(song.url, it) }
     }
     @Volatile private var lastAudioIncident = ""
     @Volatile private var lastAudioError = ""
