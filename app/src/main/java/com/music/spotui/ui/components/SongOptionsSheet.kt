@@ -126,6 +126,17 @@ fun SongOptionsSheet(
     var showStreamInfo by remember(song.url) {mutableStateOf(false)}
     if(showStreamInfo)StreamInfoDialog(displaySong){showStreamInfo=false}
 
+    val music = !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song.url)
+    val artists = rememberSongArtists(displaySong, music)
+    var showArtists by remember(song.url) { mutableStateOf(false) }
+    if (showArtists) {
+        SongArtistsSheet(artists, open = { name, id ->
+            onDismiss()
+            navController.navigate(com.music.spotui.ui.navigation.artistRoute(name, id))
+        }, close = { showArtists = false })
+        return
+    }
+
     if (showSavedIn) {
         SavedInSheet(
             song = song,
@@ -380,14 +391,22 @@ fun SongOptionsSheet(
                 navController.navigate(albumRoute(song.album, song.singer))
                 onDismiss()
             }
-            val artist = song.singer.substringBefore(",").trim()
-            SongMenuRow(Icons.Outlined.People, uiLocalized("Go to artist"), enabled = artist.isNotBlank(), trailingArrow = true) {
-                // Resolve the exact artist (id) from the track so the name can't
-                // fuzzy-match to a different artist.
-                playerViewModel.goToArtist(song.spotifyTrackId, song.singer, song = song) { route ->
-                    navController.navigate(route)
+            val multiple = music && artists.size > 1
+            SongMenuRow(Icons.Outlined.People, text(if (multiple) "View artists" else "View artist"),
+                enabled = artists.isNotEmpty(), trailingArrow = true) {
+                if (multiple) {
+                    showArtists = true
+                } else {
+                    val credit = artists.firstOrNull()
+                    if (music && credit != null && credit.second.isNotBlank()) {
+                        navController.navigate(com.music.spotui.ui.navigation.artistRoute(credit.first, credit.second))
+                    } else {
+                        playerViewModel.goToArtist(song.spotifyTrackId, displaySong.singer, song = song) { route ->
+                            navController.navigate(route)
+                        }
+                    }
+                    onDismiss()
                 }
-                onDismiss()
             }
             SongMenuRow(Icons.Outlined.PlayCircle, uiLocalized("Play next")) {
                 playerViewModel.playNext(song)

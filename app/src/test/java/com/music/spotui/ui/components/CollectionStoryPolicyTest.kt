@@ -7,6 +7,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CollectionStoryPolicyTest {
+    @Test fun artistCreditsKeepOrderAndDoNotShiftMissingIds() {
+        assertEquals(listOf("One" to "a", "Two" to "", "Three" to "c"),
+            songArtistCredits("One, Two, Three", "a,,c"))
+        assertEquals(listOf("One, Jr." to "a"), songArtistCredits("One, Jr.", "a"))
+        assertEquals(listOf("One" to "", "Two" to ""), songArtistCredits("One, Two", ""))
+        assertTrue(songArtistCredits("", "").isEmpty())
+    }
     @Test fun rollingWindowWrapsWithoutPreloadingTheCurrentClip() {
         assertEquals(emptyList<Int>(), storyLookahead(0, 1))
         assertEquals(listOf(0), storyLookahead(1, 2))

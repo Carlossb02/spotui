@@ -21,8 +21,50 @@ class MusicSearchRecoveryTest {
         assertEquals(2000L, recovery.remainingMs())
         clock += 2000
         recovery.search { fresh -> assertTrue(fresh); listOf("success") }
-        assertEquals(listOf("next"), recovery.search { fresh -> assertFalse(fresh); listOf("next") })
+        assertEquals(listOf("next"), recovery.search(pause = { clock += it }) { fresh -> assertFalse(fresh); listOf("next") })
     }
+    @Test fun backgroundSpacingNeverDelaysNormalTapAndRespectsNewRefusal() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery { clock }
+        val starts = mutableListOf<Long>()
+        suspend fun lookup(active: Boolean) = recovery.search(active, { clock += it }) {
+            starts.add(clock)
+            listOf("ok")
+        }
+        lookup(false)
+        lookup(true)
+        lookup(false)
+        assertEquals(listOf(0L, 0L, 300L), starts)
+        val blocked = recovery.search<String>(false, { recovery.refused(429, "10") }) {
+            error("a refusal while waiting must prevent the next call")
+        }
+        assertTrue(blocked.isEmpty())
+        clock += 10000
+        lookup(true)
+        lookup(true)
+        lookup(false)
+        assertEquals(listOf(10300L, 10550L, 11500L), starts.takeLast(3))
+        clock += 61000
+        lookup(true)
+        lookup(true)
+        assertEquals(starts.last(), starts[starts.lastIndex - 1])
+    }
+
+    @Test fun expiredDuringLookupStillRetriesOnceButOrdinaryMissStops() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery { clock }
+        var calls = 0
+        val result = recovery.recover<String>({ true }, { fail() }, keepRetrying = true) {
+            if (++calls == 1) {
+                recovery.refused(429, "1")
+                clock += 1500
+            }
+            null
+        }
+        assertNull(result)
+        assertEquals(2, calls)
+    }
+
     @Test fun queuedAudioNeedsSameEditQualityVersionAndEveryByte() {
         val audio = QueueAudio("edited/high", "expired", "key", 4096L, "YouTube", "high", "video")
         assertTrue(audio.reusable("edited/high", "video") { key, bytes -> key == "key" && bytes == 4096L })

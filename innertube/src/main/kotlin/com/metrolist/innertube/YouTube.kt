@@ -29,45 +29,68 @@ import java.net.Proxy
  * resolve the audio stream) and the NewPipe fallback deobfuscation.
  */
 object YouTube {
-    class SearchRefused(val status: Int, val retryAfter: String?) :
+    class SearchRefused(val status: Int, val retryAfter: String?, val html: Boolean = false) :
         java.io.IOException("YouTube search HTTP " + status)
 
     private val innerTube = InnerTube()
+    private val sessionRevision = java.util.concurrent.atomic.AtomicLong()
+    val searchSession: Long get() = sessionRevision.get()
 
     var locale: YouTubeLocale
         get() = innerTube.locale
         set(value) {
-            innerTube.locale = value
+            if (innerTube.locale != value) {
+                innerTube.locale = value
+                sessionRevision.incrementAndGet()
+            }
         }
     var visitorData: String?
         get() = innerTube.visitorData
         set(value) {
-            innerTube.visitorData = value
+            if (innerTube.visitorData != value) {
+                innerTube.visitorData = value
+                sessionRevision.incrementAndGet()
+            }
         }
     var dataSyncId: String?
         get() = innerTube.dataSyncId
         set(value) {
-            innerTube.dataSyncId = value
+            if (innerTube.dataSyncId != value) {
+                innerTube.dataSyncId = value
+                sessionRevision.incrementAndGet()
+            }
         }
     var cookie: String?
         get() = innerTube.cookie
         set(value) {
-            innerTube.cookie = value
+            if (innerTube.cookie != value) {
+                innerTube.cookie = value
+                sessionRevision.incrementAndGet()
+            }
         }
     var proxy: Proxy?
         get() = innerTube.proxy
         set(value) {
-            innerTube.proxy = value
+            if (innerTube.proxy != value) {
+                innerTube.proxy = value
+                sessionRevision.incrementAndGet()
+            }
         }
     var proxyAuth: String?
         get() = innerTube.proxyAuth
         set(value) {
-            innerTube.proxyAuth = value
+            if (innerTube.proxyAuth != value) {
+                innerTube.proxyAuth = value
+                sessionRevision.incrementAndGet()
+            }
         }
     var useLoginForBrowse: Boolean
         get() = innerTube.useLoginForBrowse
         set(value) {
-            innerTube.useLoginForBrowse = value
+            if (innerTube.useLoginForBrowse != value) {
+                innerTube.useLoginForBrowse = value
+                sessionRevision.incrementAndGet()
+            }
         }
 
     suspend fun search(query: String, filter: SearchFilter, freshConnection: Boolean = false): Result<SearchResult> = runCatching {
@@ -80,7 +103,7 @@ object YouTube {
         }
         if (http.headers["Content-Type"]?.startsWith("text/html", ignoreCase = true) == true) {
             http.bodyAsText()
-            throw SearchRefused(http.status.value, http.headers["Retry-After"])
+            throw SearchRefused(http.status.value, http.headers["Retry-After"], html = true)
         }
         val response = http.body<SearchResponse>()
         val contents = response.contents?.tabbedSearchResultsRenderer?.tabs?.firstOrNull()
