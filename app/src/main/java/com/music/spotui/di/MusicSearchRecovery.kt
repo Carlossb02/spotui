@@ -7,12 +7,15 @@ import kotlinx.coroutines.sync.withLock
 
 /** Shared by playback, stories and prefetch. Never sleep while holding a network permit. */
 internal class MusicSearchRecovery(
+    private val probeMs: Long = 3_500L,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     private val resumeAt = AtomicLong(0)
     fun remainingMs(): Long = (resumeAt.get() - now()).coerceAtLeast(0)
 
     @Volatile var lastResponse = ""
+        private set
+    @Volatile var lastRefusal = ""
         private set
     private val failures = AtomicLong()
     val failureCount get() = failures.get()
@@ -54,28 +57,55 @@ internal class MusicSearchRecovery(
     }
     @Volatile private var refusals = 0
 
+    val recovering get() = refusals > 0
+    private val stalledProbes = AtomicLong()
+    val probeFailures get() = stalledProbes.get()
+    private var consecutiveStalls = 0
+
     // After a refusal allow a single recovery request before resuming parallel search.
     suspend fun <T> search(
         interactive: Boolean = true,
         pause: suspend (Long) -> Unit = { delay(it) },
         awaitPromotion: (suspend (Long) -> Boolean)? = null,
-        request: suspend (freshConnection: Boolean) -> List<T>,
+        request: suspend (freshConnection: Boolean) -> List<T>?,
     ): List<T> {
         if (remainingMs() > 0) return emptyList()
-        if (refusals == 0) return if (admit(interactive, pause, awaitPromotion)) request(false) else emptyList()
-        return probe.withLock {
-            if (!admit(interactive, pause, awaitPromotion)) return@withLock emptyList()
-            val before = resumeAt.get()
-            val result = request(refusals > 0)
-            synchronized(this) {
-                if (resumeAt.get() == before && result.isNotEmpty()) refusals = 0
+        if (recovering) {
+            probe.withLock {
+                // A successful probe releases the queue. Do not serialize the
+                // entire backlog or count a valid empty result as a broken link.
+                if (recovering) {
+                    if (!admit(interactive, pause, awaitPromotion)) return emptyList()
+                    val before = failureCount
+                    val result = musicStage(probeMs, {}) { request(true) }
+                    synchronized(this) {
+                        if (before == failureCount) {
+                            if (result != null) {
+                                refusals = 0
+                                consecutiveStalls = 0
+                            } else {
+                                // One bounded retry per recovery window, not per
+                                // waiting query. Do not count transport loss as HTTP 403.
+                                stalledProbes.incrementAndGet()
+                                consecutiveStalls = (consecutiveStalls + 1).coerceAtMost(5)
+                                val backoff = 1_000L shl (consecutiveStalls - 1)
+                                resumeAt.updateAndGet { maxOf(it, now() + backoff) }
+                                lastResponse = "Sin respuesta al comprobar la conexión con YouTube"
+                            }
+                        }
+                    }
+                    return result.orEmpty()
+                }
             }
-            result
         }
+        if (!admit(interactive, pause, awaitPromotion) || recovering) return emptyList()
+        return request(false).orEmpty()
     }
 
-    @Synchronized fun refused(status: Int, retryAfter: String?, html: Boolean = false) {
+    @Synchronized fun refused(status: Int, retryAfter: String?, html: Boolean = false, reason: String? = null) {
+        lastRefusal = "HTTP " + status + (reason?.let { " · " + it } ?: "")
         failures.incrementAndGet()
+        consecutiveStalls = 0
         lastResponse = when {
             html -> "YouTube devolvió HTML en vez de resultados (HTTP " + status + ")"
             status == 403 -> "YouTube denegó el acceso (HTTP 403)"

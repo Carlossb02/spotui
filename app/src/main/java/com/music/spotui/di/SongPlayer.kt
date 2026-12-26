@@ -2078,13 +2078,29 @@ object SongPlayer {
                     }
                 }
             ) {
+                val generation = playbackGeneration.get()
+                fun stillRequested() = generation == playbackGeneration.get() &&
+                    currentRequest == song && playWhenResolved
                 awaitMusicResolution(
+                    retryIfActive = { stillRequested() && searchRecovery.remainingMs() == 0L },
+                    recover = {
+                        // A preload may have finished during the failed attempt. Recheck
+                        // the current edit, quality, selected video and every cached byte.
+                        val phase = boundState?.resolveStatus?.value.orEmpty()
+                        recordAudioIncident("Recuperando audio tras agotar el plazo · " + phase, failure = true)
+                        updateResolveStatus(true, "Recuperando audio…")
+                        cachedQueueAudio(song, appContext)?.let { ready ->
+                            currentSource = ready.source
+                            currentQuality = ready.quality
+                            ready.url
+                        }
+                    },
                     onInterrupted = {
                         recordAudioIncident("Búsqueda compartida interrumpida · reintentando")
                         if (currentRequest == song) updateResolveStatus(true, "Reintentando búsqueda…")
                     },
                     onTimeout = {
-                        if (currentRequest == song) {
+                        if (stillRequested() && searchRecovery.remainingMs() == 0L) {
                             val phase = boundState?.resolveStatus?.value.orEmpty()
                             recordAudioIncident("Tiempo agotado al resolver audio · " + phase, failure = true)
                             updateResolveStatus(false)
@@ -3639,14 +3655,14 @@ object SongPlayer {
                     YouTube.search(q, filter, freshConnection)
                         .onFailure { failure ->
                             if (failure is YouTube.SearchRefused) {
-                                searchRecovery.refused(failure.status, failure.retryAfter, failure.html)
+                                searchRecovery.refused(failure.status, failure.retryAfter, failure.html, failure.reason)
                                 recordAudioIncident(searchRecovery.lastResponse +
                                     " · espera " + searchRecovery.remainingMs() / 1000 + " s", failure = true)
                             } else if (failure !is CancellationException) {
                                 recordAudioIncident("YouTube búsqueda · " + failure.javaClass.simpleName, failure = true)
                             }
                         }
-                        .getOrNull()?.items?.filterIsInstance<SongItem>().orEmpty()
+                        .getOrNull()?.items?.filterIsInstance<SongItem>()
                 }
             }
         }
@@ -3690,7 +3706,7 @@ object SongPlayer {
         freshRound: MutableMap<SearchRequest, List<SongItem>>? = null,
     ): List<String> {
         val startingFailures = searchRecovery.failureCount
-        val startedRestricted = searchRecovery.remainingMs() > 0
+        val startedRestricted = searchRecovery.recovering
         val memo = if (fresh) freshRound ?: java.util.concurrent.ConcurrentHashMap() else null
         var cacheKey = videoCandidateCacheKey(query,filter)
         val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
@@ -4518,11 +4534,11 @@ object SongPlayer {
                 val resolved = tryIds(listOf(id)) ?: return null
                 return commitChoice(resolved, "Automatic", expectedDurationMs(query))
             }
-            if (searchRecovery.remainingMs() > 0) previousMatch()?.let { return it }
+            if (searchRecovery.recovering) previousMatch()?.let { return it }
             val candidates = resolveVideoCandidates(query, forPlayback = forPlayback, metadataLookup = metadata, fresh = fresh,
                 warmAudio = warmAudio, previewSearch = preview, freshRound = freshRound)
             tryIds(candidates.take(3))?.let { return selectPlayable(it) }
-            if (candidates.isEmpty() && searchRecovery.remainingMs() > 0) previousMatch()?.let { return it }
+            if (candidates.isEmpty() && searchRecovery.recovering) previousMatch()?.let { return it }
             if (!allowVideos) {
                 Log.w(TAG, "song candidates exhausted and video fallback disabled for: ${searchTextForPlayback(query)}")
                 return null
@@ -5404,6 +5420,10 @@ object SongPlayer {
                 " · espaciadas: " + searchRecovery.pacedCount)
             if (searchRecovery.lastResponse.isNotEmpty()) appendLine("Última incidencia: " +
                 searchRecovery.lastResponse + " · espera restante: " + searchRecovery.remainingMs() + " ms")
+            appendLine("Recuperación de búsqueda: " + (if (searchRecovery.recovering) "pendiente" else "normal") +
+                " · comprobaciones sin respuesta: " + searchRecovery.probeFailures)
+            if (searchRecovery.lastRefusal.isNotEmpty()) appendLine("Último rechazo de búsqueda · " + searchRecovery.lastRefusal)
+            appendLine(YTPlayerUtils.stageReport())
             if (lastAudioError.isNotEmpty()) appendLine(lastAudioError)
             if (lastAudioIncident.isNotEmpty()) appendLine(lastAudioIncident)
             val active = snapshot.third

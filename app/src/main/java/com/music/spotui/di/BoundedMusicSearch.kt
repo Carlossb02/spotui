@@ -29,6 +29,23 @@ internal class BoundedMusicSearch(
     }
 }
 
+/**
+ * An individual request can have a longer transport timeout than the entire
+ * playback request. A stalled transport must not consume the next source's turn.
+ * Keep successful empty/null responses separate from a real timeout.
+ */
+internal suspend fun <T> musicStage(
+    budgetMs: Long, onStall: () -> Unit, operation: suspend () -> T,
+): T? {
+    val result = withTimeoutOrNull(budgetMs) {
+        val value = operation()
+        currentCoroutineContext().ensureActive()
+        Result.success(value)
+    }
+    if (result == null) onStall()
+    return result?.getOrThrow()
+}
+
 /** One deadline across metadata, all search variants, shared lookups and extraction.
  * Await the shared job from outside its scope so slow cancellation cannot strand the UI.
  */
@@ -36,6 +53,8 @@ internal suspend fun <T> awaitMusicResolution(
     budgetMs: Long = 25_000L,
     onInterrupted: () -> Unit,
     onTimeout: () -> Unit,
+    retryIfActive: () -> Boolean = { false },
+    recover: suspend () -> T? = { null },
     lookup: suspend () -> T?,
 ): T? {
     // Distinguish a normal miss from an expired deadline.
@@ -55,6 +74,17 @@ internal suspend fun <T> awaitMusicResolution(
             }
         }
     }
-    if (outcome == null) onTimeout()
-    return outcome?.getOrNull()
+    if (outcome != null) return outcome.getOrNull()
+    currentCoroutineContext().ensureActive()
+    if (retryIfActive()) {
+        recover()?.let { return it }
+        currentCoroutineContext().ensureActive()
+        if (retryIfActive()) {
+            // One fresh wait only. A second stall never recursively retries.
+            return awaitMusicResolution(budgetMs, onInterrupted, onTimeout, lookup = lookup)
+        }
+        return null
+    }
+    onTimeout()
+    return null
 }
