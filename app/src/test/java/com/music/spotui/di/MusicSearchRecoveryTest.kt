@@ -5,34 +5,88 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicSearchRecoveryTest {
-    @Test fun expired403WithStalledProbeDoesNotFanOutOrLoseTheRetry() = runBlocking {
+    @Test fun failedProbeCannotBlockFollowingSongsOrRestartTheGlobalWait() = runBlocking {
         var clock = 0L
         val recovery = MusicSearchRecovery(probeMs = 80) { clock }
         recovery.refused(403, null, reason = "PERMISSION_DENIED")
         clock += 1000
-        assertEquals(0L, recovery.remainingMs())
         assertTrue(recovery.recovering)
-        var requests = 0
-        val waiting = (1..8).map {
-            async {
-                recovery.search<String>(pause = { clock += it }) { fresh ->
-                    assertTrue(fresh)
-                    requests++
-                    awaitCancellation()
-                }
-            }
+        var calls = 0
+        val first = recovery.recover<String>({ true }, { fail("unexpected global wait") }, keepRetrying = true) {
+            recovery.search<String>(pause = { clock += it }) {
+                if (++calls == 1) awaitCancellation()
+                listOf("same song")
+            }.singleOrNull()
         }
-        assertTrue(withTimeout(2000) { waiting.awaitAll() }.all { it.isEmpty() })
-        assertEquals(1, requests)
-        assertEquals(1L, recovery.failureCount)
+        assertEquals("same song", first)
+        assertEquals(2, calls)
+        assertFalse(recovery.recovering)
+        assertEquals(0L, recovery.remainingMs())
         assertEquals(1L, recovery.probeFailures)
         assertEquals("HTTP 403 · PERMISSION_DENIED", recovery.lastRefusal)
-        assertEquals(1000L, recovery.remainingMs())
-        clock += recovery.remainingMs()
-        recovery.search<String> { fresh -> assertTrue(fresh); emptyList() }
+        repeat(12) { index ->
+            assertEquals(listOf(index), recovery.search(pause = { clock += it }) { listOf(index) })
+        }
+    }
+
+    @Test fun skipWhilePreloadProbeIsStuckReleasesWaitingPlayer() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery(probeMs = 80) { clock }
+        recovery.search<String>(false) { recovery.refused(403, null, background = true); null }
+        clock += 10000
+        val stalled = async(start = CoroutineStart.UNDISPATCHED) {
+            recovery.search<String>(false) { awaitCancellation() }
+        }
+        val next = withTimeout(2000) {
+            recovery.search(pause = { clock += it }) { listOf("next") }
+        }
+        assertTrue(stalled.await().isEmpty())
+        assertEquals(listOf("next"), next)
         assertFalse(recovery.recovering)
-        val hits = recovery.search(pause = { clock += it }) { fresh -> assertFalse(fresh); listOf("hit") }
-        assertEquals(listOf("hit"), hits)
+        assertEquals(2L, recovery.backgroundCount)
+        assertEquals(1L, recovery.backgroundRejections)
+        assertEquals(0L, recovery.remainingMs())
+    }
+
+    @Test fun queuedLookupsCannotStealForegroundRecovery() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery { clock }
+        recovery.refused(403, "2")
+        clock += 2000
+        repeat(8) {
+            assertTrue(recovery.search<String>(false) { error("preload stole recovery") }.isEmpty())
+        }
+        assertEquals(listOf("chosen"), recovery.search { listOf("chosen") })
+        assertFalse(recovery.deferPreload())
+        assertEquals(listOf("next"), recovery.search(false, { clock += it }) { listOf("next") })
+    }
+
+    @Test fun failedBackgroundProbeNeverBlocksAnInteractiveRequest() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery { clock }
+        recovery.refused(403, null)
+        clock += 10000
+        assertTrue(recovery.search<String>(false) { null }.isEmpty())
+        assertTrue(recovery.deferPreload())
+        assertFalse(recovery.recovering)
+        assertEquals(0L, recovery.remainingMs())
+        assertEquals(listOf("play"), recovery.search(pause = { clock += it }) { listOf("play") })
+        clock += 8000
+        assertFalse(recovery.deferPreload())
+    }
+
+    @Test fun persistentRefusalsHaveFiniteRetriesAndKeepServerDeadline() = runBlocking {
+        var clock = 0L
+        var calls = 0
+        val recovery = MusicSearchRecovery { clock }
+        val result = recovery.recover<String>({ true }, { clock += it }, keepRetrying = true) {
+            check(++calls <= 3)
+            recovery.refused(429, "10")
+            null
+        }
+        assertNull(result)
+        assertEquals(3, calls)
+        assertEquals(10000L, recovery.remainingMs())
     }
 
     @Test fun probeCancellationDoesNotCreateACooldownAndNewRefusalTakesPrecedence() = runBlocking {
@@ -51,7 +105,7 @@ class MusicSearchRecoveryTest {
         assertEquals(0L, recovery.probeFailures)
     }
 
-    @Test fun freshConnectionOnlyAfterCooldownThenNormalReuse() = runBlocking {
+    @Test fun onlySearchAfterCooldownThenNormalReuse() = runBlocking {
         var clock = 0L
         val recovery = MusicSearchRecovery { clock }
         recovery.refused(429, null)
@@ -59,15 +113,15 @@ class MusicSearchRecoveryTest {
         assertEquals(1000L, recovery.remainingMs())
         assertTrue(recovery.search<String> { error("too early") }.isEmpty())
         clock = 1000
-        recovery.search<String> { fresh ->
-            assertTrue(fresh)
+        recovery.search<String> {
+            assertTrue(recovery.recovering)
             recovery.refused(429, null)
             emptyList()
         }
         assertEquals(2000L, recovery.remainingMs())
         clock += 2000
-        recovery.search { fresh -> assertTrue(fresh); listOf("success") }
-        assertEquals(listOf("next"), recovery.search(pause = { clock += it }) { fresh -> assertFalse(fresh); listOf("next") })
+        recovery.search { listOf("success") }
+        assertEquals(listOf("next"), recovery.search(pause = { clock += it }) { assertFalse(recovery.recovering); listOf("next") })
     }
     @Test fun backgroundSpacingNeverDelaysNormalTapAndRespectsNewRefusal() = runBlocking {
         var clock = 0L

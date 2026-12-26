@@ -94,9 +94,9 @@ object YouTube {
             }
         }
 
-    suspend fun search(query: String, filter: SearchFilter, freshConnection: Boolean = false): Result<SearchResult> = runCatching {
+    suspend fun search(query: String, filter: SearchFilter): Result<SearchResult> = runCatching {
         val http = try {
-            innerTube.search(WEB_REMIX, query, filter.value, freshConnection = freshConnection)
+            innerTube.search(WEB_REMIX, query, filter.value)
         } catch (failure: io.ktor.client.plugins.ResponseException) {
             val status = failure.response.status.value
             if (status in listOf(403, 429, 503)) {
