@@ -171,16 +171,16 @@ fun MiniPlayer(
 
     var swipeOffsetX by remember { mutableFloatStateOf(0f) }
 
-    var songProgress by remember { mutableFloatStateOf(0f) }
+    val displayedUrl = miniPlayerViewModel.displayedSongUrl
+    var songProgress by remember(songId, displayedUrl) {
+        mutableFloatStateOf(SongPlayer.displayTimeline(displayedUrl).fraction)
+    }
     // Poll the playback engine on a coroutine rather than writing Compose
     // state during composition. This avoids redundant recompositions and
     // keeps the mini-player responsive even when the song is paused.
-    LaunchedEffect(songId, songPlayingState) {
+    LaunchedEffect(songId, displayedUrl, songPlayingState) {
         while (true) {
-            val duration = SongPlayer.getDuration().toFloat()
-            songProgress = if (duration > 0f) {
-                (SongPlayer.getCurrentPosition().toFloat() / duration).coerceIn(0f, 1f)
-            } else 0f
+            songProgress = SongPlayer.displayTimeline(displayedUrl).fraction
             delay(if (songPlayingState) 600L else 1200L)
         }
     }

@@ -312,7 +312,7 @@ object GoogleDeviceSync {
             if(context.resources.configuration.smallestScreenWidthDp>=600)"tablet" else "phone") { !closed && connected && runtimeActive }
 
         private val disk=SyncDisk(File(context.filesDir,"device_sync_"+SyncTree.digest(cfg.projectId+uid).take(32)+".json"))
-        private val state=disk.read()
+        private val state by lazy { disk.read() }
         private val assets=DriveAssets(context)
         private val drive=DriveSyncStore.shared(context,uid)
         @Volatile private var driveJob:Job?=null
@@ -329,7 +329,7 @@ object GoogleDeviceSync {
         private var discoveryRunning=false
         private var catalogueNeeded=true
         private val legacyKeys=mutableMapOf<String,String>()
-        private var legacyRead=state.optBoolean("legacyRead")
+        private var legacyRead=false
         private val prefs=CloudPreferences(context,assets)
         private val docs=mutableMapOf<String,SyncTree>()
         private val observed=mutableMapOf<String,Map<String,String>>()
@@ -361,16 +361,21 @@ object GoogleDeviceSync {
         @Volatile private var ready=false
         @Volatile private var closed=false
         private val reapply=AtomicBoolean(false)
-        private var clock=state.optLong("clock")
-        private var count=state.optLong("counter")
-        private var serial=state.optLong("serial")
+        private var clock=0L
+        private var count=0L
+        private var serial=0L
         @Volatile private var offset=0L
         @Volatile private var nextSendAt=0L
         @Volatile private var rulesBlocked=false
 
-        private val tracking=state.optJSONObject("historyTracking")?:JSONObject()
-        private val history=CloudHistory(context,assets,actor,tracking)
-        init {
+        private val tracking by lazy { state.optJSONObject("historyTracking") ?: JSONObject() }
+        private val history by lazy { CloudHistory(context,assets,actor,tracking) }
+        private fun restoreDocuments() {
+            legacyRead=state.optBoolean("legacyRead")
+            clock=state.optLong("clock")
+            count=state.optLong("counter")
+            serial=state.optLong("serial")
+            tracking // retain the history object before freeing the serialized snapshot
             mutable.update { current -> current.copy(lastSync=state.optLong("lastSync")) }
             state.optJSONObject("docs")?.let { o->o.keys().forEach { docs[it]=SyncTree.parse(o.getString(it)) } }
             state.optJSONObject("observed")?.let { o->o.keys().forEach { key->val row=o.getJSONObject(key);observed[key]=row.keys().asSequence().associateWith { row.getString(it) } } }
@@ -413,11 +418,19 @@ object GoogleDeviceSync {
             disk.write(JSONObject().put("docs",d).put("observed",o).put("pending",JSONObject(pending)).put("clock",clock).put("counter",count).put("serial",serial)
                 .put("historyTracking",tracking).put("legacyRead",legacyRead).put("legacyKeys",JSONObject(legacyKeys)).put("replicas",JSONObject(remoteReplicas)).put("consumed",JSONObject(consumedReplicas)).put("lastSync",mutable.value.lastSync))
         }
+        // Presence and player startup must not wait for document decoding or scans.
+        private val realtime = Channel<() -> Unit>(Channel.UNLIMITED)
         private fun valueListener(ref:DatabaseReference,body:(DataSnapshot)->Unit) {
-            val listener=object:ValueEventListener {override fun onDataChange(snapshot:DataSnapshot){post { body(snapshot) }};override fun onCancelled(error:DatabaseError){if(!closed)fail(error.toException())}}
+            val listener=object:ValueEventListener {override fun onDataChange(snapshot:DataSnapshot){if (!closed) realtime.trySend { body(snapshot) }};override fun onCancelled(error:DatabaseError){if(!closed)fail(error.toException())}}
             ref.addValueEventListener(listener);listeners+=ref to listener
         }
         fun start() {
+            work.launch {
+                for (event in realtime) {
+                    if (closed) break
+                    try { event() } catch (failure: Exception) { fail(failure) }
+                }
+            }
             releaseChecks = ReleaseChecksSync(context, root.child("playback").child("releaseChecks"))
             valueListener(firebase.getReference(".info/serverTimeOffset")){offset=(it.value as? Number)?.toLong()?:0L}
             valueListener(firebase.getReference(".info/connected")){ s->
@@ -432,14 +445,25 @@ object GoogleDeviceSync {
                         }catch(c:CancellationException){throw c}catch(t:Exception){if(!closed)fail(t)}
                     }
                 }
-                updatePeerConnection()
+                updatePlayerConnection()
+                post { updatePeerConnection() }
                 wake.trySend(Unit)
             }
             valueListener(root.child("devices")){ s->
                 val devices=s.children.map {row->Device(row.child("name").getValue(String::class.java)?:"Dispositivo",row.child("online").getValue(Boolean::class.java)==true,(row.child("lastSeen").value as? Number)?.toLong()?:0L,row.key.orEmpty(),row.child("kind").getValue(String::class.java).orEmpty())}
                 mutable.update {it.copy(devices=SyncDeviceIdentity.visibleDevices(devices))}
-                updatePeerConnection()
+                updatePlayerConnection()
+                post { updatePeerConnection() }
             }
+            work.launch {
+                try {
+                    restoreDocuments()
+                    ensureActive()
+                    if (!closed) startLibrary()
+                } catch (failure: Exception) { if (!closed) fail(failure) }
+            }
+        }
+        private fun startLibrary() {
             if(legacyRead)ready=true else root.child("documents").addListenerForSingleValueEvent(object:ValueEventListener {
                 override fun onDataChange(snapshot:DataSnapshot)=post {
                     snapshot.children.forEach {row->row.getValue(String::class.java)?.let {raw->runCatching {
@@ -500,7 +524,10 @@ object GoogleDeviceSync {
                     if(!closed && hasKnownSyncPeer(mutable.value.devices,actor))root.child("playback").child("capabilities").child(actor).setValue(mapOf("enabled" to enabled)).await()
                 }catch(c:CancellationException){throw c}catch(t:Exception){if(!closed)fail(t)}}
             }
-            val wanted=knownPeers && enabled
+        }
+        @Synchronized private fun updatePlayerConnection() {
+            if (closed) return
+            val wanted = connected && canSyncPlayer(actor)
             if(wanted!=playerConnected) {
                 playerConnected=wanted
                 if(wanted)CloudPlayback.connect(context,root,actor,assets)else CloudPlayback.disconnect()
@@ -629,6 +656,7 @@ object GoogleDeviceSync {
         }
         fun optionsChanged() {
             releaseChecks?.refresh()
+            realtime.trySend { updatePlayerConnection() }
             post {updatePeerConnection();discoveryNeeded=true}
             nextSendAt=0L
             post {consumedReplicas.clear()}
@@ -641,10 +669,11 @@ object GoogleDeviceSync {
             }
             wake.trySend(Unit)
         }
-        fun close() {
+        @Synchronized fun close() {
+            closed=true
+            realtime.close()
             releaseChecks?.close(); releaseChecks = null
             CloudPlayback.disconnect()
-            closed=true
             presence.disconnect()
             listeners.forEach { (ref,l)->ref.removeEventListener(l) }
             work.cancel();wake.close()

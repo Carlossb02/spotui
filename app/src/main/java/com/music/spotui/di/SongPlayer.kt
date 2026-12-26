@@ -5440,6 +5440,29 @@ object SongPlayer {
         else cachedDurationMs
     }
 
+    internal data class DisplayTimeline(val position: Long, val duration: Long) {
+        val fraction get() = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+    }
+
+    /** UI only. Keep the actual engine clock for recovery, history and device transfers. */
+    internal fun displayTimeline(query: String): DisplayTimeline {
+        com.music.spotui.sync.CloudPlayback.remoteTimeline(query)?.let { return it }
+        if (webPlaybackActive() && currentRequest == query)
+            return DisplayTimeline(SpotifyWebPlayer.positionMs, SpotifyWebPlayer.durationMs)
+        val active = player
+        val loaded = handlesCurrentPlayerOutcome(query) && active != null &&
+            active.playbackState != ExoPlayer.STATE_IDLE && active.playbackState != ExoPlayer.STATE_ENDED
+        val pending = when {
+            pendingSeekQuery == query -> pendingSeekMs
+            restoreQuery == query && (!loaded || !playWhenResolved) -> restorePositionMs
+            else -> null
+        }
+        val position = com.music.spotui.audio.PlaybackLoadingPolicy.displayPosition(
+            query, currentRequest, loadedQuery, playbackResolving, active?.currentPosition ?: 0L, pending)
+        val duration = active?.duration?.takeIf { loaded && it > 0 } ?: expectedDurationMs(query) ?: 0L
+        return DisplayTimeline(position, duration)
+    }
+
     fun getCurrentPosition(): Long {
         com.music.spotui.sync.CloudPlayback.remotePosition()?.let {return it}
         if (webPlaybackActive()) return SpotifyWebPlayer.positionMs

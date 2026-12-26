@@ -66,6 +66,12 @@ object CloudPlayback {
     fun setRemoteVolume(value:Float){if(value.isFinite())connection?.changeVolume(value.coerceIn(0f,1f))}
     fun transferTo(device:String) { connection?.requestTransfer(device) }
     fun remotePlaying():Boolean?=connection?.remote()?.playing
+    internal fun remoteTimeline(query: String): SongPlayer.DisplayTimeline? {
+        val c = connection ?: return null
+        val frame = c.remote() ?: return null
+        if ((frame.track?.url ?: state?.songUrl?.value) != query) return null
+        return SongPlayer.DisplayTimeline(frame.positionAt(c.now()), frame.duration)
+    }
     fun remotePosition():Long?=connection?.let { c->c.remote()?.positionAt(c.now()) }
     fun remoteDuration():Long?=connection?.remote()?.duration
     fun route(action:String,position:Long=0L):Boolean=connection?.route(action,position)==true
@@ -337,7 +343,11 @@ object CloudPlayback {
                     }
                     mirroredAt = frame.updated
                 }
-                else if (newer) frame.track?.let {song->locally {state?.applyDevicePlayback(DevicePlaybackQueue(listOf(song)),visible.copy(index=0))}}
+                else if (newer) frame.track?.let { song -> locally {
+                    // Show even a paused remote checkpoint before Drive returns its queue.
+                    SongPlayer.setRestorePoint(song.url, visible.position)
+                    state?.applyDevicePlayback(DevicePlaybackQueue(listOf(song)),visible.copy(index=0))
+                } }
             } else if(restoreOwner && newer && frame.startToken.isBlank() && !SongPlayer.isResolvingOrPlaying() && songs!=null) {
                 restoreOwner=false
                 val song=songs.songs.getOrNull(frame.index)?:return

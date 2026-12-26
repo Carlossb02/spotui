@@ -1,6 +1,14 @@
 package com.music.spotui.audio
 
 internal object PlaybackLoadingPolicy {
+    // Never project an outgoing decoder's clock onto newly selected artwork.
+    fun displayPosition(visible: String, requested: String, loaded: String?, resolving: Boolean,
+                        engine: Long, pending: Long?): Long = when {
+        pending != null -> pending
+        visible.isBlank() || visible != requested || visible != loaded || resolving -> 0L
+        else -> engine
+    }.coerceAtLeast(0L)
+
     fun deferBackgroundWork(playWhenReady: Boolean, resolving: Boolean, buffering: Boolean) =
         playWhenReady && (resolving || buffering)
     fun preparingSameEpisode(query: String, videoId: String, preparing: Boolean) =

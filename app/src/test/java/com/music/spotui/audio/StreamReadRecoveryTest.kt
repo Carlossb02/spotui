@@ -58,6 +58,16 @@ class StreamReadRecoveryTest {
         assertFalse(read.retry(SocketTimeoutException(), true))
     }
 
+    @Test fun progressIsScopedToTheSelectedTrackAndKeepsExplicitResumePoints() {
+        fun position(selected: String, loading: Boolean, pending: Long? = null) =
+            PlaybackLoadingPolicy.displayPosition(selected, "next", "previous", loading, 157000L, pending)
+        assertEquals(0L, position("next", true))
+        assertEquals(0L, position("next", false))
+        assertEquals(0L, position("previous", false))
+        assertEquals(55000L, position("next", true, 55000L))
+        assertEquals(11000L, PlaybackLoadingPolicy.displayPosition("next", "next", "next", false, 11000L, null))
+    }
+
     @Test fun staleEndsCannotSkipTheSelectedSongEvenAfterResolutionHasFailed() {
         fun end(observed: Long = 2L, loaded: String = "B", visible: String = "B",
                 wants: Boolean = true, resolving: Boolean = false, ended: Boolean = true) =
