@@ -36,6 +36,23 @@ class InnerTube {
     private val connections = okhttp3.ConnectionPool(10, 5, java.util.concurrent.TimeUnit.MINUTES)
     private var httpClient = createClient()
 
+    // Audio extraction, podcasts and artwork must not exhaust the music search
+    // dispatcher's per-host slots. Rotate only this transport, never login data.
+    private var musicClient: HttpClient? = null
+    @Synchronized private fun musicTransport(): HttpClient =
+        musicClient ?: createClient(okhttp3.ConnectionPool(2, 2, java.util.concurrent.TimeUnit.MINUTES))
+            .also { musicClient = it }
+
+    internal fun renewMusicTransport() {
+        val old = synchronized(this) {
+            val current = musicClient
+            musicClient = null
+            current
+        }
+        // Ktor drains requests already in progress.
+        old?.close()
+    }
+
     var locale = YouTubeLocale(
         gl = if (Locale.getDefault().country.isNotBlank()) Locale.getDefault().country else "ES",
         hl = if (Locale.getDefault().language.isNotBlank()) Locale.getDefault().language else "es"
@@ -54,6 +71,7 @@ class InnerTube {
             field = value
             httpClient.close()
             httpClient = createClient()
+            renewMusicTransport()
         }
     
     var proxyAuth: String? = null
@@ -61,7 +79,7 @@ class InnerTube {
     var useLoginForBrowse: Boolean = false
 
     @OptIn(ExperimentalSerializationApi::class)
-    private fun createClient() = HttpClient(OkHttp) {
+    private fun createClient(searchPool: okhttp3.ConnectionPool? = null) = HttpClient(OkHttp) {
         expectSuccess = true
 
         install(ContentNegotiation) {
@@ -81,7 +99,8 @@ class InnerTube {
         engine {
             config {
                 // Connection pool settings for better connection reuse
-                connectionPool(connections)
+                connectionPool(searchPool ?: connections)
+                if (searchPool != null) dispatcher(okhttp3.Dispatcher())
                 
                 // Timeout configurations
                 connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -95,7 +114,8 @@ class InnerTube {
                 retryOnConnectionFailure(true)
                 
                 // Cache configuration for better performance
-                cache(
+                // Search is POST-only. Never open the shared disk cache twice.
+                if (searchPool == null) cache(
                     okhttp3.Cache(
                         directory = java.io.File(System.getProperty("java.io.tmpdir"), "http_cache"),
                         maxSize = 50L * 1024L * 1024L // 50 MB
@@ -183,6 +203,9 @@ class InnerTube {
             }
         }
     }
+
+    internal suspend fun musicSearch(client: YouTubeClient, query: String, params: String) =
+        withRetry { searchRequest(musicTransport(), client, query, params, null) }
 
     suspend fun search(
         client: YouTubeClient,

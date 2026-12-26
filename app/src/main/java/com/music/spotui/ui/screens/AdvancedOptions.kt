@@ -86,6 +86,12 @@ internal fun AdvancedOptionsContent() {
         useLinks = it
         setUseSongLinks(context, it)
     }
+    val renewTitle = uiLocalized("Renew YouTube Music connection")
+    val renewed = uiLocalized("Search connection renewed. Play the song again. Any server wait still applies.")
+    SettingsActionRow(Icons.Default.Refresh, renewTitle,
+        uiLocalized("Restart music searches without deleting saved links, downloads or your queue."), enabled = !busy) {
+        task(renewTitle) { SongPlayer.renewMusicSearch(); renewed }
+    }
     val matchTitle=uiLocalized("Test current track matching")
     SettingsActionRow(Icons.Default.ManageSearch,matchTitle,uiLocalized("Inspect candidates without changing playback or the manual stream."),enabled=!busy && current()!=null) {
         val song=current() ?: return@SettingsActionRow

@@ -7,6 +7,23 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Concurrent timeouts on one pool should retire it once, never once per variant. */
+internal class SearchTransportRenewal(private val clock: () -> Long = { System.nanoTime() / 1_000_000L }) {
+    @Volatile var generation = 0L
+        private set
+    private var lastRotation: Long? = null
+
+    @Synchronized fun rotate(observed: Long?, replace: () -> Unit): Boolean {
+        val now = clock()
+        if (observed != null && (observed != generation ||
+                lastRotation?.let { now - it < 15_000L } == true)) return false
+        replace()
+        generation++
+        lastRotation = now
+        return true
+    }
+}
+
 /** Retry the same query once after a stalled request. Release the slot between attempts. */
 internal class BoundedMusicSearch(
     concurrency: Int = 4,

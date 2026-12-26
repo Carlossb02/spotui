@@ -94,9 +94,15 @@ object YouTube {
             }
         }
 
-    suspend fun search(query: String, filter: SearchFilter): Result<SearchResult> = runCatching {
+    fun renewMusicSearch(clearResults: Boolean) {
+        innerTube.renewMusicTransport()
+        if (clearResults) sessionRevision.incrementAndGet()
+    }
+
+    suspend fun search(query: String, filter: SearchFilter, musicPlayback: Boolean = false): Result<SearchResult> = runCatching {
         val http = try {
-            innerTube.search(WEB_REMIX, query, filter.value)
+            if (musicPlayback) innerTube.musicSearch(WEB_REMIX, query, filter.value)
+            else innerTube.search(WEB_REMIX, query, filter.value)
         } catch (failure: io.ktor.client.plugins.ResponseException) {
             val status = failure.response.status.value
             if (status in listOf(403, 429, 503)) {

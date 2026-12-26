@@ -19,6 +19,11 @@ private val uiLanguagePairs: List<Pair<String, String>> = listOf(
     "Up to 32 MB per track, within the 256 MB playback cache." to "Hasta 32 MB por canción, dentro de la caché de reproducción de 256 MB.",
     "Preload on Wi-Fi only" to "Precargar solo con Wi-Fi",
     "Avoid background audio downloads on metered networks." to "Evita descargar audio en segundo plano con datos móviles.",
+    "Renew YouTube Music connection" to "Renovar conexión con YouTube Music",
+    "Restart music searches without deleting saved links, downloads or your queue." to
+        "Reinicia la conexión de búsqueda sin borrar los enlaces, las descargas ni la cola.",
+    "Search connection renewed. Play the song again. Any server wait still applies." to
+        "Conexión de búsqueda renovada. Vuelve a reproducir la canción. Si YouTube ha indicado un tiempo de espera, se mantiene.",
     "Use synced song links" to "Usar enlaces de canciones sincronizados",
     "Turn off to search YouTube again each time. Downloads and manual choices are kept." to
         "Desactívalo para buscar en YouTube en cada reproducción. Se respetan las descargas y las elecciones manuales.",

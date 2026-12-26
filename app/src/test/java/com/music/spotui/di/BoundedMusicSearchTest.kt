@@ -5,6 +5,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BoundedMusicSearchTest {
+    @Test fun stalledSearchRetriesOnNewTransportWithTheSameQuery() = runBlocking {
+        val gate = SearchTransportRenewal { 0L }
+        val search = BoundedMusicSearch(1, 100)
+        val starts = mutableListOf<Long>()
+        val hits = search.run(onTimeout = { gate.rotate(starts.last()) {} }) {
+            starts.add(gate.generation)
+            if (starts.size == 1) awaitCancellation()
+            listOf("preferred", "second")
+        }
+        assertEquals(listOf(0L, 1L), starts)
+        assertEquals(listOf("preferred", "second"), hits)
+    }
+
+    @Test fun oldTimeoutsAndParallelFailuresCannotCycleHealthyTransports() {
+        var clock = 0L
+        val gate = SearchTransportRenewal { clock }
+        var rotations = 0
+        assertTrue(gate.rotate(0) { rotations++ })
+        assertFalse(gate.rotate(1) { rotations++ })
+        clock += 16000
+        assertFalse(gate.rotate(0) { rotations++ })
+        assertTrue(gate.rotate(1) { rotations++ })
+        assertTrue(gate.rotate(null) { rotations++ })
+        assertEquals(3, rotations)
+    }
+
     @Test fun stalledTransportCannotHideReadyAudioForTheSameRecording() = runBlocking {
         var stalls = 0
         val result = withTimeout(2000) {
