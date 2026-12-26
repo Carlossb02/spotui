@@ -12,6 +12,10 @@ internal class MusicSearchRecovery(
     private val resumeAt = AtomicLong(0)
     fun remainingMs(): Long = (resumeAt.get() - now()).coerceAtLeast(0)
 
+    @Volatile var lastResponse = ""
+        private set
+    private val failures = AtomicLong()
+    val failureCount get() = failures.get()
     private val probe = Mutex()
     @Volatile private var refusals = 0
 
@@ -30,7 +34,15 @@ internal class MusicSearchRecovery(
         }
     }
 
-    @Synchronized fun refused(status: Int, retryAfter: String?) {
+    @Synchronized fun refused(status: Int, retryAfter: String?, html: Boolean = false) {
+        failures.incrementAndGet()
+        lastResponse = when {
+            html -> "YouTube devolvió HTML en vez de resultados (HTTP " + status + ")"
+            status == 403 -> "YouTube denegó el acceso (HTTP 403)"
+            status == 429 -> "YouTube limitó las búsquedas (HTTP 429)"
+            status == 503 -> "YouTube no disponible (HTTP 503)"
+            else -> "Error de búsqueda HTTP " + status
+        }
         val time = now()
         val seconds = retryAfter?.trim()?.toLongOrNull()?.takeIf { it >= 0 }
         val date = retryAfter?.let { value ->

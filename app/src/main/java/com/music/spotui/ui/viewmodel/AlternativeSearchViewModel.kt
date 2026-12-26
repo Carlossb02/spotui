@@ -10,7 +10,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.metrolist.innertube.YouTube
+import com.music.spotui.di.SongPlayer
 import com.metrolist.innertube.models.SongItem
 import com.metrolist.music.utils.YTPlayerUtils
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -64,15 +64,17 @@ class AlternativeSearchViewModel @Inject constructor(
         searchJob = viewModelScope.launch {
             if (debounce) delay(350)
             val result = withContext(Dispatchers.IO) {
-                YouTube.search(query, YouTube.SearchFilter.FILTER_SONG)
+                runCatching { SongPlayer.alternativeSearch(query) }.onFailure {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                }
             }
             result.fold(
                 onSuccess = { sr ->
-                    searchResults = sr.items.filterIsInstance<SongItem>()
+                    searchResults = sr
                 },
                 onFailure = { e ->
                     Log.w(TAG, "YouTube search failed", e)
-                    error = "Search failed"
+                    error = e.message ?: "Error de búsqueda"
                     searchResults = emptyList()
                 }
             )
