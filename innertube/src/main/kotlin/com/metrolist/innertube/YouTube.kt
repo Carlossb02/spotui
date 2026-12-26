@@ -17,6 +17,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.net.Proxy
 
@@ -29,7 +30,7 @@ import java.net.Proxy
  * resolve the audio stream) and the NewPipe fallback deobfuscation.
  */
 object YouTube {
-    class SearchRefused(val status: Int, val retryAfter: String?, val html: Boolean = false) :
+    class SearchRefused(val status: Int, val retryAfter: String?, val html: Boolean = false, val reason: String? = null) :
         java.io.IOException("YouTube search HTTP " + status)
 
     private val innerTube = InnerTube()
@@ -98,7 +99,19 @@ object YouTube {
             innerTube.search(WEB_REMIX, query, filter.value, freshConnection = freshConnection)
         } catch (failure: io.ktor.client.plugins.ResponseException) {
             val status = failure.response.status.value
-            if (status in listOf(403, 429, 503)) throw SearchRefused(status, failure.response.headers["Retry-After"])
+            if (status in listOf(403, 429, 503)) {
+                // Keep structured error codes only. No raw HTML, account data or URLs in diagnostics.
+                val reason = runCatching {
+                    val error = Json.parseToJsonElement(failure.response.bodyAsText())
+                        .jsonObject["error"]?.jsonObject
+                    val code = Regex("[A-Za-z][A-Za-z0-9_]{1,63}")
+                    listOf("errors", "details").firstNotNullOfOrNull { field ->
+                        error?.get(field)?.jsonArray?.firstOrNull()?.jsonObject?.get("reason")
+                            ?.jsonPrimitive?.contentOrNull?.takeIf(code::matches)
+                    } ?: error?.get("status")?.jsonPrimitive?.contentOrNull?.takeIf(code::matches)
+                }.getOrNull()
+                throw SearchRefused(status, failure.response.headers["Retry-After"], reason = reason)
+            }
             throw failure
         }
         if (http.headers["Content-Type"]?.startsWith("text/html", ignoreCase = true) == true) {

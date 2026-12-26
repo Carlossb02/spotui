@@ -42,6 +42,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import com.music.spotui.di.musicStage
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -667,6 +670,11 @@ object YTPlayerUtils {
      * Metadata like audioConfig and videoDetails are from [MAIN_CLIENT].
      * Format & stream can be from [MAIN_CLIENT] or [STREAM_FALLBACK_CLIENTS].
      */
+    private val playerStalls = java.util.concurrent.atomic.AtomicLong()
+    private val extractionStalls = java.util.concurrent.atomic.AtomicLong()
+    internal fun stageReport() = "Esperas agotadas · respuesta del reproductor: " +
+        playerStalls.get() + " · extracción de audio: " + extractionStalls.get()
+
     private suspend fun playerResponseForPlaybackUnshared(
         videoId: String,
         playlistId: String? = null,
@@ -678,7 +686,21 @@ object YTPlayerUtils {
         val streamStartedAt = android.os.SystemClock.elapsedRealtime()
         // Same NewPipe extraction as before, now overlapping authentication and client metadata.
         // Results are used only where the old path used NewPipe; language/format guards stay intact.
-        val warmStreams = extractionScope.async { extractedStreams(videoId) }
+        val warmStreams = extractionScope.async {
+            if (skipValidation) extractedStreams(videoId)
+            else musicStage(5_000L, { extractionStalls.incrementAndGet() }) {
+                extractedStreams(videoId)
+            }.orEmpty()
+        }
+        // Only automatic music uses the short deadlines. The same recording,
+        // format and language checks remain in force across all sources.
+        suspend fun response(client: YouTubeClient, timestamp: Int?, token: String?): PlayerResponse? {
+            currentCoroutineContext().ensureActive()
+            if (skipValidation) return YouTube.player(videoId, playlistId, client, timestamp, token).getOrNull()
+            return musicStage(4_500L, { playerStalls.incrementAndGet() }) {
+                YouTube.player(videoId, playlistId, client, timestamp, token).getOrNull()
+            }
+        }
         // The first anonymous client sends neither signatureTimestamp nor PoToken in InnerTube.
         // Fetch its identical request during authentication; consume it only at its original turn.
         val earlyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -688,7 +710,7 @@ object YTPlayerUtils {
         val firstClient = STREAM_FALLBACK_CLIENTS.first()
         val earlyResponse = if (!firstClient.useSignatureTimestamp && !firstClient.useWebPoTokens &&
             !firstClient.loginRequired && !firstClient.loginSupported) earlyScope.async {
-            YouTube.player(videoId, playlistId, firstClient, null, null).getOrNull()
+            response(firstClient, null, null)
         } else null
         try {
         Timber.tag(TAG).d("=== PLAYER RESPONSE FOR PLAYBACK ===")
@@ -724,7 +746,7 @@ object YTPlayerUtils {
 
         var mainPlayerResponse: PlayerResponse? = if (skipMainClient) null else {
             Timber.tag(logTag).d("Attempting to get player response using MAIN_CLIENT: ${MAIN_CLIENT.clientName}")
-            YouTube.player(videoId, playlistId, MAIN_CLIENT, signature.value, poToken?.playerRequestPoToken).getOrNull()
+            response(MAIN_CLIENT, signature.value, poToken?.playerRequestPoToken)
         }
         if (VERBOSE_AUDIO_DIAGNOSTICS) audioDebug("MAIN_CLIENT=${MAIN_CLIENT.clientName} skipMainClient=$skipMainClient signatureTimestamp=${signature.isInitialized() && signature.value != null} poTokenPresent=${poToken != null}")
         dumpAudioFormats("MAIN_RESPONSE", mainPlayerResponse)
@@ -769,7 +791,7 @@ object YTPlayerUtils {
             // Age-restricted: use WEB_CREATOR directly (no NewPipe needed from here)
             Timber.tag(logTag).d("Age-restricted detected, using WEB_CREATOR")
             Timber.tag(TAG).i("Age-restricted: using WEB_CREATOR for videoId=$videoId")
-            val creatorResponse = YouTube.player(videoId, playlistId, WEB_CREATOR, null, null).getOrNull()
+            val creatorResponse = response(WEB_CREATOR, null, null)
             if (creatorResponse?.playabilityStatus?.status == "OK") {
                 Timber.tag(logTag).d("WEB_CREATOR works for age-restricted content")
                 mainPlayerResponse = creatorResponse
@@ -828,7 +850,7 @@ object YTPlayerUtils {
                 if ((confirmed || requiresLogin) && requestSession() == earlySession) early
                 else {
                     val timestamp = if (nextClient.useSignatureTimestamp && !wasOriginallyAgeRestricted) signature.value else null
-                    YouTube.player(videoId, playlistId, nextClient, timestamp, clientPoToken).getOrNull()
+                    response(nextClient, timestamp, clientPoToken)
                 }
             }
         }
@@ -874,7 +896,7 @@ object YTPlayerUtils {
                 val inProgress = prefetchedResponses.remove(clientIndex)
                 streamPlayerResponse = if (inProgress != null) inProgress.await() else {
                     val timestamp = if (client.useSignatureTimestamp && !wasOriginallyAgeRestricted) signature.value else null
-                    YouTube.player(videoId, playlistId, client, timestamp, clientPoToken).getOrNull()
+                    response(client, timestamp, clientPoToken)
                 }
                 Log.i("SpotidroidStartup", "ytClient[${clientIndex}] latency=${android.os.SystemClock.elapsedRealtime() - startedClientAt}ms " +
                     "status=${streamPlayerResponse?.playabilityStatus?.status}")

@@ -1,10 +1,56 @@
 package com.music.spotui.di
 
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.*
 import org.junit.Assert.*
 import org.junit.Test
 
 class MusicSearchRecoveryTest {
+    @Test fun expired403WithStalledProbeDoesNotFanOutOrLoseTheRetry() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery(probeMs = 80) { clock }
+        recovery.refused(403, null, reason = "PERMISSION_DENIED")
+        clock += 1000
+        assertEquals(0L, recovery.remainingMs())
+        assertTrue(recovery.recovering)
+        var requests = 0
+        val waiting = (1..8).map {
+            async {
+                recovery.search<String>(pause = { clock += it }) { fresh ->
+                    assertTrue(fresh)
+                    requests++
+                    awaitCancellation()
+                }
+            }
+        }
+        assertTrue(withTimeout(2000) { waiting.awaitAll() }.all { it.isEmpty() })
+        assertEquals(1, requests)
+        assertEquals(1L, recovery.failureCount)
+        assertEquals(1L, recovery.probeFailures)
+        assertEquals("HTTP 403 · PERMISSION_DENIED", recovery.lastRefusal)
+        assertEquals(1000L, recovery.remainingMs())
+        clock += recovery.remainingMs()
+        recovery.search<String> { fresh -> assertTrue(fresh); emptyList() }
+        assertFalse(recovery.recovering)
+        val hits = recovery.search(pause = { clock += it }) { fresh -> assertFalse(fresh); listOf("hit") }
+        assertEquals(listOf("hit"), hits)
+    }
+
+    @Test fun probeCancellationDoesNotCreateACooldownAndNewRefusalTakesPrecedence() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery { clock }
+        recovery.refused(403, "1")
+        clock += 1000
+        val active = launch(start = CoroutineStart.UNDISPATCHED) {
+            recovery.search<String> { awaitCancellation() }
+        }
+        active.cancelAndJoin()
+        assertEquals(0L, recovery.probeFailures)
+        clock += 500
+        recovery.search<String> { recovery.refused(429, "45"); null }
+        assertEquals(45000L, recovery.remainingMs())
+        assertEquals(0L, recovery.probeFailures)
+    }
+
     @Test fun freshConnectionOnlyAfterCooldownThenNormalReuse() = runBlocking {
         var clock = 0L
         val recovery = MusicSearchRecovery { clock }

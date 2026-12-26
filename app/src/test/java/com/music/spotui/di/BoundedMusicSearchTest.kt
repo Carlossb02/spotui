@@ -5,6 +5,63 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BoundedMusicSearchTest {
+    @Test fun stalledTransportCannotHideReadyAudioForTheSameRecording() = runBlocking {
+        var stalls = 0
+        val result = withTimeout(2000) {
+            val prepared = async { "same recording" }
+            musicStage<String?>(50, { stalls++ }) {
+                // Transport wrappers may catch cancellation and return null.
+                runCatching { awaitCancellation() }.getOrNull()
+            } ?: prepared.await()
+        }
+        assertEquals("same recording", result)
+        assertEquals(1, stalls)
+        assertNull(musicStage<String?>(500, { fail() }) { null })
+    }
+
+    @Test fun lateQueueCompletionAvoidsAnotherLookup() = runBlocking {
+        var starts = 0
+        val result = awaitMusicResolution<String>(50, { fail() }, { fail() },
+            retryIfActive = { true }, recover = { "cached" }) {
+            starts++
+            awaitCancellation()
+        }
+        assertEquals("cached", result)
+        assertEquals(1, starts)
+    }
+
+    @Test fun retryDeadlineIsBoundedAndNeverSwallowsStop() = runBlocking {
+        for (stop in listOf(false, true)) {
+            var active = true
+            var starts = 0
+            var timeouts = 0
+            withTimeout(2000) {
+                val result = awaitMusicResolution<String>(60, { fail() }, { timeouts++ },
+                    retryIfActive = { active }, recover = { active = !stop; null }) {
+                    starts++
+                    awaitCancellation()
+                }
+                assertNull(result)
+            }
+            assertEquals(if (stop) 1 else 2, starts)
+            assertEquals(if (stop) 0 else 1, timeouts)
+        }
+    }
+
+    @Test fun repeatedPlaybackAfterStallsRecoversWithoutManualTap() = runBlocking {
+        var retries = 0
+        repeat(12) { index ->
+            var starts = 0
+            val result = awaitMusicResolution<Int>(60, { fail() }, { fail() },
+                retryIfActive = { true }, recover = { retries++; null }) {
+                if (++starts == 1 && index % 4 == 3) awaitCancellation()
+                index
+            }
+            assertEquals(index, result)
+        }
+        assertEquals(3, retries)
+    }
+
     @Test fun stalledSearchReleasesSlotAndRetries() = runBlocking {
         val search = BoundedMusicSearch(1, 50)
         val timeouts = mutableListOf<Int>()
