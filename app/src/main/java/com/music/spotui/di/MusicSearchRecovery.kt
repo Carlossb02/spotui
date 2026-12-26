@@ -17,6 +17,10 @@ internal class MusicSearchRecovery(
         private set
     @Volatile var lastRefusal = ""
         private set
+    private val speculative = AtomicLong()
+    private val speculativeRejections = AtomicLong()
+    val backgroundCount get() = speculative.get()
+    val backgroundRejections get() = speculativeRejections.get()
     private val failures = AtomicLong()
     val failureCount get() = failures.get()
     private val probe = Mutex()
@@ -60,52 +64,54 @@ internal class MusicSearchRecovery(
     val recovering get() = refusals > 0
     private val stalledProbes = AtomicLong()
     val probeFailures get() = stalledProbes.get()
-    private var consecutiveStalls = 0
+    @Volatile private var deferBackgroundUntil = 0L
+    fun deferPreload() = now() < deferBackgroundUntil
+
+    // Only an actual server refusal may extend the global deadline. A lost
+    // response must release the probe and leave unrelated tracks eligible.
+    @Synchronized private fun finishProbe(before: Long, answered: Boolean) {
+        if (before != failureCount) return
+        refusals = 0
+        if (answered) deferBackgroundUntil = 0L
+        else {
+            stalledProbes.incrementAndGet()
+            deferBackgroundUntil = now() + 8_000L
+        }
+    }
 
     // After a refusal allow a single recovery request before resuming parallel search.
     suspend fun <T> search(
         interactive: Boolean = true,
         pause: suspend (Long) -> Unit = { delay(it) },
         awaitPromotion: (suspend (Long) -> Boolean)? = null,
-        request: suspend (freshConnection: Boolean) -> List<T>?,
+        request: suspend () -> List<T>?,
     ): List<T> {
-        if (remainingMs() > 0) return emptyList()
+        if (remainingMs() > 0 || !interactive && deferPreload()) return emptyList()
+        suspend fun send(): List<T>? {
+            if (!interactive) speculative.incrementAndGet()
+            return request()
+        }
         if (recovering) {
             probe.withLock {
-                // A successful probe releases the queue. Do not serialize the
-                // entire backlog or count a valid empty result as a broken link.
                 if (recovering) {
                     if (!admit(interactive, pause, awaitPromotion)) return emptyList()
                     val before = failureCount
-                    val result = musicStage(probeMs, {}) { request(true) }
-                    synchronized(this) {
-                        if (before == failureCount) {
-                            if (result != null) {
-                                refusals = 0
-                                consecutiveStalls = 0
-                            } else {
-                                // One bounded retry per recovery window, not per
-                                // waiting query. Do not count transport loss as HTTP 403.
-                                stalledProbes.incrementAndGet()
-                                consecutiveStalls = (consecutiveStalls + 1).coerceAtMost(5)
-                                val backoff = 1_000L shl (consecutiveStalls - 1)
-                                resumeAt.updateAndGet { maxOf(it, now() + backoff) }
-                                lastResponse = "Sin respuesta al comprobar la conexión con YouTube"
-                            }
-                        }
-                    }
-                    return result.orEmpty()
+                    val result = musicStage(probeMs, {}) { send() }
+                    finishProbe(before, result != null)
+                    if (result != null || before != failureCount || !interactive) return result.orEmpty()
+                    // Retry this exact query once outside the lock using the normal
+                    // transport. Other tracks no longer depend on this result.
                 }
             }
         }
         if (!admit(interactive, pause, awaitPromotion) || recovering) return emptyList()
-        return request(false).orEmpty()
+        return send().orEmpty()
     }
 
-    @Synchronized fun refused(status: Int, retryAfter: String?, html: Boolean = false, reason: String? = null) {
+    @Synchronized fun refused(status: Int, retryAfter: String?, html: Boolean = false, reason: String? = null, background: Boolean = false) {
+        if (background) speculativeRejections.incrementAndGet()
         lastRefusal = "HTTP " + status + (reason?.let { " · " + it } ?: "")
         failures.incrementAndGet()
-        consecutiveStalls = 0
         lastResponse = when {
             html -> "YouTube devolvió HTML en vez de resultados (HTTP " + status + ")"
             status == 403 -> "YouTube denegó el acceso (HTTP 403)"
@@ -131,6 +137,9 @@ internal class MusicSearchRecovery(
             else -> time + fallbackMs
         }.coerceAtLeast(time + 1_000L)
         val deadline = resumeAt.updateAndGet { maxOf(it, until) }
+        // Leave the first search after a rejection to the player. A queue
+        // running on its own can resume even if the user never taps anything.
+        deferBackgroundUntil = deadline.coerceAtMost(Long.MAX_VALUE - 8_000L) + 8_000L
         cautiousUntil = deadline.coerceAtMost(Long.MAX_VALUE - 60_000L) + 60_000L
     }
 
@@ -142,7 +151,10 @@ internal class MusicSearchRecovery(
     ): T? {
         var before = failureCount
         lookup()?.let { return it }
-        while (active()) {
+        // A persistent refusal must not keep one playback request alive forever.
+        // Count extended deadlines too, so another caller cannot renew this loop.
+        var windows = if (keepRetrying) 2 else 1
+        while (active() && windows-- > 0) {
             val remaining = remainingMs()
             // The cooldown may expire while metadata or a second candidate is
             // still resolving. A refusal during this lookup still warrants a retry.

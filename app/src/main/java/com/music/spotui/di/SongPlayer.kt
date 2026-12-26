@@ -1505,7 +1505,7 @@ object SongPlayer {
                     // The head already had the full player retry budget. Let the next
                     // round back off instead of nesting another three attempts.
                     song in prefetchTargets && eligible() && !playbackResolving &&
-                        !isNextMusic(song) && searchRecovery.remainingMs() == 0L && isNetworkAvailable(appContext)
+                        !isNextMusic(song) && !searchRecovery.deferPreload() && isNetworkAvailable(appContext)
                 },
                     turn = turn, earlier = earlier,
                     nextInQueue = { song == prefetchTargets.firstOrNull() && isNetworkAvailable(appContext) },
@@ -2047,7 +2047,9 @@ object SongPlayer {
                     null
                 } finally { if (retry) releaseWakeLock("spotui:retry_resolve") }
                 if (value != null) return@withResolutionPreparation value
-                if (searchRecovery.remainingMs() > 0 && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song))
+                if ((searchRecovery.remainingMs() > 0 ||
+                        (!forPlayback && !preview && searchRecovery.deferPreload())) &&
+                    !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song))
                     return@withResolutionPreparation null
                 attempt++
             }
@@ -2109,6 +2111,11 @@ object SongPlayer {
                     },
                     lookup = ::lookup,
                 )
+            }
+            if (value == null && forPlayback && currentRequest == song &&
+                playWhenResolved && searchRecovery.remainingMs() > 0 &&
+                !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)) {
+                boundState?.updateResolveError(searchRecovery.lastResponse)
             }
             if (value != null && forPlayback && currentRequest == song) {
                 sourceCache[song]?.let { source ->
@@ -3648,14 +3655,15 @@ object SongPlayer {
             rawYtSearch.run(onTimeout = { attempt ->
                 recordAudioIncident("Tiempo de búsqueda agotado · intento " + attempt, failure = true)
             }) {
-                searchRecovery.search(interactive || playing(), awaitPromotion = { ms ->
+                val priority = interactive || playing()
+                searchRecovery.search(priority, awaitPromotion = { ms ->
                     searchBroker.awaitPromotion(key, round != null, ms, playing)
-                }) { freshConnection ->
+                }) {
                     searchCalls.incrementAndGet()
-                    YouTube.search(q, filter, freshConnection)
+                    YouTube.search(q, filter)
                         .onFailure { failure ->
                             if (failure is YouTube.SearchRefused) {
-                                searchRecovery.refused(failure.status, failure.retryAfter, failure.html, failure.reason)
+                                searchRecovery.refused(failure.status, failure.retryAfter, failure.html, failure.reason, background = !priority)
                                 recordAudioIncident(searchRecovery.lastResponse +
                                     " · espera " + searchRecovery.remainingMs() / 1000 + " s", failure = true)
                             } else if (failure !is CancellationException) {
@@ -3706,7 +3714,7 @@ object SongPlayer {
         freshRound: MutableMap<SearchRequest, List<SongItem>>? = null,
     ): List<String> {
         val startingFailures = searchRecovery.failureCount
-        val startedRestricted = searchRecovery.recovering
+        val startedRestricted = searchRecovery.recovering || searchRecovery.deferPreload()
         val memo = if (fresh) freshRound ?: java.util.concurrent.ConcurrentHashMap() else null
         var cacheKey = videoCandidateCacheKey(query,filter)
         val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
@@ -4534,7 +4542,7 @@ object SongPlayer {
                 val resolved = tryIds(listOf(id)) ?: return null
                 return commitChoice(resolved, "Automatic", expectedDurationMs(query))
             }
-            if (searchRecovery.recovering) previousMatch()?.let { return it }
+            if (searchRecovery.recovering || searchRecovery.deferPreload()) previousMatch()?.let { return it }
             val candidates = resolveVideoCandidates(query, forPlayback = forPlayback, metadataLookup = metadata, fresh = fresh,
                 warmAudio = warmAudio, previewSearch = preview, freshRound = freshRound)
             tryIds(candidates.take(3))?.let { return selectPlayable(it) }
@@ -5420,6 +5428,9 @@ object SongPlayer {
                 " · espaciadas: " + searchRecovery.pacedCount)
             if (searchRecovery.lastResponse.isNotEmpty()) appendLine("Última incidencia: " +
                 searchRecovery.lastResponse + " · espera restante: " + searchRecovery.remainingMs() + " ms")
+            appendLine("Búsquedas de fondo · peticiones: " + searchRecovery.backgroundCount +
+                " · rechazos: " + searchRecovery.backgroundRejections +
+                " · en espera: " + (if (searchRecovery.deferPreload()) "sí" else "no"))
             appendLine("Recuperación de búsqueda: " + (if (searchRecovery.recovering) "pendiente" else "normal") +
                 " · comprobaciones sin respuesta: " + searchRecovery.probeFailures)
             if (searchRecovery.lastRefusal.isNotEmpty()) appendLine("Último rechazo de búsqueda · " + searchRecovery.lastRefusal)
