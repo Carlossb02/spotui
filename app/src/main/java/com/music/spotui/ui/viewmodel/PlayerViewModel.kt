@@ -40,6 +40,10 @@ class PlayerViewModel @Inject constructor(private val currentSongState: CurrentS
     val resolveError: State<String?> get() = currentSongState.resolveError
     val resolveDetailNote: State<String?> get() = currentSongState.resolveDetailNote
 
+    // The local queue cursor is restored before the decoder is attached.
+    val displayedSongUrl: String get() =
+        currentSongState.queue.value.getOrNull(currentSongState.songIndex.value)
+            ?.takeIf { it.id == currentSongState.songId.value }?.url ?: currentSongState.songUrl.value
     val currentSongId : State<Int> get() = currentSongState.songId
 
     val queue : State<List<SongsModel>> get() = currentSongState.queue

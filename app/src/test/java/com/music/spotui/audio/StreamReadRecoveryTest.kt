@@ -58,13 +58,48 @@ class StreamReadRecoveryTest {
         assertFalse(read.retry(SocketTimeoutException(), true))
     }
 
-    @Test fun onlyTransientMidTrackFailuresUseTheSameUrlOnce() {
+    @Test fun progressIsScopedToTheSelectedTrackAndKeepsExplicitResumePoints() {
+        fun position(selected: String, loading: Boolean, pending: Long? = null) =
+            PlaybackLoadingPolicy.displayPosition(selected, "next", "previous", loading, 157000L, pending)
+        assertEquals(0L, position("next", true))
+        assertEquals(0L, position("next", false))
+        assertEquals(0L, position("previous", false))
+        assertEquals(55000L, position("next", true, 55000L))
+        assertEquals(11000L, PlaybackLoadingPolicy.displayPosition("next", "next", "next", false, 11000L, null))
+    }
+
+    @Test fun staleEndsCannotSkipTheSelectedSongEvenAfterResolutionHasFailed() {
+        fun end(observed: Long = 2L, loaded: String = "B", visible: String = "B",
+                wants: Boolean = true, resolving: Boolean = false, ended: Boolean = true) =
+            PlaybackLoadingPolicy.ownsEnd(observed, 2L, loaded, "B", visible, wants, resolving, ended)
+        assertFalse(end(loaded = "A", resolving = true))
+        assertFalse(end(loaded = "A", wants = false))
+        assertFalse(end(loaded = "A"))
+        assertFalse(end(observed = 1L))
+        assertFalse(end(visible = "C"))
+        assertFalse(end(wants = false))
+        assertFalse(end(ended = false))
+        assertTrue(end())
+    }
+
+    @Test fun prematureEndCanReopenMusicButANaturalEndAdvances() {
+        assertTrue(PlaybackLoadingPolicy.prematureMusicEnd(0, -1))
+        assertTrue(PlaybackLoadingPolicy.prematureMusicEnd(0, 180000))
+        assertTrue(PlaybackLoadingPolicy.prematureMusicEnd(75000, 180000))
+        assertFalse(PlaybackLoadingPolicy.prematureMusicEnd(179900, 180000))
+        assertFalse(PlaybackLoadingPolicy.prematureMusicEnd(180000, 180000))
+        assertFalse(PlaybackLoadingPolicy.prematureMusicEnd(15000, -1))
+    }
+
+    @Test fun transientStartupAndMidTrackFailuresUseTheSameUrlOnce() {
         fun retry(code: Int, http: Int? = null, attempt: Int = 0, pos: Long = 1200, remote: Boolean = true) =
             PlaybackLoadingPolicy.retrySameSource(attempt, pos, remote, http, code)
         assertTrue(retry(2002))
         assertTrue(retry(2004, 503))
         assertFalse(retry(2002, attempt = 1))
-        assertFalse(retry(2001, pos = 0))
+        assertTrue(retry(2001, pos = 0))
+        assertFalse(retry(2001, pos = 0, attempt = 1))
+        assertFalse(retry(2001, 403, pos = 0))
         assertFalse(retry(2002, remote = false))
         assertFalse(retry(3001))
         for (status in listOf(403,404,410,416)) assertFalse(retry(2000, status))

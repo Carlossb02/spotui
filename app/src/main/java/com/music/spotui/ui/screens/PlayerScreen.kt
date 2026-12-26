@@ -469,19 +469,13 @@ fun PlayerScreen(
     }
 
 
-    var songProgress by remember {
-        mutableStateOf(
-            maxOf(
-                0f,
-                SongPlayer.getCurrentPosition().toFloat()
-            )
-        )
-    }
+    val displayedUrl = playerViewModel.displayedSongUrl
+    var timeline by remember(songId, displayedUrl) { mutableStateOf(SongPlayer.displayTimeline(displayedUrl)) }
     // State is updated by the playback ticker below. Do not write to
     // mutableStateOf during composition: that forces another recomposition and
     // can make the tablet panel visibly stutter.
-    var songDurationText by remember(songId) { mutableStateOf("0:00") }
-    var songProgressText by remember(songId) { mutableStateOf("0:00") }
+    var songDurationText by remember(songId, displayedUrl) { mutableStateOf("0:00") }
+    var songProgressText by remember(songId, displayedUrl) { mutableStateOf("0:00") }
 
     //playerViewModel.updateSongState(songCoverUri, songTitle, songSinger, songPlayingState)
 
@@ -591,17 +585,17 @@ fun PlayerScreen(
     val showPreload = com.music.spotui.data.preferences.showPreloadProgress()
     val playingQuery = queueSongs.getOrNull(currentIndex)?.url.orEmpty()
     var bufferedUntil by remember(playingQuery, showPreload) { mutableStateOf<Long?>(null) }
-    LaunchedEffect(songId, songPlayingState, playingQuery, showPreload) {
+    LaunchedEffect(songId, displayedUrl, songPlayingState, playingQuery, showPreload) {
         while (true) {
             // Keep playing state continuously reconciled with physical audio engine state
             playerViewModel.syncWithPlayer()
 
-            val dur = SongPlayer.getDuration()
+            timeline = SongPlayer.displayTimeline(displayedUrl)
+            val dur = timeline.duration
             if (showPreload) bufferedUntil = SongPlayer.bufferedUntil(playingQuery)
             songDurationText = if (dur < 0) "0:00" else playerViewModel.formatDuration(dur)
 
-            val pos = SongPlayer.getCurrentPosition()
-            songProgress = pos.toFloat()
+            val pos = timeline.position
             songProgressText = if (pos < 0) "0:00" else playerViewModel.formatDuration(pos)
 
             if (songPlayingState) {
@@ -898,13 +892,10 @@ fun PlayerScreen(
                                 },
                             )
 
-                            var isDragging by remember { mutableStateOf(false) }
-                            var dragValue by remember { mutableStateOf(0f) }
-                            val liveFraction = SongPlayer.getDuration().toFloat().let { dur ->
-                                if (dur > 0f) (SongPlayer.getCurrentPosition()
-                                    .toFloat() / dur).coerceIn(0f, 1f) else 0f
-                            }
-                            val bufferedDuration = if (bufferedUntil != null) SongPlayer.getDuration() else 0L
+                            var isDragging by remember(songId, displayedUrl) { mutableStateOf(false) }
+                            var dragValue by remember(songId, displayedUrl) { mutableStateOf(0f) }
+                            val liveFraction = timeline.fraction
+                            val bufferedDuration = if (bufferedUntil != null) timeline.duration else 0L
                             CustomSlider(
                                 bufferedFraction = if (bufferedDuration > 0) (bufferedUntil ?: 0L).toFloat() / bufferedDuration else 0f,
                                 value = if (isDragging) dragValue else liveFraction,
@@ -914,7 +905,7 @@ fun PlayerScreen(
                                 },
                                 onValueChangeCancelled = {isDragging=false},
                                 onValueChangeFinished = {
-                                    val dur = SongPlayer.getDuration()
+                                    val dur = timeline.duration
                                     if (dur > 0) SongPlayer.seekTo((dragValue * dur).toLong())
                                     isDragging = false
 
@@ -936,7 +927,7 @@ fun PlayerScreen(
                             ) {
                                 Text(
                                     text = if (isDragging) {
-                                        val dur = SongPlayer.getDuration()
+                                        val dur = timeline.duration
                                         if (dur > 0) playerViewModel.formatDuration((dragValue * dur).toLong()) else "0:00"
                                     } else songProgressText,
                                     color = Color.Gray,
