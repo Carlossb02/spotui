@@ -16,6 +16,10 @@ internal data class SearchRequest(
     val text: String, val filter: String, val session: Long, val epoch: Long,
 )
 
+// A duplicate ID can carry different edition, title or duration metadata.
+internal fun <T : Any> sameSearchHits(first: List<T>, next: List<T>): Boolean =
+    first.size == next.size && first.indices.all { first[it] === next[it] }
+
 internal typealias SearchRound<T> = MutableMap<SearchRequest, List<T>>
 
 /**

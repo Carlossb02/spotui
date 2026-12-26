@@ -1773,6 +1773,14 @@ object SongPlayer {
         val upstream = androidx.media3.datasource.DefaultDataSource.Factory(context, transport)
         return androidx.media3.datasource.cache.CacheDataSource.Factory()
             .setCache(store)
+            .apply {
+                // Commit progressive queue prefixes while the same HTTP read continues.
+                // A skip need not race a multi-megabyte open cache span.
+                if (musicPreload) setCacheWriteDataSinkFactory(
+                    androidx.media3.datasource.cache.CacheDataSink.Factory()
+                        .setCache(store).setFragmentSize(512L * 1024)
+                )
+            }
             .setUpstreamDataSourceFactory(upstream)
             .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
             .setCacheKeyFactory(com.music.spotui.audio.LosslessCacheKeyFactory)
@@ -2432,13 +2440,16 @@ object SongPlayer {
                 qualityCache.remove(song)
                 qualityTierCache.remove(song)
             }
+            suspend fun canOpenCached(url: String): Boolean {
+                if (forPlayback || preview || isNextMusic(song) || !networkAvailable) return true
+                val key = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(flacSpotifyId, url)
+                return runCatching {
+                    mediaCache(appContext).getCachedBytes(key, 0, 100_000L) > 0
+                }.getOrDefault(false) || streamStillValid(song, url)
+            }
             streamCache[song]?.let { url ->
-                val cacheKey = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(flacSpotifyId, url)
-                val hasDiskCache = runCatching {
-                    mediaCache(appContext).getCachedBytes(cacheKey, 0, 100_000L) > 0
-                }.getOrDefault(false)
                 if (qualityTierCache[song] == expectedTier || (qualityTierCache[song] == null && song !in editedMatchQueries)) {
-                    if (forPlayback || preview || isNextMusic(song) || !networkAvailable || hasDiskCache || streamStillValid(song, url)) {
+                    if (canOpenCached(url)) {
                         if (forPlayback) {
                             currentSource = sourceCache[song] ?: "YouTube"
                             currentQuality = qualityCache[song] ?: ""
@@ -2470,11 +2481,7 @@ object SongPlayer {
                 com.music.spotui.data.preferences.getCachedStream(appContext, song,
                     expectedTier = if (networkAvailable || song in editedMatchQueries) expectedTier else null)
             }?.let { (url, source, cachedQuality) ->
-                val cacheKey = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(flacSpotifyId, url)
-                val hasDiskCache = runCatching {
-                    mediaCache(appContext).getCachedBytes(cacheKey, 0, 100_000L) > 0
-                }.getOrDefault(false)
-                if (forPlayback || preview || isNextMusic(song) || !networkAvailable || hasDiskCache || streamStillValid(song, url)) {
+                if (canOpenCached(url)) {
                     streamCache[song] = url
                     sourceCache[song] = source
                     qualityCache[song] = cachedQuality
@@ -4292,7 +4299,9 @@ object SongPlayer {
             val remainingQueries = if (combined) plan.queries else plan.videoQueries
             remainingQueries.forEach { primarySearches.getValue(it).start() }
             hits = remainingQueries.flatMap { primarySearches.getValue(it).await() }.distinctBy { it.id }
-            val primary = if (hits.isNotEmpty()) evaluate(hits, filter) else Evaluation(emptyList(), null)
+            // An identical ordered list of the very same objects has already been scored.
+            val primary = if (sameSearchHits(initialHits, hits)) first
+                else if (hits.isNotEmpty()) evaluate(hits, filter) else Evaluation(emptyList(), null)
             if (primary.ids.isNotEmpty() && !(combined && videoFallbackEnabled && needsVideo(primary))) {
                 return cacheAndReturn(primary.ids)
             }
@@ -4311,8 +4320,9 @@ object SongPlayer {
                     } catch (_: Exception) {
                         emptyList()
                     }
+                    val previousSize = orderedHits.size
                     response.forEach { orderedHits.putIfAbsent(it.id, it) }
-                    if (warmAudio != null && !warmedVideo && orderedHits.isNotEmpty()) {
+                    if (warmAudio != null && !warmedVideo && orderedHits.size > previousSize) {
                         val prefix = evaluate(orderedHits.values.toList(), YouTube.SearchFilter.FILTER_VIDEO, record = false)
                         val possible = closerVideo(primary, prefix).firstOrNull()?.item?.id
                             ?: prefix.ids.firstOrNull()?.takeIf {

@@ -51,10 +51,16 @@ class ResilientPlaybackDataSource(
                 return read
             } catch (error: IOException) {
                 val original = baseDataSpec ?: throw error
-                if (!recovery.retry(error, networkAudio)) throw error
-                runCatching { upstream.close() }
-                if (Thread.currentThread().isInterrupted) throw error
-                upstream.open(original.subrange(recovery.received))
+                fun reopen(position: Long) {
+                    runCatching { upstream.close() }
+                    if (Thread.currentThread().isInterrupted) throw error
+                    upstream.open(original.subrange(position))
+                }
+                if (networkAudio) recovery.resumeAfter(error, ::reopen)
+                else {
+                    if (!recovery.retry(error, false)) throw error
+                    reopen(recovery.received)
+                }
             }
         }
     }

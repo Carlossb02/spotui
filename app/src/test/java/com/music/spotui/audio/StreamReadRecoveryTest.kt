@@ -8,6 +8,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StreamReadRecoveryTest {
+    @Test fun failedReopenKeepsOffsetAndConsumesTheSameBudget() {
+        val read = StreamReadRecovery(4096)
+        read.consumed(1234)
+        val offsets = mutableListOf<Long>()
+        read.resumeAfter(SocketException()) {
+            offsets.add(it)
+            if (offsets.size == 1) throw SocketTimeoutException()
+        }
+        read.consumed(100)
+        read.resumeAfter(EOFException()) { offsets.add(it) }
+        assertEquals(listOf(1234L, 1234L, 1334L), offsets)
+        assertFalse(read.retry(SocketException(), true))
+    }
+
+    @Test fun deniedReopenStopsImmediatelyAndPreservesTheHttpFailure() {
+        val failure = IOException("403")
+        var count = 0
+        val error = runCatching {
+            StreamReadRecovery(4096).resumeAfter(SocketException()) {
+                count++
+                throw failure
+            }
+        }.exceptionOrNull()
+        assertSame(failure, error)
+        assertEquals(1, count)
+    }
+
     @Test fun reconnectsOnlyAtTheFirstUnreadByte() {
         val read = StreamReadRecovery(1000)
         read.consumed(300)

@@ -14,6 +14,21 @@ internal class StreamReadRecovery(private val expected: Long) {
     fun consumed(count: Int) { if (count > 0) received += count }
     val truncated get() = expected >= 0 && received < expected
 
+    // A reconnect can itself fail (e.g. a second reset during a network handover).
+    // Share the original budget and offset across read and reopen failures.
+    fun resumeAfter(error: java.io.IOException, reopen: (Long) -> Unit) {
+        var failure = error
+        while (retry(failure, networkAudio = true)) {
+            try {
+                reopen(received)
+                return
+            } catch (next: java.io.IOException) {
+                failure = next
+            }
+        }
+        throw failure
+    }
+
     fun retry(error: Throwable, networkAudio: Boolean): Boolean {
         if (Thread.currentThread().isInterrupted || retries >= 3 || expected >= 0 && !truncated) return false
         val transient = generateSequence(error) { it.cause }.any {

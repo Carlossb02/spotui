@@ -6,6 +6,18 @@ import org.junit.Test
 import java.util.concurrent.ConcurrentHashMap
 
 class MusicSearchBrokerTest {
+    @Test fun onlyIdenticalObjectsInTheSameOrderCanReuseAnEvaluation() {
+        data class Hit(val id: String, val explicit: Boolean)
+        val a = Hit("a", true)
+        val b = Hit("b", false)
+        val first = listOf(a, b)
+        assertTrue(sameSearchHits(first, listOf(a, b)))
+        assertFalse(sameSearchHits(first, listOf(b, a)))
+        assertFalse(sameSearchHits(first, listOf(a)))
+        assertFalse(sameSearchHits(first, listOf(a, b.copy())))
+        assertFalse(sameSearchHits(first, listOf(a, b.copy(explicit = true))))
+    }
+
     private val request = SearchRequest("Title Artist", "song", 1, 0)
 
     @Test fun queueAndPlaybackSharePositiveSearchHitsOnlyUntilTheNextPlay() = runBlocking {
