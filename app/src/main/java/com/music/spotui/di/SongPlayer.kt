@@ -1030,6 +1030,10 @@ object SongPlayer {
         videoMetadataWarmupJob?.cancel()
         videoMetadataWarmupId = null
         val requestGeneration = playbackGeneration.incrementAndGet()
+        // The outgoing player may remain ENDED until a new source is ready.
+        // Its watcher must never advance the incoming queue entry after a miss.
+        positionWatchJob?.cancel()
+        if (!isRecovery) retriedEarlyEnd = false
         // A newly selected item must not inherit a prepared A/V source from the
         // previous session (including when the same episode is explicitly restarted).
         podcastOriginalAudioItem = null
@@ -5059,7 +5063,7 @@ object SongPlayer {
         // CurrentSongState can survive with the track still shown in the UI.
         // A Media3 player with no item (or STOPPED/ENDED) cannot play by just
         // calling play(): rebuild the source for the track the user sees.
-        if (active == null || active.mediaItemCount == 0 ||
+        if (active == null || active.mediaItemCount == 0 || loadedQuery != currentRequest ||
             active.playbackState == ExoPlayer.STATE_IDLE ||
             active.playbackState == ExoPlayer.STATE_ENDED) {
             val state = boundState
@@ -5262,7 +5266,12 @@ object SongPlayer {
                 // A recommendation returned after the track ended: resume on the
                 // next item, without restarting the ended episode/track.
                 if (player?.playbackState == ExoPlayer.STATE_ENDED && currentRequest == seed.url) {
-                    mainHandler.postDelayed({ next(context.applicationContext) }, 100L)
+                    val generation = playbackGeneration.get()
+                    mainHandler.postDelayed({
+                        if (confirmedEnd(generation) && live.repeat.value == RepeatMode.OFF &&
+                            live.queue.value.getOrNull(live.currentQueueIndex())?.url == seed.url)
+                            next(context.applicationContext)
+                    }, 100L)
                 }
             }
         }
@@ -5481,8 +5490,41 @@ object SongPlayer {
 
     internal fun wantsCurrentAudio(): Boolean = playWhenResolved && !pausedForTransientFocusLoss
 
+    private var retriedEarlyEnd = false
+
+    /** Main thread only. Called by the media session and the fallback watcher. */
+    internal fun confirmedEnd(generation: Long = playbackGeneration.get()): Boolean {
+        val active = player ?: return false
+        val song = currentRequest
+        if (!com.music.spotui.audio.PlaybackLoadingPolicy.ownsEnd(
+                generation, playbackGeneration.get(), loadedQuery, song, boundState?.songUrl?.value.orEmpty(),
+                wantsCurrentAudio(), playbackResolving, active.playbackState == ExoPlayer.STATE_ENDED
+            ) || webPlaybackActive() || com.music.spotui.sync.CloudPlayback.remotePlaying() != null) return false
+        val item = active.currentMediaItem ?: return false
+        if (com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) ||
+            item.localConfiguration?.uri?.host?.endsWith(".googlevideo.com") != true) return true
+        val position = positionForStreamRecovery(song)
+        if (!com.music.spotui.audio.PlaybackLoadingPolicy.prematureMusicEnd(position, active.duration)) {
+            retriedEarlyEnd = false
+            return true
+        }
+        recordAudioIncident("Fin prematuro · posición " + position + " ms · duración " + active.duration, failure = true)
+        if (retriedEarlyEnd) {
+            setRestorePoint(song, position)
+            finishFailedPlayback(song, "El audio se ha interrumpido. Pulsa reproducir para continuar.")
+        } else {
+            retriedEarlyEnd = true
+            // Reopen the exact item, including its cache key. No new selection.
+            active.setMediaItem(item, position)
+            active.prepare()
+            active.play()
+        }
+        return false
+    }
+
     internal fun finishFailedPlayback(song: String, message: String?) {
         if (currentRequest != song) return
+        positionWatchJob?.cancel()
         playbackResolving = false
         playWhenResolved = false
         player?.playWhenReady = false
@@ -5675,7 +5717,7 @@ object SongPlayer {
 
     private data class WatchPosition(
         val isPlaying: Boolean, val playWhenReady: Boolean, val duration: Long,
-        val position: Long, val playbackState: Int,
+        val position: Long, val playbackState: Int, val generation: Long,
     )
 
     private var posSaveTick = 0
@@ -5740,7 +5782,7 @@ object SongPlayer {
                             com.music.spotui.audio.PlaybackLoadingPolicy.lowReserve(
                                 it.currentPosition, it.bufferedPosition, it.duration
                             )) queueWriters.forEach { it() }
-                        WatchPosition(it.isPlaying, it.playWhenReady, it.duration, it.currentPosition, it.playbackState)
+                        WatchPosition(it.isPlaying, it.playWhenReady, it.duration, it.currentPosition, it.playbackState, playbackGeneration.get())
                     }
                 }
                 if (playerSnapshot != null) {
@@ -5801,6 +5843,8 @@ object SongPlayer {
                 if (playbackResolving) continue
                 val state = boundState ?: continue
                 val watch = playerSnapshot ?: continue
+                if (watch.generation != playbackGeneration.get() || !handlesCurrentPlayerOutcome(state.songUrl.value) ||
+                    !wantsCurrentAudio() || webPlaybackActive()) continue
                 val playing = watch.isPlaying || watch.playWhenReady
                 val ended = watch.playbackState == ExoPlayer.STATE_ENDED
                 val exoDur = watch.duration
@@ -5881,11 +5925,14 @@ object SongPlayer {
                 }
 
                 // 2. Crossfade Trigger
-                if (crossfadeMs > 0 && state.repeat.value != RepeatMode.ONE) {
+                if (!ended && crossfadeMs > 0 && state.repeat.value != RepeatMode.ONE) {
                     if (lastCrossfadedSongId != curSongId && cur >= 0 && cur < q.size - 1) {
                         if (pos >= dur - crossfadeMs && pos >= dur / 2 && pos >= 5_000L && dur >= crossfadeMs + 3_000L) {
                             lastCrossfadedSongId = curSongId
-                            withContext(Dispatchers.Main) { triggerCrossfade(ctx, crossfadeMs) }
+                            withContext(Dispatchers.Main) {
+                                if (watch.generation == playbackGeneration.get() &&
+                                    handlesCurrentPlayerOutcome(currentSongUrl)) triggerCrossfade(ctx, crossfadeMs)
+                            }
                             continue
                         }
                     }
@@ -5894,29 +5941,18 @@ object SongPlayer {
                 // 3. Watchdog is a last resort: do NOT jump ahead 400ms early.
                 // MediaSession Player.Listener handles STATE_ENDED; only help if an
                 // ended state is still observed after the normal callback window.
-                if (ended && !isCrossfading) {
-                    if (now - lastAutoAdvanceMs >= 3000L) {
+                if (ended && !isCrossfading && now - lastAutoAdvanceMs >= 3000L) {
+                    withContext(Dispatchers.Main) {
+                        if (isCrossfading || !confirmedEnd(watch.generation)) return@withContext
                         lastAutoAdvanceMs = now
                         when (state.repeat.value) {
                             RepeatMode.ONE -> {
-                                withContext(Dispatchers.Main) {
-                                    repeatListeningSession()
-                                    player?.seekTo(0)
-                                    player?.play()
-                                }
+                                repeatListeningSession()
+                                player?.seekTo(0)
+                                player?.play()
                             }
-                            RepeatMode.ALL -> {
-                                withContext(Dispatchers.Main) {
-                                    next(ctx)
-                                }
-                            }
-                            RepeatMode.OFF -> {
-                                if (cur < q.size - 1) {
-                                    withContext(Dispatchers.Main) {
-                                        next(ctx)
-                                    }
-                                }
-                            }
+                            RepeatMode.ALL -> next(ctx)
+                            RepeatMode.OFF -> if (state.currentQueueIndex() in 0 until state.queue.value.lastIndex) next(ctx)
                         }
                     }
                 }
@@ -6120,8 +6156,9 @@ object SongPlayer {
         if (currentIndex < 0 || queue.getOrNull(currentIndex + 1)?.url != expectedNextUrl) return
         val active = player ?: return
         val remaining = if (active.duration > 0L) active.duration - active.currentPosition else Long.MAX_VALUE
-        if (active.playbackState == ExoPlayer.STATE_ENDED ||
-            active.playbackState == ExoPlayer.STATE_IDLE || remaining <= 500L) {
+        if (!wantsCurrentAudio() || !handlesCurrentPlayerOutcome(state.songUrl.value)) return
+        if (active.playbackState == ExoPlayer.STATE_ENDED && confirmedEnd() ||
+            active.playbackState == ExoPlayer.STATE_READY && remaining <= 500L) {
             lastAdvanceTimestamp = 0L
             next(ctx)
         }
@@ -6263,6 +6300,7 @@ object SongPlayer {
                 old?.release()
             }
             playbackResolving = false
+            retriedEarlyEnd = false
             currentRequest = nextSong.url
             queueSearchRounds.remove(nextSong.url)
             temporaryAudio.playing(nextSong.url)

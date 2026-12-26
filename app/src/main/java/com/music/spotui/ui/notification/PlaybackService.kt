@@ -306,7 +306,7 @@ class PlaybackService : MediaLibraryService() {
                 if (!SongPlayer.wantsCurrentAudio()) return
                 // Ignore a stale END from the outgoing track while a replacement
                 // stream is being resolved; SongPlayer owns its failure fallback.
-                if (!SongPlayer.handlesCurrentPlayerOutcome()) return
+                if (!SongPlayer.confirmedEnd()) return
                 if (SongPlayer.isCrossfadeActive()) {
                     // If the next player is already ready, hand off now instead
                     // of suppressing ENDED and waiting for a delayed fade timer.
