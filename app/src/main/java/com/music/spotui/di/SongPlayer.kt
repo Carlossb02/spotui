@@ -1458,7 +1458,7 @@ object SongPlayer {
                         reason = "sin conexión"
                         return@prepare null
                     }
-                    reason = "búsqueda"
+                    reason = "esperando al reproductor"
                     if (listed) preloadStates.update { states ->
                         val status = states[song]
                         if (status == null) states else states + (song to status.copy(state = "Resolviendo enlace"))
@@ -1477,11 +1477,12 @@ object SongPlayer {
                     // as the first audio bytes. Do not even start it until the
                     // foreground track is genuinely READY (not merely queued).
                     if (!awaitCurrentPlaybackReady(headroomMs = 8_000, lookup = song.takeIf { isNextMusic(it) })) return@prepare null
+                    reason = "resolución del enlace"
                     val wakeTag = "spotui:prefetch:" + System.identityHashCode(turn)
                     acquireWakeLock(appContext, wakeTag, 30_000L)
                     try {
                         // Don't repeatedly cancel a slow first lookup at exactly the same point.
-                        withTimeoutOrNull(if (round == 0 && !isNextMusic(song)) 12_000L else 30_000L) {
+                        val resolved = withTimeoutOrNull(if (round == 0 && !isNextMusic(song)) 12_000L else 30_000L) {
                             try {
                                 resolveStreamUrl(song, appContext, forPlayback = false)?.also {
                                     selectedInput = queueInput(song, appContext)
@@ -1494,10 +1495,17 @@ object SongPlayer {
                             }
                             catch (failure: Exception) { Log.d(TAG, "Preload resolution failed", failure); null }
                         }
+                        if (resolved == null && searchRecovery.remainingMs() > 0) reason = searchRecovery.lastResponse
+                        resolved
                     } finally {
                         releaseWakeLock(wakeTag)
                     }
-                }, retryResolution = { song in prefetchTargets && eligible() && !playbackResolving && isNetworkAvailable(appContext) },
+                }, retryResolution = {
+                    // The head already had the full player retry budget. Let the next
+                    // round back off instead of nesting another three attempts.
+                    song in prefetchTargets && eligible() && !playbackResolving &&
+                        !isNextMusic(song) && searchRecovery.remainingMs() == 0L && isNetworkAvailable(appContext)
+                },
                     turn = turn, earlier = earlier,
                     nextInQueue = { song == prefetchTargets.firstOrNull() && isNetworkAvailable(appContext) },
                     keepPending = {
@@ -1522,8 +1530,9 @@ object SongPlayer {
                 }, cache = { url ->
                     if (!eligible()) PreloadWrite.DONE
                     else {
-                        val outcome = cacheQueuedTrack(url, appContext, song, emptyReads, selectedInput)
-                        reason = if (outcome == PreloadWrite.RENEW) "renovar enlace" else "descarga"
+                        reason = "descarga parcial"
+                        val outcome = cacheQueuedTrack(url, appContext, song, emptyReads, selectedInput) { reason = it }
+                        if (outcome == PreloadWrite.RENEW) reason = "renovar enlace · " + reason
                         // A visible row can join the queue while its speculative lookup is running.
                         if (song in prefetchTargets) outcome else PreloadWrite.DONE
                     }
@@ -1818,7 +1827,7 @@ object SongPlayer {
     private fun uriIsYoutubeAudio(url: String) =
         android.net.Uri.parse(url).host?.endsWith(".googlevideo.com") == true
 
-    private suspend fun cacheQueuedTrack(url: String, appContext: Context, song: String, emptyReads: EmptyPreloadReads, selectedInput: PreparedMatchInput?): PreloadWrite {
+    private suspend fun cacheQueuedTrack(url: String, appContext: Context, song: String, emptyReads: EmptyPreloadReads, selectedInput: PreparedMatchInput?, report: (String) -> Unit): PreloadWrite {
         if (!url.startsWith("http")) {
             val bytes=runCatching {java.io.File(android.net.Uri.parse(url).path.orEmpty()).length()}.getOrDefault(0)
             preloadStates.update { it + (song to PreloadStatus(bytes, bytes, "Downloaded", bytes)) }
@@ -1862,7 +1871,10 @@ object SongPlayer {
                 }
             } }
             val cancel: () -> Unit = { reader?.cancel(); writer?.cancel() }
-            if (!writingKeys.add(stableKey)) return PreloadWrite.RETRY
+            if (!writingKeys.add(stableKey)) {
+                report("otra escritura activa")
+                return PreloadWrite.RETRY
+            }
             temporaryAudio.register(song, stableKey)
             pruneTemporaryAudio()
             queueWriters.add(cancel)
@@ -1925,6 +1937,12 @@ object SongPlayer {
             val http = generateSequence<Throwable>(failure) { it.cause }
                 .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
                 .firstOrNull()?.responseCode
+            report(when {
+                http != null -> "descarga HTTP " + http
+                failure is java.net.SocketTimeoutException -> "tiempo de descarga agotado"
+                failure is java.io.InterruptedIOException -> "descarga interrumpida"
+                else -> "descarga · " + failure.javaClass.simpleName
+            })
             val stalled = http == null && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) &&
                 emptyReads.shouldRenew(url, old.bytes, failure, isNetworkAvailable(appContext))
             if ((stalled || http in listOf(401, 403, 404, 410)) && song in prefetchTargets &&
@@ -3612,7 +3630,7 @@ object SongPlayer {
             rawYtSearch.run(onTimeout = { attempt ->
                 recordAudioIncident("Tiempo de búsqueda agotado · intento " + attempt, failure = true)
             }) {
-                searchRecovery.search { freshConnection ->
+                searchRecovery.search(interactive) { freshConnection ->
                     searchCalls.incrementAndGet()
                     YouTube.search(q, filter, freshConnection)
                         .onFailure { failure ->
@@ -3766,7 +3784,9 @@ object SongPlayer {
                 catch (failure: Exception) { Log.w(TAG, "Metadata preparation failed", failure); null }
             }
             searches[searchText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(searchText, filter) }
-            searches.getValue(searchText).start()
+            // Background work can wait for edition metadata, avoiding a discarded
+            // request when the final query gains an explicit label.
+            if (forPlayback || previewSearch) searches.getValue(searchText).start()
             if (combined) videoSearches[searchText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(searchText, YouTube.SearchFilter.FILTER_VIDEO) }
             // Prepare alternatives from known metadata without starting redundant requests.
             val knownPlan = buildPlan(null)
@@ -5375,7 +5395,8 @@ object SongPlayer {
             appendLine("$currentSource · $currentQuality")
             appendLine("Buffered: ${snapshot.second/1000}s · active preloads: ${prefetchInFlight.size}")
             appendLine("Búsquedas de música · peticiones: " + searchCalls.get() +
-                " · reutilizadas: " + searchBroker.reused.get() + " · rechazos: " + searchRecovery.failureCount)
+                " · reutilizadas: " + searchBroker.reused.get() + " · rechazos: " + searchRecovery.failureCount +
+                " · espaciadas: " + searchRecovery.pacedCount)
             if (searchRecovery.lastResponse.isNotEmpty()) appendLine("Última incidencia: " +
                 searchRecovery.lastResponse + " · espera restante: " + searchRecovery.remainingMs() + " ms")
             if (lastAudioError.isNotEmpty()) appendLine(lastAudioError)
@@ -5823,7 +5844,8 @@ object SongPlayer {
         acquireWakeLock(ctx, "spotui:crossfade", 60_000L)
         val preparation = scope.launch {
             try {
-                val nextUrl = resolveStreamUrl(nextSong.url, ctx, forPlayback = false) ?: run {
+                val readyAudio = cachedQueueAudio(nextSong.url, ctx)
+                val nextUrl = readyAudio?.url ?: resolveStreamUrl(nextSong.url, ctx, forPlayback = false) ?: run {
                     withContext(Dispatchers.Main) {
                         cancelCrossfade(cancelPreparation = false)
                         advanceAfterCrossfadeFailure(ctx, nextSong.url)
@@ -5876,7 +5898,7 @@ object SongPlayer {
                     com.music.spotui.util.ArtworkHelper.attachArtwork(
                         metadataBuilder, ctx, nextSong.coverUri, "song/${nextSong.id}", nextUrl
                     )
-                    val stableKey = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(
+                    val stableKey = readyAudio?.key ?: com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(
                         nextSong.spotifyTrackId.ifBlank { null }, nextUrl
                     )
                     if (nextUrl.startsWith("http")) temporaryAudio.register(nextSong.url, stableKey)
