@@ -5,6 +5,23 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+/** Delay only uncached network starts during a sequence of rapid skips. */
+internal class MusicSkipWindow(private val now: () -> Long = { System.nanoTime() / 1_000_000L }) {
+    private var last: String? = null
+    private var selectedAt = 0L
+    private var rapid = false
+
+    @Synchronized fun select(song: String) {
+        val time = now()
+        rapid = last != null && last != song && time - selectedAt in 0L..1200L
+        selectedAt = time
+        last = song
+    }
+
+    @Synchronized fun remaining(song: String): Long =
+        if (rapid && last == song) (220L - (now() - selectedAt)).coerceIn(0L, 220L) else 0L
+}
+
 /** Shared by playback, stories and prefetch. Never sleep while holding a network permit. */
 internal class MusicSearchRecovery(
     private val probeMs: Long = 3_500L,
@@ -25,6 +42,7 @@ internal class MusicSearchRecovery(
     val failureCount get() = failures.get()
     private val probe = Mutex()
     private var nextBackground = 0L
+    private var nextVariant = 0L
     private var nextAfterRefusal = 0L
     private var cautiousUntil = 0L
     private val paced = AtomicLong()
@@ -34,6 +52,7 @@ internal class MusicSearchRecovery(
     // a sleeping preload. Recheck after waking in case another request was refused.
     private suspend fun admit(
         interactive: Boolean,
+        variant: Boolean,
         pause: suspend (Long) -> Unit,
         awaitPromotion: (suspend (Long) -> Boolean)?,
     ): Boolean {
@@ -45,8 +64,10 @@ internal class MusicSearchRecovery(
                 if (resumeAt.get() > time) return false
                 val cautious = time < cautiousUntil
                 val due = maxOf(if (priority) 0L else nextBackground,
+                    if (variant) nextVariant else 0L,
                     if (cautious) nextAfterRefusal else 0L)
                 if (due <= time) {
+                    nextVariant = time + 160L
                     nextBackground = time + if (cautious) 950L else 300L
                     if (cautious) nextAfterRefusal = time + 250L
                     return true
@@ -84,6 +105,7 @@ internal class MusicSearchRecovery(
         interactive: Boolean = true,
         pause: suspend (Long) -> Unit = { delay(it) },
         awaitPromotion: (suspend (Long) -> Boolean)? = null,
+        variant: Boolean = false,
         request: suspend () -> List<T>?,
     ): List<T> {
         if (remainingMs() > 0 || !interactive && deferPreload()) return emptyList()
@@ -94,7 +116,7 @@ internal class MusicSearchRecovery(
         if (recovering) {
             probe.withLock {
                 if (recovering) {
-                    if (!admit(interactive, pause, awaitPromotion)) return emptyList()
+                    if (!admit(interactive, variant, pause, awaitPromotion)) return emptyList()
                     val before = failureCount
                     val result = musicStage(probeMs, {}) { send() }
                     finishProbe(before, result != null)
@@ -104,7 +126,7 @@ internal class MusicSearchRecovery(
                 }
             }
         }
-        if (!admit(interactive, pause, awaitPromotion) || recovering) return emptyList()
+        if (!admit(interactive, variant, pause, awaitPromotion) || recovering) return emptyList()
         return send().orEmpty()
     }
 

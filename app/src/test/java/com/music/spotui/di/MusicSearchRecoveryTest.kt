@@ -5,6 +5,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicSearchRecoveryTest {
+    @Test fun rapidSkipsOnlyDelayColdStartsAndCreditTimeAlreadySpent() {
+        var clock = 0L
+        val window = MusicSkipWindow { clock }
+        window.select("first")
+        assertEquals(0L, window.remaining("first"))
+        repeat(10) {
+            clock += 100
+            window.select(it.toString())
+            clock += 40
+            assertEquals(180L, window.remaining(it.toString()))
+            assertEquals(0L, window.remaining("other"))
+        }
+        clock += 180
+        assertEquals(0L, window.remaining("9"))
+        clock += 2000
+        window.select("normal")
+        assertEquals(0L, window.remaining("normal"))
+    }
+
     @Test fun failedProbeCannotBlockFollowingSongsOrRestartTheGlobalWait() = runBlocking {
         var clock = 0L
         val recovery = MusicSearchRecovery(probeMs = 80) { clock }
@@ -123,6 +142,20 @@ class MusicSearchRecoveryTest {
         recovery.search { listOf("success") }
         assertEquals(listOf("next"), recovery.search(pause = { clock += it }) { assertFalse(recovery.recovering); listOf("next") })
     }
+    @Test fun paceAdditionalQueriesWithoutDelayingTheNextTap() = runBlocking {
+        var clock = 0L
+        val recovery = MusicSearchRecovery { clock }
+        suspend fun start(extra: Boolean) = recovery.search<Long>(variant = extra, pause = { clock += it }) {
+            listOf(clock)
+        }.single()
+        assertEquals(0L, start(false))
+        assertEquals(160L, start(true))
+        assertEquals(320L, start(true))
+        assertEquals(320L, start(false))
+        clock += 300L
+        assertEquals(620L, start(true))
+    }
+
     @Test fun backgroundSpacingNeverDelaysNormalTapAndRespectsNewRefusal() = runBlocking {
         var clock = 0L
         val recovery = MusicSearchRecovery { clock }

@@ -192,7 +192,7 @@ private fun CollectionStoryPager(
     var audioFallback by remember { mutableStateOf<MediaSource?>(null) }
     var status by remember { mutableIntStateOf(Player.STATE_IDLE) }
     var playing by remember { mutableStateOf(false) }
-    var failure by remember { mutableStateOf(false) }
+    var failure by remember(page) { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var restore by remember { mutableStateOf<(() -> Unit)?>(null) }
     var audioAttempt by remember(page) { mutableIntStateOf(0) }
@@ -217,7 +217,7 @@ private fun CollectionStoryPager(
         if (!activePreview || PodcastResumeStore.isEpisode(song.url) || com.music.spotui.data.preferences.useSongLinks(context))
             audioCache.get(song.url)?.takeUnless { it == rejected }?.let { return it }
         // A visible story must have time to complete metadata plus the ordered YouTube search.
-        val budget = if (activePreview && !PodcastResumeStore.isEpisode(song.url)) 45_000L else 10_000L
+        val budget = if (activePreview && !PodcastResumeStore.isEpisode(song.url)) STORY_LOOKUP_MS else 10_000L
         return resolveStoryContent(budget) {
             withContext(Dispatchers.IO) {
                 SongPlayer.resolveCollectionStory(song, context.applicationContext, rejected, activePreview)
@@ -253,11 +253,8 @@ private fun CollectionStoryPager(
     }
     suspend fun mediaFactory(video: Boolean = false) = withContext(Dispatchers.IO) {
         val music = !video && podcast == null
-        val factory = StoryMediaCache.factory(context.applicationContext, video, music = music)
-        if (music) ProgressiveMediaSource.Factory(factory,
-            androidx.media3.extractor.DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
-            .setLoadErrorHandlingPolicy(com.music.spotui.audio.MusicLoadErrorPolicy { true })
-        else ProgressiveMediaSource.Factory(factory)
+        if (music) StoryMediaCache.musicSource(context.applicationContext)
+        else ProgressiveMediaSource.Factory(StoryMediaCache.factory(context.applicationContext, video))
     }
 
     fun restoreStoryAudio(): Boolean {
@@ -277,7 +274,7 @@ private fun CollectionStoryPager(
             restore?.invoke()
         }
     }
-    DisposableEffect(player, lifecycle) {
+    DisposableEffect(player, lifecycle, page) {
         val events = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) { status = playbackState }
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
@@ -314,7 +311,7 @@ private fun CollectionStoryPager(
     }
     LaunchedEffect(page) { artistMenu = false }
     LaunchedEffect(page, failure, audioAttempt) {
-        if (failure && audioAttempt == 0) {
+        if (failure && audioAttempt < 2) {
             if (rejectedAudio.get(active.url) == null) delay(400)
             audioCache.remove(active.url)
             audioAttempt++
@@ -414,7 +411,7 @@ private fun CollectionStoryPager(
         while (!failure) {
             delay(500L)
             if (status != Player.STATE_BUFFERING || !latestCanPlayPreview) continue
-            val stalled = withTimeoutOrNull(10_000L) {
+            val stalled = withTimeoutOrNull(STORY_BUFFER_MS) {
                 while (status == Player.STATE_BUFFERING && latestCanPlayPreview && !failure) delay(200L)
                 false
             } ?: true
@@ -426,8 +423,9 @@ private fun CollectionStoryPager(
             }
         }
     }
-    LaunchedEffect(page, foreground) {
-        val upcoming = if (foreground && (podcast != null ||
+    val allowLookahead = preparedPage == page && !failure
+    LaunchedEffect(page, foreground, allowLookahead) {
+        val upcoming = if (foreground && allowLookahead && (podcast != null ||
             com.music.spotui.data.preferences.useSongLinks(context)))
             storyLookahead(page, clips.size).map { clips[it] } else emptyList()
         // A swipe must not cancel an in-flight lookup just as the visible player joins it.
@@ -640,7 +638,7 @@ private fun CollectionStoryPager(
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private fun PlaybackException.isDeniedStoryAudio(): Boolean =
+internal fun PlaybackException.isDeniedStoryAudio(): Boolean =
     generateSequence<Throwable>(this) { it.cause }
         .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
         .firstOrNull()?.responseCode in listOf(401, 403, 404, 410)
@@ -651,6 +649,11 @@ private class StorySlot(var url: String? = null, var fallback: MediaSource? = nu
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 
 internal object StoryMediaCache {
+    fun musicSource(context: android.content.Context) = ProgressiveMediaSource.Factory(
+        factory(context, video = false, music = true),
+        androidx.media3.extractor.DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
+        .setLoadErrorHandlingPolicy(com.music.spotui.audio.MusicLoadErrorPolicy { true })
+
     private var cache: androidx.media3.datasource.cache.SimpleCache? = null
 
     @Synchronized fun factory(context: android.content.Context, video: Boolean, music: Boolean = false): androidx.media3.datasource.DataSource.Factory {
@@ -839,7 +842,7 @@ private fun storyLink(song: SongsModel): String? = when {
         .takeIf { it.matches(Regex("[A-Za-z0-9]{22}")) }?.let { "https://open.spotify.com/track/$it" }
 }
 
-private suspend fun resolveStoryContent(timeoutMs: Long, resolve: suspend () -> String?): String? =
+internal suspend fun resolveStoryContent(timeoutMs: Long, resolve: suspend () -> String?): String? =
     withTimeoutOrNull(timeoutMs) {
         try {
             resolve()
