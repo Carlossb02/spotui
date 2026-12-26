@@ -3684,6 +3684,28 @@ object SongPlayer {
     private val searchBroker = MusicSearchBroker<SongItem>(scope)
     private val searchRecovery = MusicSearchRecovery()
     private val rawYtSearch = BoundedMusicSearch(concurrency = 2, timeoutMs = 6_000L)
+    private val searchTransport = SearchTransportRenewal()
+    @Volatile private var lastSearchOutcome = "Sin consultas"
+
+    internal suspend fun renewMusicSearch() {
+        searchTransport.rotate(null) { YouTube.renewMusicSearch(clearResults = true) }
+        searchBroker.clear()
+        queueSearchRounds.clear()
+        // The normal application warm-up can be waiting for this same playback
+        // to start. Complete missing initialization without replacing an identity.
+        if (YouTube.visitorData.isNullOrBlank()) {
+            val visitor = withTimeoutOrNull(3500L) { YouTube.visitorData().getOrNull() }
+            if (!visitor.isNullOrBlank() && YouTube.visitorData.isNullOrBlank()) YouTube.visitorData = visitor
+        }
+        lastSearchOutcome = "Conexión renovada manualmente"
+    }
+
+    private fun retireStalledSearch(observed: Long) {
+        if (searchRecovery.remainingMs() > 0) return
+        if (searchTransport.rotate(observed) { YouTube.renewMusicSearch(clearResults = false) })
+            recordAudioIncident("Conexión de búsqueda renovada tras fallo de red")
+    }
+
     private val variantCalls = java.util.concurrent.atomic.AtomicLong()
     private val searchCalls = java.util.concurrent.atomic.AtomicLong()
 
@@ -3711,7 +3733,11 @@ object SongPlayer {
             // again cancels this delay with the last waiter, before any HTTP call.
             if (owner != null && playing()) delay(skipWindow.remaining(owner))
             currentCoroutineContext().ensureActive()
+            var sentOn: Long? = null
             rawYtSearch.run(onTimeout = { attempt ->
+                lastSearchOutcome = if (sentOn == null) "Espera local agotada" else "Sin respuesta de red"
+                sentOn?.let(::retireStalledSearch)
+                sentOn = null
                 recordAudioIncident("Tiempo de búsqueda agotado · intento " + attempt, failure = true)
             }) {
                 val priority = interactive || playing()
@@ -3720,13 +3746,23 @@ object SongPlayer {
                 }) {
                     searchCalls.incrementAndGet()
                     if (variant) variantCalls.incrementAndGet()
-                    YouTube.search(q, filter)
-                        .onFailure { failure ->
+                    val generation = searchTransport.generation
+                    sentOn = generation
+                    val response = YouTube.search(q, filter, musicPlayback = true)
+                    currentCoroutineContext().ensureActive()
+                    sentOn = null
+                    response.onSuccess { result ->
+                        lastSearchOutcome = "Respuesta correcta · " + result.items.size + " resultados"
+                    }.onFailure { failure ->
+                            lastSearchOutcome = if (failure is YouTube.SearchRefused) "HTTP " + failure.status
+                                else failure.javaClass.simpleName
                             if (failure is YouTube.SearchRefused) {
                                 searchRecovery.refused(failure.status, failure.retryAfter, failure.html, failure.reason, background = !priority)
                                 recordAudioIncident(searchRecovery.lastResponse +
                                     " · espera " + searchRecovery.remainingMs() / 1000 + " s", failure = true)
                             } else if (failure !is CancellationException) {
+                                if (failure is java.net.SocketException || failure is java.net.SocketTimeoutException ||
+                                    failure is java.io.EOFException) retireStalledSearch(generation)
                                 recordAudioIncident("YouTube búsqueda · " + failure.javaClass.simpleName, failure = true)
                             }
                         }
@@ -5494,6 +5530,8 @@ object SongPlayer {
                 " · espaciadas: " + searchRecovery.pacedCount)
             if (searchRecovery.lastResponse.isNotEmpty()) appendLine("Última incidencia: " +
                 searchRecovery.lastResponse + " · espera restante: " + searchRecovery.remainingMs() + " ms")
+            appendLine("YouTube Music · WEB_REMIX · renovaciones: " + searchTransport.generation +
+                " · última búsqueda: " + lastSearchOutcome)
             appendLine("Consultas de variantes: " + variantCalls.get() +
                 " · enlaces sincronizados: " + (if (com.music.spotui.data.preferences.useSongLinks(context)) "sí" else "no"))
             appendLine("Búsquedas de fondo · peticiones: " + searchRecovery.backgroundCount +
