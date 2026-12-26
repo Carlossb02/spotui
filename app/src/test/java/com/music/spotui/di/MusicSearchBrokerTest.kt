@@ -116,6 +116,51 @@ class MusicSearchBrokerTest {
         Unit
     }
 
+    @Test fun playbackJoiningUpstreamPromotesAlreadyQueuedVariants() = runBlocking {
+        withTimeout(2000) {
+            val broker = MusicSearchBroker<String>(this)
+            val running = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val unrelated = launch {
+                broker.search(request, false) { running.complete(Unit); release.await(); listOf("earlier") }
+            }
+            running.await()
+            var playing = false
+            val variant = async {
+                broker.search(request.copy(filter = "video"), false, playing = { playing }) { listOf("video") }
+            }
+            yield()
+            yield()
+            assertFalse(variant.isCompleted)
+            playing = true
+            broker.playbackChanged()
+            assertEquals(listOf("video"), variant.await())
+            release.complete(Unit)
+            unrelated.join()
+        }
+    }
+
+    @Test fun joiningDuringBackgroundSpacingWakesTheSameRequest() = runBlocking {
+        withTimeout(2000) {
+            val broker = MusicSearchBroker<String>(this)
+            val recovery = MusicSearchRecovery { 0L }
+            recovery.search { listOf("earlier") }
+            val waiting = CompletableDeferred<Unit>()
+            val preload = async {
+                broker.search(request, false) {
+                    recovery.search(false, awaitPromotion = {
+                        waiting.complete(Unit)
+                        broker.awaitPromotion(request, false, 60000)
+                    }) { listOf("ready") }
+                }
+            }
+            waiting.await()
+            val active = broker.search(request, true) { error("duplicate request") }
+            assertEquals(listOf("ready"), active)
+            assertEquals(active, preload.await())
+        }
+    }
+
     @Test fun cancelledPreloadDoesNotCancelPlaybackSharingItsResponse() = runBlocking {
         withTimeout(2000) {
             val broker = MusicSearchBroker<String>(this)

@@ -8,6 +8,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** No normalization: wording, filter, session and invalidation generation all matter.
  * A fresh selection has its own memo, shared only across stages of that selection. */
@@ -26,12 +27,26 @@ internal class MusicSearchBroker<T>(scope: CoroutineScope) {
 
     fun clear() = cache.clear()
 
+    // Playback can join the whole resolution upstream of the per-query broker.
+    fun playbackChanged() {
+        synchronized(foreground) { changes.value++ }
+    }
+
+    // A listener can join after acquire() while the producer is still being paced.
+    suspend fun awaitPromotion(request: SearchRequest, fresh: Boolean, timeoutMs: Long, playing: () -> Boolean = { false }): Boolean {
+        val key = Flight(request, fresh)
+        return withTimeoutOrNull(timeoutMs) {
+            changes.first { playing() || synchronized(foreground) { key in foreground } }
+            true
+        } ?: false
+    }
+
     // At most one background request can occupy the two transport slots.
     // Joining a waiting preload promotes that exact flight without starting it twice.
-    private suspend fun acquire(key: Flight): Boolean {
+    private suspend fun acquire(key: Flight, playing: () -> Boolean): Boolean {
         while (true) {
             val version = synchronized(foreground) {
-                if (key in foreground) return false
+                if (key in foreground || playing()) return false
                 if (!backgroundBusy && foreground.isEmpty()) {
                     backgroundBusy = true
                     return true
@@ -47,6 +62,7 @@ internal class MusicSearchBroker<T>(scope: CoroutineScope) {
         interactive: Boolean,
         round: MutableMap<SearchRequest, List<T>>? = null,
         exhausted: (List<T>) -> Boolean = { false },
+        playing: () -> Boolean = { false },
         fetch: suspend () -> List<T>,
     ): List<T> {
         fun cached() = if (round == null) cache.get(request) else round[request]?.takeUnless(exhausted)
@@ -58,7 +74,7 @@ internal class MusicSearchBroker<T>(scope: CoroutineScope) {
         }
         try {
             val result = work.result(key) {
-                val background = acquire(key)
+                val background = acquire(key, playing)
                 try {
                     cached()?.let { reused.incrementAndGet(); return@result it }
                     currentCoroutineContext().ensureActive()

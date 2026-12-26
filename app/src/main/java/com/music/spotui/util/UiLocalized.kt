@@ -268,6 +268,8 @@ private val uiLanguagePairs: List<Pair<String, String>> = listOf(
     "Reset" to "Restablecer",
     "Refresh link" to "Actualizar enlace",
     "Go to album" to "Ir al álbum",
+    "View artist" to "Ver artista",
+    "View artists" to "Ver artistas",
     "Go to artist" to "Ir al artista",
     "Clear search" to "Borrar búsqueda",
     "Your plays and stats" to "Tus reproducciones y estadísticas",

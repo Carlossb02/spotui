@@ -55,6 +55,32 @@ class OrderedPlaybackResolutionTest {
         assertTrue(peak.get() <= 2)
         assertEquals(0, active.get())
     }
+    @Test fun fastMissReleasesThirdWithoutWaitingForStagger() = runBlocking {
+        val thirdStarted = CompletableDeferred<Unit>()
+        val winner = withTimeout(2000) {
+            orderedFirstNotNull(listOf(0, 1, 2), 3, thirdDelayMs = 60000) { value, _ ->
+                when (value) {
+                    0 -> { thirdStarted.await(); value }
+                    1 -> null
+                    else -> { thirdStarted.complete(Unit); value }
+                }
+            }
+        }
+        assertEquals(0, winner)
+    }
+
+    @Test fun readySecondSuppressesThirdWhileFirstStillHasPriority() = runBlocking {
+        val done = CompletableDeferred<Unit>()
+        val winner = orderedFirstNotNull(listOf(0, 1, 2), 3, thirdDelayMs = 60000) { value, _ ->
+            when (value) {
+                0 -> { done.await(); yield(); null }
+                1 -> { done.complete(Unit); value }
+                else -> error("third would be wasted")
+            }
+        }
+        assertEquals(1, winner)
+    }
+
     @Test fun allMissesRemainAMiss() = runBlocking {
         assertNull(orderedFirstNotNull(listOf(1, 2), 2) { _, _ -> null as String? })
     }

@@ -201,30 +201,9 @@ private fun CollectionStoryPager(
     val playPreview = preparedPage == page && canPlayPreview
     val latestCanPlayPreview by rememberUpdatedState(canPlayPreview)
     val latestDismiss by rememberUpdatedState(onDismiss)
-    val contextApi = remember(context) { Api(context.applicationContext) }
-    val followed by produceState(emptySet<String>(), contextApi) {
-        value = withContext(Dispatchers.IO) { contextApi.storedFollowedArtists().orEmpty().map { it.id }.toSet() }
-        value = withContext(Dispatchers.IO) { contextApi.getFollowedArtists().map { it.id }.toSet() }
-    }
+    val followed = followedArtistIds()
     val followChoices = remember { mutableStateMapOf<String, Boolean>() }
-    val names = remember(active.singer) { active.singer.split(',').map(String::trim).filter(String::isNotBlank) }
-    val metadata = remember(names, active.artistIds) {
-        val ids = active.artistIds.split(',').map(String::trim)
-        names.mapIndexed { i, name -> name to ids.getOrNull(i).orEmpty() }
-    }
-    val artists by key(active.url) { produceState(metadata, metadata) {
-        value = metadata
-        val id = SpotifySync.cleanTrackId(active.spotifyTrackId.ifBlank {
-            active.url.substringBefore('|').takeIf { it.startsWith("spotify:track:") }.orEmpty()
-        })
-        if (podcast == null && (metadata.isEmpty() || metadata.any { it.second.isBlank() }) &&
-            id.matches(Regex("[A-Za-z0-9]{22}"))) {
-            value = withContext(Dispatchers.IO) {
-                withTimeoutOrNull(5_000L) { com.metrolist.spotify.Spotify.track(id).getOrNull()?.artists }
-                    .orEmpty().map { it.name to it.id.orEmpty() }.ifEmpty { metadata }
-            }
-        }
-    } }
+    val artists = rememberSongArtists(active, podcast == null)
     fun openArtist(name: String, id: String) {
         artistMenu = false
         onVisitArtist(active.url, if (preparedPage == page) player.currentPosition else 0L, paused, muted)
@@ -727,6 +706,45 @@ private fun StoryArtistAvatar(name: String, photo: String, size: androidx.compos
         if (photo.isNotBlank()) GlideImage(photo, name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         else Text(name.take(1).uppercase(), color = Color.White, style = MaterialTheme.typography.labelSmall)
     }
+}
+
+@Composable
+private fun followedArtistIds(): Set<String> {
+    val context = LocalContext.current
+    val contextApi = remember(context) { Api(context.applicationContext) }
+    val followed by produceState(emptySet<String>(), contextApi) {
+        value = withContext(Dispatchers.IO) { contextApi.storedFollowedArtists().orEmpty().map { it.id }.toSet() }
+        value = withContext(Dispatchers.IO) { contextApi.getFollowedArtists().map { it.id }.toSet() }
+    }
+    return followed
+}
+
+@Composable
+internal fun rememberSongArtists(active: SongsModel, music: Boolean): List<Pair<String, String>> {
+    val metadata = remember(active.singer, active.artistIds) {
+        songArtistCredits(active.singer, active.artistIds)
+    }
+    val artists by key(active.url, active.spotifyTrackId, music, metadata) { produceState(metadata, metadata) {
+        value = metadata
+        val id = SpotifySync.cleanTrackId(active.spotifyTrackId.ifBlank {
+            active.url.substringBefore('|').takeIf { it.startsWith("spotify:track:") }.orEmpty()
+        })
+        if (music && (metadata.isEmpty() || metadata.any { it.second.isBlank() }) &&
+            id.matches(Regex("[A-Za-z0-9]{22}"))) {
+            value = withContext(Dispatchers.IO) {
+                withTimeoutOrNull(5_000L) { com.metrolist.spotify.Spotify.track(id).getOrNull()?.artists }
+                    .orEmpty().map { it.name to it.id.orEmpty() }.ifEmpty { metadata }
+            }
+        }
+    } }
+    return artists
+}
+
+@Composable
+internal fun SongArtistsSheet(artists: List<Pair<String, String>>, open: (String, String) -> Unit, close: () -> Unit) {
+    val choices = remember { mutableStateMapOf<String, Boolean>() }
+    val cache = remember { ExpiringLruCache<String, String>(100, 30 * 60_000L) }
+    StoryArtistsSheet(artists, followedArtistIds(), choices, cache, open, close)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

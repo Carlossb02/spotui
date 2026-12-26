@@ -3,6 +3,17 @@ package com.music.spotui.ui.components
 import com.music.spotui.data.entity.SongsModel
 import kotlin.random.Random
 
+internal fun songArtistCredits(singer: String, artistIds: String): List<Pair<String, String>> {
+    val ids = artistIds.split(',').map(String::trim)
+    val names = singer.split(',').map(String::trim)
+    // Spotify names may contain commas. Never attach an ID to the wrong credit.
+    if (ids.size == 1 && ids.first().isNotBlank() && singer.isNotBlank())
+        return listOf(singer.trim() to ids.first())
+    return names.mapIndexedNotNull { i, name ->
+        if (name.isBlank()) null else name to if (ids.size == names.size) ids[i] else ""
+    }.distinct()
+}
+
 internal const val STORY_DURATION_MS = 30_000L
 
 internal fun supportsCollectionStory(song: SongsModel): Boolean =

@@ -1070,6 +1070,7 @@ object SongPlayer {
         }
         playWhenResolved = true
         playbackResolving = true // do this BEFORE pausing the outgoing player
+        searchBroker.playbackChanged()
         boundState?.updateResolveError(null)
         publishPlaybackIntent()
         boundState?.setSongUrl(song)
@@ -3621,16 +3622,19 @@ object SongPlayer {
         q: String, filter: YouTube.SearchFilter, interactive: Boolean,
         round: MutableMap<SearchRequest, List<SongItem>>?,
         excluded: Set<String> = emptySet(),
+        playing: () -> Boolean = { false },
     ): List<SongItem> {
         val epoch = synchronized(resolutionCacheLock) { resolutionCacheGeneration }
         val key = SearchRequest(q, filter.value, YouTube.searchSession, epoch)
         return searchBroker.search(key, interactive, round, exhausted = { hits ->
             excluded.isNotEmpty() && hits.all { it.id in excluded }
-        }) {
+        }, playing = playing) {
             rawYtSearch.run(onTimeout = { attempt ->
                 recordAudioIncident("Tiempo de búsqueda agotado · intento " + attempt, failure = true)
             }) {
-                searchRecovery.search(interactive) { freshConnection ->
+                searchRecovery.search(interactive || playing(), awaitPromotion = { ms ->
+                    searchBroker.awaitPromotion(key, round != null, ms, playing)
+                }) { freshConnection ->
                     searchCalls.incrementAndGet()
                     YouTube.search(q, filter, freshConnection)
                         .onFailure { failure ->
@@ -3764,7 +3768,8 @@ object SongPlayer {
 
         suspend fun searchHits(q: String, f: YouTube.SearchFilter): List<SongItem> =
             sharedYouTubeSearch(q, f, forPlayback || previewSearch ||
-                (query == currentRequest && playbackResolving), memo, excludedVideos).filterNot { it.id in excludedVideos }
+                (query == currentRequest && playbackResolving), memo, excludedVideos,
+                playing = { query == currentRequest && playbackResolving }).filterNot { it.id in excludedVideos }
 
         val (_, plan, initialHits) = try { kotlinx.coroutines.supervisorScope {
             val searches = primarySearches
@@ -4357,8 +4362,8 @@ object SongPlayer {
             if (uniqueIds.isEmpty()) return null
             audioWarmup.retain(uniqueIds)
             val slots = if (skipValidation || warmAudio == null) 2 else 3
-            return orderedFirstNotNull(uniqueIds, parallelism = slots) { videoId, index ->
-                        if (index == 2 && slots == 3) delay(250L)
+            return orderedFirstNotNull(uniqueIds, parallelism = slots,
+                thirdDelayMs = if (slots == 3) 250L else 0L) { videoId, index ->
                         if (forPlayback && currentRequest == query && playbackResolving) {
                             updateResolveStatus(true, "Resolving YouTube stream ${index + 1}/${uniqueIds.size}...")
                         }

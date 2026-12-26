@@ -25,14 +25,19 @@ internal class MusicSearchRecovery(
 
     // Space starts, not cached reads or audio transfers. A tap never queues behind
     // a sleeping preload. Recheck after waking in case another request was refused.
-    private suspend fun admit(interactive: Boolean, pause: suspend (Long) -> Unit): Boolean {
+    private suspend fun admit(
+        interactive: Boolean,
+        pause: suspend (Long) -> Unit,
+        awaitPromotion: (suspend (Long) -> Boolean)?,
+    ): Boolean {
+        var priority = interactive
         var counted = false
         while (true) {
             val sleep = synchronized(this) {
                 val time = now()
                 if (resumeAt.get() > time) return false
                 val cautious = time < cautiousUntil
-                val due = maxOf(if (interactive) 0L else nextBackground,
+                val due = maxOf(if (priority) 0L else nextBackground,
                     if (cautious) nextAfterRefusal else 0L)
                 if (due <= time) {
                     nextBackground = time + if (cautious) 950L else 300L
@@ -43,7 +48,8 @@ internal class MusicSearchRecovery(
             }
             if (!counted) paced.incrementAndGet()
             counted = true
-            pause(sleep)
+            if (!priority && awaitPromotion != null) priority = awaitPromotion(sleep)
+            else pause(sleep)
         }
     }
     @Volatile private var refusals = 0
@@ -52,12 +58,13 @@ internal class MusicSearchRecovery(
     suspend fun <T> search(
         interactive: Boolean = true,
         pause: suspend (Long) -> Unit = { delay(it) },
+        awaitPromotion: (suspend (Long) -> Boolean)? = null,
         request: suspend (freshConnection: Boolean) -> List<T>,
     ): List<T> {
         if (remainingMs() > 0) return emptyList()
-        if (refusals == 0) return if (admit(interactive, pause)) request(false) else emptyList()
+        if (refusals == 0) return if (admit(interactive, pause, awaitPromotion)) request(false) else emptyList()
         return probe.withLock {
-            if (!admit(interactive, pause)) return@withLock emptyList()
+            if (!admit(interactive, pause, awaitPromotion)) return@withLock emptyList()
             val before = resumeAt.get()
             val result = request(refusals > 0)
             synchronized(this) {
