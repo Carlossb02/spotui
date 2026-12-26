@@ -1786,8 +1786,16 @@ object SongPlayer {
             .setCacheKeyFactory(com.music.spotui.audio.LosslessCacheKeyFactory)
     }
 
-    internal fun storyMusicFactory(context: Context, store: androidx.media3.datasource.cache.Cache) =
-        playbackSourceFactory(context, musicPreload = true, store = store)
+    internal fun storyMusicFactory(context: Context, store: androidx.media3.datasource.cache.Cache): androidx.media3.datasource.DataSource.Factory {
+        // Read existing player spans first. Preview-only writes stay in the small story cache.
+        val stories = playbackSourceFactory(context, musicPreload = true, store = store)
+        return androidx.media3.datasource.cache.CacheDataSource.Factory()
+            .setCache(mediaCache(context))
+            .setCacheWriteDataSinkFactory(null)
+            .setCacheKeyFactory(com.music.spotui.audio.LosslessCacheKeyFactory)
+            .setFlags(androidx.media3.datasource.cache.CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .setUpstreamDataSourceFactory(stories)
+    }
 
     private fun playbackSourceFactory(context: Context, musicPreload: Boolean = false,
         store: androidx.media3.datasource.cache.Cache = mediaCache(context)): androidx.media3.datasource.DataSource.Factory {
@@ -2021,8 +2029,9 @@ object SongPlayer {
         val fresh = !com.music.spotui.data.preferences.useSongLinks(appContext) &&
             !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) &&
             !song.startsWith("yt_local:") && videoIdFromYouTubeLink(song) == null
-        if (forPlayback && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)) {
+        if ((forPlayback || preview) && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)) {
             cachedQueueAudio(song, appContext)?.let { ready ->
+                if (!forPlayback) return ready.url
                 queueSearchRounds.remove(song)
                 currentSource = ready.source
                 currentQuality = ready.quality
@@ -2160,6 +2169,20 @@ object SongPlayer {
         }
     }
 
+    private val visibleStories = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private suspend fun storyStream(key: String, context: Context, active: Boolean): String? {
+        if (!active) return resolveStreamUrl(key, context)
+        visibleStories.compute(key) { _, count -> (count ?: 0) + 1 }
+        searchBroker.playbackChanged()
+        return try {
+            resolveStreamUrl(key, context, preview = true)
+        } finally {
+            visibleStories.computeIfPresent(key) { _, count -> if (count > 1) count - 1 else null }
+            searchBroker.playbackChanged()
+        }
+    }
+
     internal suspend fun resolveCollectionStory(song: com.music.spotui.data.entity.SongsModel, context: Context,
         rejectedUrl: String? = null, activePreview: Boolean = true): String? {
         val url = song.url
@@ -2172,11 +2195,11 @@ object SongPlayer {
         if (alternative?.isYouTube == true) {
             val key = "yt_local:" + alternative.value
             if (rejectedUrl != null) rejectSignedAudio(key, rejectedUrl, context)
-            return resolveStreamUrl(key, context, preview = interactive)
+            return storyStream(key, context, interactive)
         }
         if (rejectedUrl != null) rejectSignedAudio(url, rejectedUrl, context)
         registerTracksForResolution(listOf(song), context)
-        return resolveStreamUrl(url, context, preview = interactive)
+        return storyStream(url, context, interactive)
     }
 
     internal fun pauseForCollectionStories(): () -> Unit {
@@ -3831,7 +3854,7 @@ object SongPlayer {
             sharedYouTubeSearch(q, f, forPlayback || previewSearch ||
                 (query == currentRequest && playbackResolving), memo, excludedVideos,
                 variant = q != searchText || f == YouTube.SearchFilter.FILTER_VIDEO,
-                owner = query, playing = { query == currentRequest && playbackResolving }).filterNot { it.id in excludedVideos }
+                owner = query, playing = { query == currentRequest && playbackResolving || visibleStories.containsKey(query) }).filterNot { it.id in excludedVideos }
 
         val (_, plan, initialHits) = try { kotlinx.coroutines.supervisorScope {
             val searches = primarySearches

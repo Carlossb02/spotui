@@ -14,6 +14,8 @@ internal fun songArtistCredits(singer: String, artistIds: String): List<Pair<Str
     }.distinct()
 }
 
+internal const val STORY_LOOKUP_MS = 25_000L
+internal const val STORY_BUFFER_MS = 10_000L
 internal const val STORY_DURATION_MS = 30_000L
 
 internal fun supportsCollectionStory(song: SongsModel): Boolean =

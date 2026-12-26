@@ -2,11 +2,33 @@ package com.music.spotui.ui.components
 
 import com.music.spotui.data.entity.SongsModel
 import kotlin.random.Random
+import kotlinx.coroutines.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CollectionStoryPolicyTest {
+    @Test fun stalledAndCancelledSharedLookupsAllowTheNextStoryToPlay() = runBlocking {
+        assertEquals(null, resolveStoryContent(50) { awaitCancellation() })
+        assertEquals(null, resolveStoryContent(1000) { throw CancellationException("preload stopped") })
+        assertEquals("ready", resolveStoryContent(1000) { "ready" })
+    }
+
+    @Test fun leavingAStoryCancelsItsPendingLookup() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        var resumed = false
+        val work = launch {
+            resolveStoryContent(STORY_LOOKUP_MS) {
+                started.complete(Unit)
+                awaitCancellation()
+            }
+            resumed = true
+        }
+        started.await()
+        work.cancelAndJoin()
+        assertTrue(!resumed)
+    }
+
     @Test fun artistCreditsKeepOrderAndDoNotShiftMissingIds() {
         assertEquals(listOf("One" to "a", "Two" to "", "Three" to "c"),
             songArtistCredits("One, Two, Three", "a,,c"))
