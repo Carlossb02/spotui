@@ -16,6 +16,31 @@ internal data class SearchRequest(
     val text: String, val filter: String, val session: Long, val epoch: Long,
 )
 
+internal typealias SearchRound<T> = MutableMap<SearchRequest, List<T>>
+
+/**
+ * While a queue entry is pending, a retry of the byte transfer belongs to the
+ * same search. Only raw hits travel to playback, never a winner or signed URL.
+ * Taking the round consumes it so a later replay starts a new selection.
+ */
+internal class QueueSearchRounds<T> {
+    private val pending = LinkedHashMap<String, SearchRound<T>>()
+
+    @Synchronized fun preload(song: String): SearchRound<T> {
+        val round = pending.getOrPut(song) { java.util.concurrent.ConcurrentHashMap() }
+        // The queue supports up to five preloads. Bound late cancellation races too.
+        while (pending.size > 5) pending.remove(pending.keys.first())
+        return round
+    }
+
+    @Synchronized fun take(song: String): SearchRound<T> =
+        pending.remove(song) ?: java.util.concurrent.ConcurrentHashMap()
+
+    @Synchronized fun retain(songs: Set<String>) { pending.keys.retainAll(songs) }
+    @Synchronized fun remove(song: String) { pending.remove(song) }
+    @Synchronized fun clear() { pending.clear() }
+}
+
 internal class MusicSearchBroker<T>(scope: CoroutineScope) {
     private val cache = ExpiringLruCache<SearchRequest, List<T>>(128, 75_000L)
     private data class Flight(val request: SearchRequest, val fresh: Boolean)

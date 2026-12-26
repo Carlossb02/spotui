@@ -8,6 +8,44 @@ import java.util.concurrent.ConcurrentHashMap
 class MusicSearchBrokerTest {
     private val request = SearchRequest("Title Artist", "song", 1, 0)
 
+    @Test fun queueAndPlaybackSharePositiveSearchHitsOnlyUntilTheNextPlay() = runBlocking {
+        val rounds = QueueSearchRounds<String>()
+        val broker = MusicSearchBroker<String>(this)
+        val variants = listOf(request, request.copy(text = "Artist Title"), request.copy(filter = "video"))
+        var calls = 0
+        suspend fun runPlan(round: SearchRound<String>) = variants.map { key ->
+            broker.search(key, true, round) { calls++; listOf(key.text, key.filter) }
+        }
+        val original = runPlan(rounds.preload("one"))
+        repeat(3) { assertEquals(original, runPlan(rounds.preload("one"))) }
+        assertEquals(original, runPlan(rounds.take("one")))
+        assertEquals(3, calls)
+        assertEquals(original, runPlan(rounds.take("one")))
+        assertEquals(6, calls)
+        runPlan(rounds.preload("two"))
+        rounds.retain(setOf("other"))
+        assertTrue(rounds.take("two").isEmpty())
+        runPlan(rounds.preload("edited"))
+        rounds.remove("edited")
+        assertTrue(rounds.take("edited").isEmpty())
+        runPlan(rounds.preload("cleared"))
+        rounds.clear()
+        assertTrue(rounds.take("cleared").isEmpty())
+    }
+
+    @Test fun aFailedVariantCanRecoverWithoutRepeatingSuccessfulOnes() = runBlocking {
+        val rounds = QueueSearchRounds<String>()
+        val broker = MusicSearchBroker<String>(this)
+        val video = request.copy(filter = "video")
+        val queue = rounds.preload("one")
+        broker.search(request, false, queue) { listOf("song") }
+        broker.search(video, false, queue) { emptyList() }
+        val active = rounds.take("one")
+        assertEquals(listOf("song"), broker.search(request, true, active) { error("duplicate") })
+        assertEquals(listOf("video"), broker.search(video, true, active) { listOf("video") })
+        assertEquals(listOf("new"), broker.search(video.copy(session = 2), true, active) { listOf("new") })
+    }
+
     @Test fun repeatedStagesKeepEveryCandidateAndTheSameFirstPlayableRecording() = runBlocking {
         val variants = listOf(request, request.copy(text = "Artist Title"),
             request.copy(text = "Title Artist explicit"), request.copy(text = "Title Artist official audio"),
