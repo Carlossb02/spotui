@@ -8,6 +8,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PodcastCatalogTest {
+    @Test fun feedKeysOnlyAcceptTypedIdentifiers() {
+        assertNull(PodcastDescriptions.feedKey(null, "PL1234&other=unsafe"))
+        assertEquals("playlist_id=PLabcdefghij", PodcastDescriptions.feedKey(null, "PLabcdefghij"))
+    }
+
+    @Test fun episodeCannotAppearAsSong() {
+        for (url in listOf("yt_ep:abcd|title", "episode:123", "spotify:episode:abc", "https://open.spotify.com/episode/abc"))
+            assertTrue(com.music.spotui.ui.screens.isSearchEpisode(url, ""))
+        assertFalse(com.music.spotui.ui.screens.isSearchEpisode("spotify:track:abc", "abc"))
+    }
+
     @Test fun missingShowRecoveredFromFeaturedCardOnly() = runBlocking {
         val title = "Bestias con Beatriz de Vicente"
         val card = requireNotNull(SearchPage.podcastCard(BrowseEndpoint("MPSPPLabc"), title, "Podimo", null))
@@ -26,7 +37,7 @@ class PodcastCatalogTest {
         val results = PodcastProvider.catalogPages("Bestias") { filter ->
             when (filter) {
                 YouTube.SearchFilter.FILTER_PODCAST -> listOf(show)
-                YouTube.SearchFilter.FILTER_EPISODE -> null
+                YouTube.SearchFilter.FILTER_EPISODE -> error("matched show must not request episodes")
                 else -> error("unnecessary search")
             }
         }

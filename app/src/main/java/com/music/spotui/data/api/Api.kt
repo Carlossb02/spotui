@@ -423,11 +423,10 @@ class Api @Inject constructor(
                         com.music.spotui.providers.PodcastProvider.searchPodcasts(query)
                     }
                     val ytShows = youtubeResults?.first.orEmpty()
-                    val ytEpisodes = youtubeResults?.second.orEmpty()
                     resultLock.withLock {
                         currentResults = currentResults.copy(
                             shows = mergePodcastShows(currentResults.shows, ytShows),
-                            episodes = (currentResults.episodes + ytEpisodes).distinctBy { it.id },
+                            episodes = emptyList(),
                         )
                         send(Response.Loading(currentResults))
                     }

@@ -150,10 +150,11 @@ internal fun CollectionDownloadGlyph(
     description: String,
     complete: Boolean,
     drawable: Int = com.music.spotui.R.drawable.collection_download,
+    diameter: androidx.compose.ui.unit.Dp = 25.dp,
 ) {
     val color = if (complete) CollectionGreen else Color(0xFFB7B6BC)
     Icon(androidx.compose.ui.res.painterResource(drawable), description, tint = color,
-        modifier = Modifier.size(25.dp).border(1.5.dp, color, CircleShape).padding(3.dp))
+        modifier = Modifier.size(diameter).border(1.5.dp, color, CircleShape).padding(3.dp))
 }
 
 @Composable

@@ -94,6 +94,9 @@ object YouTube {
             }
         }
 
+    val musicGeneration get() = innerTube.searchGeneration
+    fun retireSearch(expected: Long) = innerTube.renewMusicTransport(expected)
+
     fun transportReport() = innerTube.transportReport()
 
     fun renewPlayerTransport() = innerTube.renewPlayerTransport()

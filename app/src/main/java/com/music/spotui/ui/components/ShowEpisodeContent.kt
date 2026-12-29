@@ -8,7 +8,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.foundation.border
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -47,17 +47,17 @@ internal fun ShowEpisodeContent(
     )), RoundedCornerShape(16.dp)).padding(14.dp) else Modifier
     Column(Modifier.fillMaxWidth().then(panel), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (featured) {
-            EpisodeArtwork(episode, Modifier.fillMaxWidth().aspectRatio(2.2f), imageOverride = art, showProgress = false)
+            EpisodeArtwork(episode, Modifier.fillMaxWidth().aspectRatio(2.55f), imageOverride = art, showProgress = false)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (!featured) {
-                EpisodeArtwork(episode, Modifier.size(64.dp), imageOverride = art, showProgress = false)
+                EpisodeArtwork(episode, Modifier.width(116.dp).height(70.dp), imageOverride = art, showProgress = false)
                 Spacer(Modifier.width(12.dp))
             }
             Column(Modifier.weight(1f)) {
                 Text(episode.title, color = if (active) green else Color.White, fontWeight = FontWeight.Bold,
                     fontSize = if (featured) 20.sp else 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(showName, color = muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!featured) Text(showName, color = muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
         val preview = remember(episode.description) { buildEpisodePreview(episode.description) }
@@ -68,19 +68,25 @@ internal fun ShowEpisodeContent(
                     android.text.Html.FROM_HTML_MODE_COMPACT).toString().trim()
             }
             Text(if (expanded) full else preview, color = muted, fontSize = 14.sp, lineHeight = 20.sp,
-                maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+                maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Ocultar descripción"
                     else "Leer descripción") { expanded = !expanded })
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(listOf(date, duration).filter { it.isNotBlank() }.joinToString(" · "), color = muted, fontSize = 13.sp,
-                modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(listOf(date, when {
+                (progress?.fraction ?: 0f) >= 1f -> "Reproducido"
+                (progress?.fraction ?: 0f) > 0f -> "Quedan " + (((progress?.durationMs ?: 0L) -
+                    (progress?.positionMs ?: 0L) + 59999L) / 60000L) + " min"
+                else -> duration
+            }).filter { it.isNotBlank() }.joinToString(" · "), color = muted, fontSize = 13.sp,
+                modifier = Modifier.widthIn(max = 200.dp).padding(end = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
             progress?.takeIf { it.fraction > 0f }?.let {
-                LinearProgressIndicator(progress = { it.fraction }, modifier = Modifier.width(78.dp), color = green)
+                LinearProgressIndicator(progress = { it.fraction }, modifier = Modifier.width(62.dp), color = green)
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onAdd) { Icon(Icons.Outlined.AddCircleOutline, "Añadir a la cola", tint = muted) }
+            IconButton(onClick = onAdd) { Icon(Icons.Default.Add, "Añadir a la cola", tint = muted,
+                modifier = Modifier.size(21.dp).border(1.5.dp, muted, CircleShape).padding(2.dp)) }
             EpisodeDownloadButton(episode)
             val id = episode.url.removePrefix("yt_ep:").substringBefore('|')
             if (episode.url.startsWith("yt_ep:") && id.matches(Regex("[A-Za-z0-9_-]{11}"))) {
@@ -89,10 +95,10 @@ internal fun ShowEpisodeContent(
                         type = "text/plain"
                         putExtra(Intent.EXTRA_TEXT, "https://youtu.be/" + id)
                     }, null))
-                }) { Icon(Icons.Default.Share, "Compartir", tint = muted) }
+                }) { Icon(Icons.Default.Share, "Compartir", tint = muted, modifier = Modifier.size(20.dp)) }
             }
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = onOptions) { Icon(Icons.Default.MoreVert, "Más opciones", tint = muted) }
+            IconButton(onClick = onOptions) { Icon(Icons.Default.MoreHoriz, "Más opciones", tint = muted) }
             IconButton(onClick = onPlay) {
                 Box(Modifier.size(36.dp).background(Color.White, CircleShape), contentAlignment = Alignment.Center) {
                     Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,

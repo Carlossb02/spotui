@@ -45,11 +45,29 @@ class InnerTube {
         musicClient ?: createClient(okhttp3.ConnectionPool(2, 2, java.util.concurrent.TimeUnit.MINUTES))
             .also { musicClient = it }
 
+    private val searchRotations = java.util.concurrent.atomic.AtomicLong()
+    internal val searchGeneration get() = searchRotations.get()
+    private val connectionsOpened = java.util.concurrent.atomic.AtomicLong()
+    private val searchGate = kotlinx.coroutines.sync.Mutex()
+    private var lastSearchStart: Long? = null
+
+    // Pace actual requests including internal retries, without discarding queries.
+    private suspend fun awaitSearchSlot() {
+        searchGate.lock()
+        try {
+            lastSearchStart?.let { delay((100L - (System.nanoTime() - it) / 1_000_000L).coerceAtLeast(0L)) }
+            lastSearchStart = System.nanoTime()
+        } finally {
+            searchGate.unlock()
+        }
+    }
+
     private val playerAttempts = java.util.concurrent.atomic.AtomicLong()
     private val searchAttempts = java.util.concurrent.atomic.AtomicLong()
     private val rotations = java.util.concurrent.atomic.AtomicLong()
     internal fun transportReport() = "Intentos HTTP · búsqueda: " + searchAttempts.get() +
-        " · player: " + playerAttempts.get() + " · renovaciones de player: " + rotations.get()
+        " · player: " + playerAttempts.get() + " · renovaciones de player: " + rotations.get() +
+        " · conexiones nuevas confirmadas: " + connectionsOpened.get()
 
     private var playerClient: HttpClient? = null
     private var lastRotation: Long? = null
@@ -78,7 +96,7 @@ class InnerTube {
             currentCoroutineContext().ensureActive()
             if (failure !is java.net.UnknownHostException && failure !is javax.net.ssl.SSLException) {
                 synchronized(this) {
-                    if (player && used === playerClient) renewPlayerTransport()
+                    if (player && used === playerClient) renewPlayerTransport(force = true)
                     if (!player && used === musicClient) renewMusicTransport()
                 }
             }
@@ -86,14 +104,17 @@ class InnerTube {
         }
     }
 
-    internal fun renewMusicTransport() {
+    internal fun renewMusicTransport(expected: Long? = null): Boolean {
         val old = synchronized(this) {
-            val current = musicClient
+            if (expected != null && expected != searchGeneration) return false
+            val current = musicClient ?: return false
+            searchRotations.incrementAndGet()
             musicClient = null
             current
         }
         // Ktor drains requests already in progress.
-        old?.close()
+        old.close()
+        return true
     }
 
     var locale = YouTubeLocale(
@@ -144,7 +165,15 @@ class InnerTube {
             config {
                 // Connection pool settings for better connection reuse
                 connectionPool(searchPool ?: connections)
-                if (searchPool != null) dispatcher(okhttp3.Dispatcher())
+                if (searchPool != null) {
+                    dispatcher(okhttp3.Dispatcher())
+                    eventListener(object : okhttp3.EventListener() {
+                        override fun connectEnd(call: okhttp3.Call, inetSocketAddress: java.net.InetSocketAddress,
+                            proxy: java.net.Proxy, protocol: okhttp3.Protocol?) {
+                            connectionsOpened.incrementAndGet()
+                        }
+                    })
+                }
                 
                 // Timeout configurations
                 connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
@@ -249,7 +278,10 @@ class InnerTube {
     }
 
     internal suspend fun musicSearch(client: YouTubeClient, query: String, params: String) =
-        withRetry(maxAttempts = 2) { onTransport(player = false) { searchRequest(it, client, query, params, null) } }
+        withRetry(maxAttempts = 2) {
+            awaitSearchSlot()
+            onTransport(player = false) { searchRequest(it, client, query, params, null) }
+        }
 
     suspend fun search(
         client: YouTubeClient,
