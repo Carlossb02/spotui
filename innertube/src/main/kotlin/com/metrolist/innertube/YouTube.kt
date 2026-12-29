@@ -94,6 +94,8 @@ object YouTube {
             }
         }
 
+    fun renewPlayerTransport() = innerTube.renewPlayerTransport()
+
     fun renewMusicSearch(clearResults: Boolean) {
         innerTube.renewMusicTransport()
         if (clearResults) sessionRevision.incrementAndGet()

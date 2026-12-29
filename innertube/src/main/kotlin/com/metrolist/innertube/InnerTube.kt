@@ -43,6 +43,21 @@ class InnerTube {
         musicClient ?: createClient(okhttp3.ConnectionPool(2, 2, java.util.concurrent.TimeUnit.MINUTES))
             .also { musicClient = it }
 
+    private var playerClient: HttpClient? = null
+    private var lastRotation: Long? = null
+    @Synchronized private fun playerTransport(): HttpClient =
+        playerClient ?: createClient(okhttp3.ConnectionPool(2, 2, java.util.concurrent.TimeUnit.MINUTES))
+            .also { playerClient = it }
+
+    @Synchronized internal fun renewPlayerTransport(force: Boolean = false) {
+        val now = System.nanoTime()
+        if (!force && lastRotation?.let { now - it < 5_000_000_000L } == true) return
+        val old = playerClient ?: return
+        playerClient = null
+        lastRotation = now
+        old.close()
+    }
+
     internal fun renewMusicTransport() {
         val old = synchronized(this) {
             val current = musicClient
@@ -72,6 +87,7 @@ class InnerTube {
             httpClient.close()
             httpClient = createClient()
             renewMusicTransport()
+            renewPlayerTransport(force = true)
         }
     
     var proxyAuth: String? = null
@@ -249,7 +265,7 @@ class InnerTube {
         signatureTimestamp: Int?,
         poToken: String? = null,
     ) = withRetry {
-        httpClient.post("player") {
+        playerTransport().post("player") {
             ytClient(client, setLogin = true)
             setBody(
                 PlayerBody(

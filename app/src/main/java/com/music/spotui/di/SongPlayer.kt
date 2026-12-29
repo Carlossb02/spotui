@@ -1438,7 +1438,7 @@ object SongPlayer {
 
     // Called under preloadLock. Jobs wait for one another only on the IO dispatcher.
     private fun prefetchInternal(
-        song: String, context: Context, listed: Boolean, earlier: List<PreloadTurn> = emptyList(),
+        song: String, context: Context, listed: Boolean, earlier: List<PreloadTurn> = emptyList(), previous: String? = null,
     ): PreloadTurn? {
         if (song.isBlank() || clearingPlaybackCache) return null
         val appContext = context.applicationContext
@@ -1452,6 +1452,13 @@ object SongPlayer {
         prefetchInFlight[song] = turn
         val work = scope.launch(start = CoroutineStart.LAZY) {
             try {
+                // Wait outside both pipeline permits. A new queue cancels the changed suffix.
+                if (previous != null && !song.startsWith("yt_ep:")) {
+                    earlier.lastOrNull()?.started?.await()?.let { start ->
+                        val due = start + PreloadTurn.cooldown(expectedDurationMs(previous))
+                        kotlinx.coroutines.delay((due - System.nanoTime() / 1_000_000L).coerceAtLeast(0L))
+                    }
+                }
                 // Recheck actual disk coverage after eviction, not just the last progress event.
                 val ready = preloadStates.value[song]
                 if (ready?.state == "Ready" && ready.target > 0 && ready.cacheKey != null) {
@@ -1491,6 +1498,7 @@ object SongPlayer {
                     // as the first audio bytes. Do not even start it until the
                     // foreground track is genuinely READY (not merely queued).
                     if (!awaitCurrentPlaybackReady(headroomMs = 8_000, lookup = song.takeIf { isNextMusic(it) })) return@prepare null
+                    turn.markStarted()
                     reason = "resolución del enlace"
                     val wakeTag = "spotui:prefetch:" + System.identityHashCode(turn)
                     acquireWakeLock(appContext, wakeTag, 30_000L)
@@ -1711,8 +1719,8 @@ object SongPlayer {
         if (targetSongs.isNotEmpty()) {
             Log.d(TAG, "Preloading next ${targetSongs.size} songs in queue: $targetSongs")
             val turns = mutableListOf<PreloadTurn>()
-            targetSongs.forEach { songUrl ->
-                prefetchInternal(songUrl, context, listed = true, earlier = turns.toList())?.let(turns::add)
+            targetSongs.forEachIndexed { index, songUrl ->
+                prefetchInternal(songUrl, context, listed = true, earlier = turns.toList(), previous = targetSongs.getOrNull(index - 1))?.let(turns::add)
             }
         }
     }
@@ -2039,6 +2047,7 @@ object SongPlayer {
         val videoId = if (song.startsWith("yt_local:")) song.removePrefix("yt_local:")
             else StreamSelections.get(context, song)?.videoId
         YTPlayerUtils.rejectPlaybackUrl(url, videoId)
+        if (song == currentRequest) YouTube.renewPlayerTransport()
         if (streamCache.remove(song, url) || !streamCache.containsKey(song)) {
             if (!videoId.isNullOrBlank()) renewing.put(song, videoId)
             preparedPlayback.remove(song)
@@ -3926,7 +3935,7 @@ object SongPlayer {
             searches[initialText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(initialText, filter) }
             // Background work can wait for edition metadata, avoiding a discarded
             // request when the final query gains an explicit label.
-            if (forPlayback || previewSearch) searches.getValue(searchText).start()
+            if ((forPlayback || previewSearch) && wantExplicit != null) searches.getValue(searchText).start()
             if (combined) videoSearches[initialText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(initialText, YouTube.SearchFilter.FILTER_VIDEO) }
             // Prepare alternatives from known metadata without starting redundant requests.
             val knownPlan = buildPlan(null)

@@ -6,6 +6,11 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 class PlaybackPreloadPipelineTest {
+    @org.junit.Test fun cooldownRespectsShortTracksAndUnknownDurations() {
+        for ((duration, expected) in listOf(null to 30000L, 0L to 30000L, 9000L to 9000L, 180000L to 30000L))
+            org.junit.Assert.assertEquals(expected, PreloadTurn.cooldown(duration))
+    }
+
     @Test fun renewImmediatelyOnceThenBackOff() = runBlocking {
         var requests = 0
         val delays = mutableListOf<Long>()
