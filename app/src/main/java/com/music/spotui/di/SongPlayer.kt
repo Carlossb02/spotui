@@ -3919,11 +3919,14 @@ object SongPlayer {
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) { Log.w(TAG, "Metadata preparation failed", failure); null }
             }
-            searches[searchText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(searchText, filter) }
+            // Metadata can change searchText while the lazy jobs are waiting. Never run
+            // the new query under the old key or send the new text twice.
+            val initialText = searchText
+            searches[initialText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(initialText, filter) }
             // Background work can wait for edition metadata, avoiding a discarded
             // request when the final query gains an explicit label.
             if (forPlayback || previewSearch) searches.getValue(searchText).start()
-            if (combined) videoSearches[searchText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(searchText, YouTube.SearchFilter.FILTER_VIDEO) }
+            if (combined) videoSearches[initialText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(initialText, YouTube.SearchFilter.FILTER_VIDEO) }
             // Prepare alternatives from known metadata without starting redundant requests.
             val knownPlan = buildPlan(null)
             launchPlan(knownPlan)
@@ -4961,6 +4964,9 @@ object SongPlayer {
         else boundState?.playingState?.value == true
     }
 
+    internal fun deferCatalogSearch(): Boolean =
+        isPlaybackStartupBusy() || searchRecovery.remainingMs() > 0 || searchRecovery.deferPreload()
+
     fun isPreparingTrack(): Boolean = playbackResolving && playWhenResolved
     fun isPlaybackStartupBusy(): Boolean = com.music.spotui.audio.PlaybackLoadingPolicy.deferBackgroundWork(
         playWhenResolved, playbackResolving, boundState?.isBuffering?.value == true)
@@ -5595,6 +5601,7 @@ object SongPlayer {
             appendLine("Recuperación de búsqueda: " + (if (searchRecovery.recovering) "pendiente" else "normal") +
                 " · comprobaciones sin respuesta: " + searchRecovery.probeFailures)
             if (searchRecovery.lastRefusal.isNotEmpty()) appendLine("Último rechazo de búsqueda · " + searchRecovery.lastRefusal)
+            appendLine(com.music.spotui.providers.PodcastProvider.catalogReport())
             appendLine(YTPlayerUtils.stageReport())
             if (lastAudioError.isNotEmpty()) appendLine(lastAudioError)
             if (lastAudioIncident.isNotEmpty()) appendLine(lastAudioIncident)

@@ -41,6 +41,8 @@ internal class MusicSearchRecovery(
     private val failures = AtomicLong()
     val failureCount get() = failures.get()
     private val probe = Mutex()
+    // Only sustained traffic is slowed. Primary taps never wait for the background budget.
+    private val recentStarts = java.util.ArrayDeque<Long>()
     private var nextBackground = 0L
     private var nextVariant = 0L
     private var nextAfterRefusal = 0L
@@ -62,13 +64,17 @@ internal class MusicSearchRecovery(
             val sleep = synchronized(this) {
                 val time = now()
                 if (resumeAt.get() > time) return false
+                while (recentStarts.isNotEmpty() && time - recentStarts.first !in 0L until 4000L)
+                    recentStarts.removeFirst()
                 val cautious = time < cautiousUntil
                 val due = maxOf(if (priority) 0L else nextBackground,
                     if (variant) nextVariant else 0L,
                     if (cautious) nextAfterRefusal else 0L)
                 if (due <= time) {
-                    nextVariant = time + 160L
-                    nextBackground = time + if (cautious) 950L else 300L
+                    recentStarts.addLast(time)
+                    val sustained = recentStarts.size >= 5
+                    nextVariant = time + if (sustained) 350L else 160L
+                    nextBackground = time + when { cautious -> 950L; sustained -> 650L; else -> 300L }
                     if (cautious) nextAfterRefusal = time + 250L
                     return true
                 }

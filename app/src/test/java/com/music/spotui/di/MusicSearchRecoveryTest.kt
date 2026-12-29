@@ -5,6 +5,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicSearchRecoveryTest {
+    @Test fun sustainedBackgroundTrafficSlowsDownWithoutHoldingTheFirstTap() = runBlocking {
+        var clock = 0L
+        val guard = MusicSearchRecovery { clock }
+        suspend fun lookup(tap: Boolean = false) =
+            guard.search(tap, pause = { clock += it }) { listOf(clock) }.single()
+        repeat(5) { lookup() }
+        val before = clock
+        assertEquals(before, lookup(true))
+        assertEquals(before + 650L, lookup())
+        clock += 5000L
+        val afterRest = lookup()
+        assertEquals(afterRest + 300L, lookup())
+    }
+
     @Test fun rapidSkipsOnlyDelayColdStartsAndCreditTimeAlreadySpent() {
         var clock = 0L
         val window = MusicSkipWindow { clock }
