@@ -325,7 +325,7 @@ object YTPlayerUtils {
         }
     }
 
-    private fun wasRejected(url: String): Boolean = rejectedMediaUrls.get(url) != null
+    internal fun wasRejected(url: String): Boolean = rejectedMediaUrls.get(url) != null
 
     suspend fun playerResponseForPlayback(
         videoId: String, playlistId: String? = null, audioQuality: AudioQuality,
@@ -353,7 +353,9 @@ object YTPlayerUtils {
                 extract()
             } else first
             result.onSuccess { data ->
-                    renewingVideos.remove(videoId)
+                    // A concurrent preview or an older extraction must not clear
+                    // a newer denial before its replacement has been checked.
+                    if (!skipValidation && key.revision == videoRevisions.get(videoId)) renewingVideos.remove(videoId)
                     val ttl = minOf(60_000L, (data.streamExpiresInSeconds.toLong() - 90L).coerceAtLeast(0L) * 1000L)
                     if (ttl > 0 && data.videoDetails?.videoId == videoId) synchronized(extractionGeneration) {
                         if (epoch == extractionGeneration.get()) playbackCache.put(key,
@@ -580,7 +582,18 @@ object YTPlayerUtils {
         // accepts expired signatures (403/410), forcing a full player restart.
         val checkMusicMedia = !skipValidation && !isPrivatelyOwnedTrack
         if (wasRejected(activeUrl)) return null
-        if ((checkMusicMedia || renewing) && !directVerified &&
+        if (renewing) {
+            // Validate the replacement with the same full GET and range fallback as
+            // Media3, even if a one-byte direct probe previously succeeded.
+            if (!checkedMediaUrls.checked.getOrPut(activeUrl) {
+                val status = confirmMusicOpen(activeUrl)
+                if (status in listOf(401, 403, 404, 410)) {
+                    checkedMediaUrls.denied = true
+                    rejectedMediaUrls.put(activeUrl, Unit)
+                }
+                status in 200..299
+            }) return null
+        } else if (checkMusicMedia && !directVerified &&
             !checkedMediaUrls.checked.getOrPut(activeUrl) {
                 validateStatus(activeUrl, rejectDenied = true) { checkedMediaUrls.denied = true }
             }) return null
@@ -1216,6 +1229,31 @@ object YTPlayerUtils {
             if (languageMatchesUrl(format.copy(url = url), trackLang(format)) && probeDirectAudio(url)) url else null
         }
     } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled } catch (_: Exception) { null }
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun confirmMusicOpen(url: String): Int {
+        val http = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+            .setUserAgent(PLAYBACK_USER_AGENT)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(2_000)
+            .setReadTimeoutMs(2_000)
+        val audio = com.music.spotui.audio.MusicHttpSource(http, http, { 0L }) { true }
+        // Read a prefix only. The request itself has the same bounds as playback.
+        val spec = androidx.media3.datasource.DataSpec.Builder().setUri(url)
+            .setKey(com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(null, url)).build()
+        return try {
+            audio.open(spec)
+            val read = audio.read(ByteArray(1024), 0, 1024)
+            val status = audio.responseCode()
+            if (com.music.spotui.audio.MusicRangePolicy.confirmedOpen(status, read)) status else -1
+        } catch (failure: androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+            failure.responseCode
+        } catch (_: java.io.IOException) {
+            -1
+        } finally {
+            runCatching { audio.close() }
+        }
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)

@@ -2356,7 +2356,7 @@ object SongPlayer {
                     if (sourceCache[song] == "Alternative YouTube" && qualityTierCache[song] == expectedTier &&
                         (streamExpiresAt[song] ?: 0L) > System.currentTimeMillis() + 30_000L &&
                         StreamSelections.get(appContext, song)?.videoId == alt.value) {
-                        streamCache[song]?.let { cached ->
+                        streamCache[song]?.takeUnless(YTPlayerUtils::wasRejected)?.let { cached ->
                             if (forPlayback) {
                                 currentSource = "Alternative YouTube"
                                 currentQuality = qualityCache[song].orEmpty()
@@ -2372,7 +2372,7 @@ object SongPlayer {
                         logResolution("Resolving user alternative YouTube link...")
                     }
                     val playback = resolveYtPlayback("https://www.youtube.com/watch?v=${alt.value}", quality.audioQuality, appContext, forPlayback = forPlayback) ?: run {
-                        if (sharedOverride != null && isNetworkAvailable(appContext)) {
+                        if (sharedOverride != null && renewing.get(song) != alt.value && isNetworkAvailable(appContext)) {
                             failedDriveOverrides[song] = alt.value
                             forgetDriveLink(song, driveLinkKey(song), sharedOverride)
                             return doResolveStreamUrl(song, appContext, forPlayback, metadataLookup,
@@ -2433,7 +2433,7 @@ object SongPlayer {
         expectedTier = matchTier()
         if (!fresh) {
             preparedPlayback.get(song, preparedMatchInput(song, expectedTier), System.currentTimeMillis())?.let { url ->
-                if (streamCache[song] == url && sourceCache[song] == "YouTube") {
+                if (!YTPlayerUtils.wasRejected(url) && streamCache[song] == url && sourceCache[song] == "YouTube") {
                     if (forPlayback) {
                         currentSource = "YouTube"
                         currentQuality = qualityCache[song].orEmpty()
@@ -2466,6 +2466,7 @@ object SongPlayer {
                 qualityTierCache.remove(song)
             }
             suspend fun canOpenCached(url: String): Boolean {
+                if (YTPlayerUtils.wasRejected(url)) return false
                 if (forPlayback || preview || isNextMusic(song) || !networkAvailable) return true
                 val key = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(flacSpotifyId, url)
                 return runCatching {
@@ -3919,11 +3920,14 @@ object SongPlayer {
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: Exception) { Log.w(TAG, "Metadata preparation failed", failure); null }
             }
-            searches[searchText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(searchText, filter) }
+            // Metadata can change searchText while the lazy jobs are waiting. Never run
+            // the new query under the old key or send the new text twice.
+            val initialText = searchText
+            searches[initialText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(initialText, filter) }
             // Background work can wait for edition metadata, avoiding a discarded
             // request when the final query gains an explicit label.
             if (forPlayback || previewSearch) searches.getValue(searchText).start()
-            if (combined) videoSearches[searchText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(searchText, YouTube.SearchFilter.FILTER_VIDEO) }
+            if (combined) videoSearches[initialText] = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) { searchHits(initialText, YouTube.SearchFilter.FILTER_VIDEO) }
             // Prepare alternatives from known metadata without starting redundant requests.
             val knownPlan = buildPlan(null)
             launchPlan(knownPlan)
@@ -4618,7 +4622,9 @@ object SongPlayer {
         }
         try {
             val savedVideo = savedLink?.videoId
-            val renewal = if (fresh || savedVideo != null) null else renewing.get(query)
+            // The same tap already selected this recording. A rejected CDN signature
+            // is not a new play, even in search-each-time mode.
+            val renewal = if (savedVideo != null) null else renewing.get(query)
             if (renewal != null && StreamSelections.get(appContext, query)?.videoId == renewal) {
                 tryIds(listOf(renewal))?.let { return commitChoice(it, "Automatic", expectedDurationMs(query)) }
             }
@@ -4960,6 +4966,9 @@ object SongPlayer {
         return if (Looper.myLooper() == Looper.getMainLooper()) player?.isPlaying ?: false
         else boundState?.playingState?.value == true
     }
+
+    internal fun deferCatalogSearch(): Boolean =
+        isPlaybackStartupBusy() || searchRecovery.remainingMs() > 0 || searchRecovery.deferPreload()
 
     fun isPreparingTrack(): Boolean = playbackResolving && playWhenResolved
     fun isPlaybackStartupBusy(): Boolean = com.music.spotui.audio.PlaybackLoadingPolicy.deferBackgroundWork(
@@ -5595,6 +5604,7 @@ object SongPlayer {
             appendLine("Recuperación de búsqueda: " + (if (searchRecovery.recovering) "pendiente" else "normal") +
                 " · comprobaciones sin respuesta: " + searchRecovery.probeFailures)
             if (searchRecovery.lastRefusal.isNotEmpty()) appendLine("Último rechazo de búsqueda · " + searchRecovery.lastRefusal)
+            appendLine(com.music.spotui.providers.PodcastProvider.catalogReport())
             appendLine(YTPlayerUtils.stageReport())
             if (lastAudioError.isNotEmpty()) appendLine(lastAudioError)
             if (lastAudioIncident.isNotEmpty()) appendLine(lastAudioIncident)

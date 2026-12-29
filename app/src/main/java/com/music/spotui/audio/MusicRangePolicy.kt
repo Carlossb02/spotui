@@ -1,6 +1,11 @@
 package com.music.spotui.audio
 
 internal object MusicRangePolicy {
+    // A one-byte range or a timed-out probe is not evidence that the actual
+    // playback request can read audio after the CDN refused a previous URL.
+    fun confirmedOpen(status: Int, bytesRead: Int): Boolean =
+        status in 200..299 && bytesRead > 0
+
     fun initialHeader(position: Long, length: Long, size: Long?, hasRange: Boolean): String? {
         if (position != 0L || length != -1L || hasRange) return null
         return if (size != null && size > 0) "bytes=0-" + (size - 1) else "bytes=0-"

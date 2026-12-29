@@ -117,8 +117,7 @@ object PodcastProvider {
                 return@withContext PodcastModel(id = id, name = name, publisher = "", coverUri = "")
             }
             val exact = withTimeoutOrNull(7_000L) {
-                YouTube.search(episodeTitle, YouTube.SearchFilter.FILTER_EPISODE)
-                    .getOrNull()?.items.orEmpty()
+                catalogSearch(episodeTitle, YouTube.SearchFilter.FILTER_EPISODE).orEmpty()
                     .filterIsInstance<EpisodeItem>()
                     .firstOrNull { it.id == videoId && !it.podcast?.id.isNullOrBlank() }
             } ?: return@withContext null
@@ -135,8 +134,7 @@ object PodcastProvider {
      * independent episode search used by searchPodcasts(). */
     suspend fun findShowForAutofill(name: String): PodcastModel? = withContext(Dispatchers.IO) {
         if (name.isBlank() || name == "Podcast") return@withContext null
-        val candidates = YouTube.search(name, YouTube.SearchFilter.FILTER_PODCAST)
-            .getOrNull()?.items.orEmpty().mapNotNull { itemToShow(it) }
+        val candidates = catalogSearch(name, YouTube.SearchFilter.FILTER_PODCAST).orEmpty().mapNotNull { itemToShow(it) }
         candidates.maxByOrNull { podcastNameScore(name, it.name) }
             ?.takeIf { podcastNameScore(name, it.name) >= 70 }
     }
@@ -192,9 +190,7 @@ object PodcastProvider {
     /** Discover a playable show using YouTube Music only. */
     private suspend fun resolveCuratedPodcast(query: String): PodcastModel? {
         suspend fun search(q: String, filter: YouTube.SearchFilter): List<PodcastModel> {
-            val items = YouTube.search(q, filter, podcastCatalog = true)
-                .onFailure { Log.w(TAG, "YouTube podcast search failed for '$q'", it) }
-                .getOrNull()?.items.orEmpty()
+            val items = catalogSearch(q, filter).orEmpty()
             return items.mapNotNull { item ->
                 val show = itemToShow(item) ?: return@mapNotNull null
                 val realId = show.id.removePrefix(YOUTUBE_PODCAST_PREFIX)
@@ -678,6 +674,16 @@ object PodcastProvider {
     // API pública
     // ------------------------------------------------------------------
 
+    private val traffic = PodcastSearchTraffic<List<YTItem>>(
+        busy = { com.music.spotui.di.SongPlayer.deferCatalogSearch() }
+    )
+    internal fun catalogReport() = traffic.report()
+
+    private suspend fun catalogSearch(query: String, filter: YouTube.SearchFilter) =
+        traffic.lookup(query, filter.value, YouTube.searchSession) {
+            YouTube.search(query, filter, podcastCatalog = true).map { it.items }
+        }
+
     // Never use general search results as episodes or infer shows from names.
     // Ask for the mixed results only if the show-specific page missed the query.
     internal suspend fun catalogPages(
@@ -710,7 +716,7 @@ object PodcastProvider {
             val episodes = mutableListOf<SongsModel>()
 
             val pages = catalogPages(query) { filter ->
-                YouTube.search(query, filter, podcastCatalog = true).getOrNull()?.items
+                catalogSearch(query, filter)
             }
             for (items in pages) {
                 for (item in items) {
@@ -1136,15 +1142,14 @@ object PodcastProvider {
 
         send(snapshot()) // Fast cached result, before network lookups.
 
-        // All categories search concurrently; bounded concurrency avoids overloading APIs.
-        val semaphore = Semaphore(6)
+        // Keep at most one home lookup pending ahead of interactive catalogue work.
+        val semaphore = Semaphore(1)
         coroutineScope {
             if (forceRefresh || System.currentTimeMillis() - discovered.first > VERIFIED_SHOW_TTL_MS) {
                 launch(Dispatchers.IO) {
                     semaphore.withPermit {
                         val items = withTimeoutOrNull(6_000L) {
-                            YouTube.search("podcasts en español", YouTube.SearchFilter.FILTER_PODCAST)
-                                .getOrNull()?.items
+                            catalogSearch("podcasts en español", YouTube.SearchFilter.FILTER_PODCAST)
                         }.orEmpty()
                         val fresh = items.mapNotNull(::itemToShow).distinctBy { it.id }
                         if (fresh.isNotEmpty()) {

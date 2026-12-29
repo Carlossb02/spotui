@@ -415,6 +415,9 @@ class Api @Inject constructor(
             }
 
             val podcastJob = if (includePodcasts) launch {
+                // Local matches and Spotify results are immediate. Avoid sending each
+                // partially typed music query to the podcast catalogue as well.
+                kotlinx.coroutines.delay(450L)
                 try {
                     val youtubeResults = withTimeoutOrNull(4_000L) {
                         com.music.spotui.providers.PodcastProvider.searchPodcasts(query)
