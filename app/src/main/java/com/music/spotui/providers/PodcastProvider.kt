@@ -260,36 +260,31 @@ object PodcastProvider {
         )
     }
 
-    private fun itemToShow(item: YTItem): PodcastModel? {
-        val show = when (item) {
-            is PodcastItem -> PodcastModel(
-                id = if (item.id.startsWith(YOUTUBE_PODCAST_PREFIX)) item.id else "$YOUTUBE_PODCAST_PREFIX${item.id}",
-                name = item.title,
-                publisher = item.author?.name.orEmpty(),
-                coverUri = item.thumbnail.orEmpty()
-            )
-
-            is PlaylistItem -> if (item.isPodcast || item.id.startsWith(PODCAST_BROWSE_PREFIX) || item.id.startsWith("MPSP")) {
-                PodcastModel(
-                    id = if (item.id.startsWith(YOUTUBE_PODCAST_PREFIX)) item.id else "$YOUTUBE_PODCAST_PREFIX${item.id}",
-                    name = item.title,
-                    publisher = item.author?.name.orEmpty(),
-                    coverUri = item.thumbnail.orEmpty()
-                )
-            } else null
-
-            else -> null
-        }
-
-        if (show != null) {
-            val lowerName = show.name.lowercase()
-            val lowerPub = show.publisher.lowercase()
-            val musicKeywords = listOf("music", "cancion", "canción", "álbum", "album", "mezcla", "reggaeton", "pop español", "éxitos", "musica")
-            if (musicKeywords.any { lowerName.contains(it) || lowerPub.contains(it) }) {
-                return null
+    // Only the show endpoint (or a typed episode's parent) can introduce a programme.
+    // In particular a raw PL id, a channel name or the word "podcast" proves nothing.
+    internal fun itemToShow(item: YTItem): PodcastModel? {
+        val id = item.id.removePrefix(YOUTUBE_PODCAST_PREFIX)
+        if (item.title.isBlank() || id.isBlank() || id.startsWith("UC") || id.startsWith("VL")) return null
+        val publisher = when (item) {
+            is PodcastItem -> item.author?.name
+            is PlaylistItem -> {
+                if (!id.startsWith(PODCAST_BROWSE_PREFIX)) return null
+                item.author?.name
             }
+            else -> return null
         }
-        return show
+        return PodcastModel(YOUTUBE_PODCAST_PREFIX + podcastBrowseId(id), item.title,
+            publisher.orEmpty(), item.thumbnail.orEmpty())
+    }
+
+    private val episodeVideoId = Regex("[a-zA-Z0-9_-]{11}")
+
+    internal fun episodeParent(item: EpisodeItem): PodcastModel? {
+        val parent = item.podcast ?: return null
+        if (!parent.id.startsWith(PODCAST_BROWSE_PREFIX) || parent.name.isBlank() ||
+            !episodeVideoId.matches(item.id)) return null
+        return PodcastModel(YOUTUBE_PODCAST_PREFIX + parent.id, parent.name,
+            item.author?.name.orEmpty(), item.thumbnail)
     }
 
     // ------------------------------------------------------------------
@@ -703,19 +698,25 @@ object PodcastProvider {
 
             val pages = coroutineScope {
                 filters.map { filter -> async {
-                    YouTube.search(query, filter)
-                        .onFailure { Log.e(TAG, "Search FAILED: $query", it) }
-                        .getOrNull()?.items.orEmpty()
+                    // A slow episode lookup must not discard the completed show results.
+                    withTimeoutOrNull(3_500L) {
+                        YouTube.search(query, filter)
+                            .onFailure { Log.e(TAG, "Podcast search failed", it) }
+                            .getOrNull()?.items
+                    }.orEmpty()
                 } }.awaitAll()
             }
             for (items in pages) {
                 for (item in items) {
-                    if (item is EpisodeItem) episodes.add(episodeToSong(item))
-                    else itemToShow(item)?.let(shows::add)
+                    if (item is EpisodeItem) {
+                        val parent = episodeParent(item) ?: continue
+                        episodes.add(episodeToSong(item))
+                        if (PodcastDiscoveryPolicy.relevantShow(query, parent.name)) shows.add(parent)
+                    } else itemToShow(item)?.let(shows::add)
                 }
             }
 
-            val distinctShows = shows.distinctBy { it.id }
+            val distinctShows = shows.sortedByDescending { it.publisher.isNotBlank() }.distinctBy { it.id }
             val distinctEpisodes = episodes.distinctBy { it.id }
 
             distinctShows to distinctEpisodes
@@ -1066,6 +1067,8 @@ object PodcastProvider {
             .apply()
     }
 
+    @Volatile private var discovered: Pair<Long, List<PodcastModel>> = 0L to emptyList()
+
     fun getYouTubePodcastsFeedFlow(forceRefresh: Boolean = false): kotlinx.coroutines.flow.Flow<com.music.spotui.data.entity.PodcastFeedModel> = channelFlow {
         if (forceRefresh) showSearchCache.clear()
         val chartSections = SpanishPodcastChart.homeSections()
@@ -1115,7 +1118,14 @@ object PodcastProvider {
                     shows = shows.distinctBy { it.id }
                 )
             }
-            return com.music.spotui.data.entity.PodcastFeedModel(sections = sections)
+            val known = sections.flatMap { it.shows }
+            val extra = discovered.second.filterNot { candidate ->
+                known.any { it.id == candidate.id || PodcastDiscoveryPolicy.showTitleMatches(it.name, candidate.name) }
+            }
+            val visible = sections.toMutableList()
+            if (extra.isNotEmpty()) visible.add(minOf(1, visible.size),
+                com.music.spotui.data.entity.PodcastSectionModel(title = "Descubre en YouTube Music", shows = extra))
+            return com.music.spotui.data.entity.PodcastFeedModel(sections = visible)
         }
 
         send(snapshot()) // Fast cached result, before network lookups.
@@ -1123,6 +1133,21 @@ object PodcastProvider {
         // All categories search concurrently; bounded concurrency avoids overloading APIs.
         val semaphore = Semaphore(6)
         coroutineScope {
+            if (forceRefresh || System.currentTimeMillis() - discovered.first > VERIFIED_SHOW_TTL_MS) {
+                launch(Dispatchers.IO) {
+                    semaphore.withPermit {
+                        val items = withTimeoutOrNull(6_000L) {
+                            YouTube.search("podcasts en español", YouTube.SearchFilter.FILTER_PODCAST)
+                                .getOrNull()?.items
+                        }.orEmpty()
+                        val fresh = items.mapNotNull(::itemToShow).distinctBy { it.id }
+                        if (fresh.isNotEmpty()) {
+                            discovered = System.currentTimeMillis() to fresh
+                            send(snapshot())
+                        }
+                    }
+                }
+            }
             queries.filterNot { resolved.containsKey(it) }.map { query ->
                 async(Dispatchers.IO) {
                     semaphore.withPermit {

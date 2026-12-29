@@ -260,6 +260,7 @@ object SongPlayer {
         }
         synchronized(resolutionCacheLock) {
             resolutionCacheGeneration++
+            podcastPlayback.clear()
             streamCache.clear()
             preparedPlayback.clear()
             queuedAudio.clear()
@@ -324,6 +325,7 @@ object SongPlayer {
                     preloads.joinAll()
                     currentFill?.cancelAndJoin()
                     streamResolutions.cancelAllAndJoin()
+                    podcastPlayback.cancelAllAndJoin()
                     // Downloads may share a raw search: their old results cannot refill the new cache generation.
                     clearCaches(app)
                     YTPlayerUtils.clearExtractionCache()
@@ -353,6 +355,7 @@ object SongPlayer {
         val appContext = context.applicationContext
         // Quality changes intentionally replace an old-quality pending resolution.
         streamResolutions.cancelAll()
+        podcastPlayback.cancelAll()
         clearCaches(appContext)
         val currentSong = loadedQuery ?: currentRequest
         if (currentSong.isNotBlank()) {
@@ -708,8 +711,9 @@ object SongPlayer {
     }
 
     fun invalidateResolvedStream(song: String, preserveMedia:Boolean=false) {
+        podcastPlayback.invalidate(song)
         // A track edit must not cancel unrelated queue or story work.
-        val video = appCtx?.let { StreamSelections.get(it, song)?.videoId }
+        val video = PodcastPlayback.videoId(song) ?: appCtx?.let { StreamSelections.get(it, song)?.videoId }
             ?: videoIdFromYouTubeLink(song) ?: song.removePrefix("yt_local:").takeIf { song.startsWith("yt_local:") }
         if (!video.isNullOrBlank()) YTPlayerUtils.invalidateRecording(video)
         resolvedLengths.remove(song)
@@ -1172,7 +1176,7 @@ object SongPlayer {
             return
         }
 
-        if (webPlayerEnabled &&
+        if (!song.startsWith("yt_ep:") && webPlayerEnabled &&
             // Manual source overrides must win over Spotify Web Playback too.
             manualOverride == null &&
             com.music.spotui.data.preferences.isWebPlaybackEnabled(appContext) &&
@@ -1983,12 +1987,54 @@ object SongPlayer {
     private var measuredStartupGeneration = -1L
     private val skipWindow = MusicSkipWindow()
     private val queueSearchRounds = QueueSearchRounds<SongItem>()
+    private val podcastPlayback = PodcastPlayback<YTPlayerUtils.PlaybackData>(
+        scope, ttlSeconds = { it.streamExpiresInSeconds.toLong() }
+    )
+
+    private suspend fun episodeAudio(query: String, context: Context,
+        quality: com.metrolist.music.constants.AudioQuality, active: Boolean
+    ): YTPlayerUtils.PlaybackData? = podcastPlayback.resolve(query, quality.name, active) { id ->
+        YTPlayerUtils.playerResponseForPlayback(
+            videoId = id, audioQuality = quality,
+            connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager,
+            skipValidation = true,
+        ).getOrNull()
+    }
+
+    private suspend fun resolveEpisode(query: String, context: Context, foreground: Boolean, preview: Boolean): String? {
+        if (foreground && currentRequest == query) {
+            boundState?.updateResolveError(null)
+            updateResolveStatus(true, "Cargando audio del episodio original...")
+        }
+        val quality = com.music.spotui.data.preferences.currentStreamingQuality(context)
+        val data = episodeAudio(query, context, quality.audioQuality, foreground || preview) ?: run {
+            if (foreground && currentRequest == query)
+                boundState?.updateResolveError("No se pudo cargar el audio de este episodio.")
+            return null
+        }
+        data.format.contentLength?.let { resolvedLengths[query] = it }
+        rememberYouTubeGain(context, query, data.streamUrl,
+            data.audioConfig?.loudnessDb ?: data.format.loudnessDb, data.audioConfig?.perceptualLoudnessDb)
+        if (foreground && currentRequest == query) {
+            currentSource = "YouTube podcast"
+            currentQuality = (data.format.bitrate / 1000).toString() + " kbps"
+            boundState?.updateResolveDetailNote(currentSource + " · " + currentQuality)
+            updateResolveStatus(false)
+        }
+        return data.streamUrl
+    }
+
     private val streamResolutions = com.music.spotui.util.SharedWork<String, String?>(scope)
 
     // Only retire the rejected CDN signature. Never reset a choice, override, or Drive link.
     private val renewing = com.music.spotui.util.ExpiringLruCache<String, String>(16, 90_000L)
     internal fun rejectSignedAudio(song: String, url: String, context: Context): Boolean {
         if (!uriIsYoutubeAudio(url)) return false
+        if (song.startsWith("yt_ep:")) {
+            podcastPlayback.invalidate(song) { it.streamUrl == url }
+            YTPlayerUtils.rejectPlaybackUrl(url, PodcastPlayback.videoId(song))
+            return true
+        }
         if (queuedAudio.get(song)?.url == url) queuedAudio.remove(song)
         val videoId = if (song.startsWith("yt_local:")) song.removePrefix("yt_local:")
             else StreamSelections.get(context, song)?.videoId
@@ -2030,10 +2076,11 @@ object SongPlayer {
             }
             return song
         }
+        if (song.startsWith("yt_ep:")) return resolveEpisode(song, appContext, forPlayback, preview)
+        if (song.startsWith("episode:")) return null // Handled by the Spotify episode player.
         val fresh = !com.music.spotui.data.preferences.useSongLinks(appContext) &&
-            !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) &&
             !song.startsWith("yt_local:") && videoIdFromYouTubeLink(song) == null
-        if ((forPlayback || preview) && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)) {
+        if (forPlayback || preview) {
             cachedQueueAudio(song, appContext)?.let { ready ->
                 if (!forPlayback) return ready.url
                 queueSearchRounds.remove(song)
@@ -2069,8 +2116,7 @@ object SongPlayer {
                 val retry = attempt > 0
                 if (retry) acquireWakeLock(appContext, "spotui:retry_resolve", 15_000L)
                 val value = try {
-                    if (retry) delay(if (com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song))
-                        1000L * attempt else musicRetryDelay(attempt, previousCost))
+                    if (retry) delay(musicRetryDelay(attempt, previousCost))
                     val start = android.os.SystemClock.elapsedRealtime()
                     try {
                         // Preserve one independent final search if every candidate failed.
@@ -2089,9 +2135,8 @@ object SongPlayer {
                     null
                 } finally { if (retry) releaseWakeLock("spotui:retry_resolve") }
                 if (value != null) return@withResolutionPreparation value
-                if ((searchRecovery.remainingMs() > 0 ||
-                        (!forPlayback && !preview && searchRecovery.deferPreload())) &&
-                    !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song))
+                if (searchRecovery.remainingMs() > 0 ||
+                    (!forPlayback && !preview && searchRecovery.deferPreload()))
                     return@withResolutionPreparation null
                 attempt++
             }
@@ -2106,7 +2151,7 @@ object SongPlayer {
             }
             val value = if (preview) {
                 searchRecovery.recover(active = { true }, lookup = ::lookup)
-            } else if (!forPlayback || com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)) {
+            } else if (!forPlayback) {
                 lookup()
             } else searchRecovery.recover(
                 active = { currentRequest == song && playWhenResolved },
@@ -2155,8 +2200,7 @@ object SongPlayer {
                 )
             }
             if (value == null && forPlayback && currentRequest == song &&
-                playWhenResolved && searchRecovery.remainingMs() > 0 &&
-                !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song)) {
+                playWhenResolved && searchRecovery.remainingMs() > 0) {
                 boundState?.updateResolveError(searchRecovery.lastResponse)
             }
             if (value != null && forPlayback && currentRequest == song) {
@@ -2190,8 +2234,12 @@ object SongPlayer {
     internal suspend fun resolveCollectionStory(song: com.music.spotui.data.entity.SongsModel, context: Context,
         rejectedUrl: String? = null, activePreview: Boolean = true): String? {
         val url = song.url
-        val interactive = activePreview && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(url)
-        val alternative = if (url.startsWith("yt_ep:")) null else
+        if (com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(url)) {
+            if (rejectedUrl != null) rejectSignedAudio(url, rejectedUrl, context)
+            return resolveStreamUrl(url, context, preview = activePreview)
+        }
+        val interactive = activePreview
+        val alternative =
             com.music.spotui.data.preferences.getAlternativeStream(
                 context, com.music.spotui.data.preferences.alternativeStreamKey(song),
             )
@@ -2255,7 +2303,7 @@ object SongPlayer {
             return playback.streamUrl
         }
         val savedLink = driveLink(song)?.takeUnless { it.videoId == failedManualVideo || (fresh && !it.manual) }
-        val matcherVersion = if (song.startsWith("yt_ep:")) "audio-v5-uncensored" else "audio-v9-recording-duration"
+        val matcherVersion = "audio-v9-recording-duration"
         fun matchTier() = "${quality.name}:$matcherVersion:${explicitRegistry[song] ?: "unknown"}" +
             matchCacheVersion(song) + (savedLink?.videoId?.let { "|drive:$it" } ?: "")
         var expectedTier = matchTier()
@@ -2275,56 +2323,6 @@ object SongPlayer {
             boundState?.updateResolveError(null)
             updateResolveStatus(true, "Checking alternative source...")
         }
-        // Podcast audio must bypass all music matching and lossless providers.
-        // Resolve the exact YouTube video belonging to this episode, not a
-        // similarly named music track from the provider priority list.
-        if (song.startsWith("yt_ep:")) {
-            // Reuse ONLY this exact episode's still-live, quality-matched signed URL.
-            // A playlist revisit used to redo PoToken / YouTube / NewPipe even when
-            // the previous successful resolution was seconds old.
-            val cachedPodcast = streamCache[song]
-            val podcastExpires = streamExpiresAt[song] ?: 0L
-            val now = System.currentTimeMillis()
-            if (cachedPodcast != null && podcastExpires > now + 30_000L &&
-                qualityTierCache[song] == expectedTier) {
-                if (forPlayback) {
-                    currentSource = sourceCache[song] ?: "YouTube podcast"
-                    currentQuality = qualityCache[song].orEmpty()
-                    boundState?.updateResolveDetailNote("Source: $currentSource • Format: $currentQuality (valid episode cache)")
-                    updateResolveStatus(false)
-                }
-                Log.i("SpotidroidStartup", "podcast exact-ID signed URL reused, remaining=${(podcastExpires - now) / 1000}s")
-                return cachedPodcast
-            }
-            // Expired signed CDN URLs must never be handed to Media3 again.
-            streamCache.remove(song)
-            streamExpiresAt.remove(song)
-            if (forPlayback) updateResolveStatus(true, "Cargando audio del episodio original...")
-            val podcastAudio = resolveYtPlayback(song, quality.audioQuality, appContext, forPlayback)
-                ?: return null
-            val url = podcastAudio.streamUrl
-            rememberYouTubeGain(appContext, song, podcastAudio.streamUrl,
-                podcastAudio.audioConfig?.loudnessDb ?: podcastAudio.format.loudnessDb,
-                podcastAudio.audioConfig?.perceptualLoudnessDb)
-            val qualityLabel = "${podcastAudio.format.bitrate / 1000} kbps"
-            streamCache[song] = url
-            streamExpiresAt[song] = System.currentTimeMillis() +
-                ((podcastAudio.streamExpiresInSeconds.toLong() - 90L).coerceIn(60L, 21_600L) * 1000L)
-            sourceCache[song] = "YouTube podcast"
-            qualityCache[song] = qualityLabel
-            qualityTierCache[song] = expectedTier
-            // Do not persist a signed podcast URL: YouTube may revoke it
-            // independently of the advertised expiry time.
-            if (forPlayback) {
-                currentSource = "YouTube podcast"
-                currentQuality = qualityLabel
-                updateResolveStatus(false)
-            }
-            return url
-        }
-
-        // User overrides and provider caches apply to music only, never a
-        // yt_ep: recording whose YouTube video ID is already authoritative.
         val originalAlternative = localAlternativeStreamForPlayback(song, appContext)
             ?.takeUnless { it.isYouTube && (it.value == failedManualVideo || it.value == failedDriveOverrides[song]) }
         val sharedOverride = savedLink?.takeIf { it.manual && originalAlternative?.isLocal != true }
@@ -2606,7 +2604,8 @@ object SongPlayer {
     }
 
     private fun sharedManualLink(song: String, context: Context): Boolean =
-        isNetworkAvailable(context) && driveLink(song)?.manual == true &&
+        !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song) &&
+            isNetworkAvailable(context) && driveLink(song)?.manual == true &&
             localAlternativeStreamForPlayback(song, context)?.isLocal != true
 
     private fun alternativeStreamForPlayback(
@@ -2973,7 +2972,7 @@ object SongPlayer {
                 }
                 if (!ok && attempt < 3) delay(1000L)
             }
-            if(ok) {
+            if (ok && !com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(song.url)) {
                 updateDownloadEntry(song.url){it.copy(stage=DownloadStage.LYRICS)}
                 try {cacheDownloadedLyrics(song)} catch(cancelled:CancellationException){throw cancelled}
                 catch(error:Exception){Log.w(TAG,"Audio saved; lyrics unavailable for ${song.title}",error)}
@@ -3003,12 +3002,13 @@ object SongPlayer {
     ): Boolean {
         val dlQuality = com.music.spotui.data.preferences.getDownloadQuality(appContext)
         val losslessDownloading = losslessStreaming
-        registerTracksForResolution(listOf(song))
-        val query=song.url
-        val alt=alternativeStreamForPlayback(query,appContext)
-        val chosenVideo=com.music.spotui.audio.DownloadRecordingPolicy.videoId(alt,StreamSelections.get(appContext,query)?.videoId)
+        val query = song.url
+        val episode = com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(query)
+        if (!episode) registerTracksForResolution(listOf(song))
+        val alt = if (episode) null else alternativeStreamForPlayback(query,appContext)
+        val chosenVideo = if (episode) null else com.music.spotui.audio.DownloadRecordingPolicy.videoId(alt,StreamSelections.get(appContext,query)?.videoId)
 
-        if (alt==null && chosenVideo==null && (dlQuality.lossless || losslessDownloading)) {
+        if (!episode && alt == null && chosenVideo == null && (dlQuality.lossless || losslessDownloading)) {
             val flacOk = kotlinx.coroutines.withTimeoutOrNull(45_000) {
                 runCatching { downloadLosslessTrackToFile(song, appContext) }.getOrDefault(false)
             } ?: false
@@ -3055,13 +3055,15 @@ object SongPlayer {
             return true
         }
 
-        val targetQuery = com.music.spotui.audio.DownloadRecordingPolicy.exactQuery(query,chosenVideo)
-        val playback = resolveYtPlayback(targetQuery, dlQuality.audioQuality, appContext) ?: run {
+        val targetQuery = if (episode) query else com.music.spotui.audio.DownloadRecordingPolicy.exactQuery(query,chosenVideo)
+        val playback = (if (episode) episodeAudio(query, appContext, dlQuality.audioQuality, active = false)
+            else resolveYtPlayback(targetQuery, dlQuality.audioQuality, appContext)) ?: run {
             lastDownloadError = "Couldn't resolve a stream"
             return false
         }
 
         if (!httpDownloadRanged(playback.streamUrl, tmpFile, song.url)) {
+            if (episode) rejectSignedAudio(query, playback.streamUrl, appContext)
             runCatching { tmpFile.delete() }
             return false
         }
@@ -3072,7 +3074,11 @@ object SongPlayer {
             return false
         }
         com.music.spotui.data.preferences.addDownload(appContext, song, outFile.absolutePath)
-        (chosenVideo ?: StreamSelections.get(appContext,targetQuery)?.videoId)?.let {StreamSelections.resolved(appContext,query,it,"Download")}
+        if (!episode) {
+            (chosenVideo ?: StreamSelections.get(appContext, targetQuery)?.videoId)?.let {
+                StreamSelections.resolved(appContext, query, it, "Download")
+            }
+        }
         rememberYouTubeGain(
             appContext, song.url, android.net.Uri.fromFile(outFile).toString(),
             playback.audioConfig?.loudnessDb ?: playback.format.loudnessDb,
@@ -4543,23 +4549,6 @@ object SongPlayer {
                 streamDurationMs = referenceDurationMs?.let { streamDurationMs(resolved.second) })
             return resolved.second
         }
-        val isPodcast = query.startsWith("yt_ep:")
-        val epVideoId = if (isPodcast) {
-            query.removePrefix("yt_ep:").substringBefore('|').takeIf { it.isNotBlank() }
-        } else null
-
-        if (isPodcast) {
-            // An episode is an immutable recording identity. Never substitute a
-            // similarly titled song/video; that causes wrong audio and wrong duration.
-            if (epVideoId.isNullOrBlank() || !epVideoId.matches(youtubeIdRegex)) {
-                lastYtFailureReason = "Invalid podcast YouTube ID"
-                return null
-            }
-            val result = tryIds(listOf(epVideoId), skipValidation = true)
-            if (result == null) lastYtFailureReason = "Podcast audio unavailable for $epVideoId"
-            return result?.let { commitChoice(it, "Exact YouTube link / episode") }
-        }
-
         // An explicit YouTube URL (including watch URLs with list/index parameters) is a
         // user-selected video, not a search query. Resolve that exact video ID first and do
         // not silently replace it with a different search result if stream resolution fails.
@@ -4567,7 +4556,7 @@ object SongPlayer {
         // return an unrelated video and makes playlist links appear to open the wrong item.
         val isExplicitYouTubeLink = (query.contains("youtube.com", ignoreCase = true) ||
                 query.contains("youtu.be", ignoreCase = true) ||
-                query.contains("youtube-nocookie.com", ignoreCase = true)) && !isPodcast
+                query.contains("youtube-nocookie.com", ignoreCase = true))
         if (isExplicitYouTubeLink) {
             val directVideoId = videoIdFromYouTubeLink(query)
             if (directVideoId.isNullOrBlank()) {
@@ -5183,6 +5172,7 @@ object SongPlayer {
         preloadStates.value = emptyMap()
         prefetchJobs.values.forEach { it.cancel() }
         streamResolutions.cancelAll()
+        podcastPlayback.cancelAll()
         val downloads = synchronized(downloadLock) {
             downloadBatches.values.toList() + downloadJobs.values.toList()
         }

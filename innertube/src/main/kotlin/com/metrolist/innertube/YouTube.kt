@@ -181,8 +181,8 @@ object YouTube {
         companion object {
             val FILTER_SONG = SearchFilter("EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D")
             val FILTER_VIDEO = SearchFilter("EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D")
-            val FILTER_PODCAST = SearchFilter("EgWKAQIoAWoKEAkQBRAKEAMQBA%3D%3D")
-            val FILTER_EPISODE = SearchFilter("EgWKAQIsAWoKEAkQBRAKEAMQBA%3D%3D")
+            val FILTER_PODCAST = SearchFilter("EgWKAQJQAWoMEA4QChADEAQQCRAF")
+            val FILTER_EPISODE = SearchFilter("EgWKAQJIAWoMEA4QChADEAQQCRAF")
         }
     }
 
