@@ -84,6 +84,9 @@ import com.bumptech.glide.integration.compose.placeholder
 import com.music.spotui.R
 import com.music.spotui.data.api.Response
 import com.music.spotui.data.entity.SongsModel
+import com.music.spotui.data.preferences.PodcastResumeStore
+import com.music.spotui.ui.components.ShowEpisodeContent
+import com.music.spotui.ui.components.episodeDisplayOrder
 import com.music.spotui.data.preferences.ShowSortOption
 import com.music.spotui.data.preferences.SubscribedPodcastPref
 import com.music.spotui.data.preferences.getShowSortOption
@@ -155,8 +158,21 @@ fun ShowScreen(navController: NavController, showId: String, showName: String = 
         }
     }
 
-    val displayedEpisodes = remember(filteredEpisodes, visibleCount) {
-        filteredEpisodes.take(visibleCount)
+    LaunchedEffect(context) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { PodcastResumeStore.ensureLoaded(context) }
+    }
+    val recentKeys by PodcastResumeStore.visibleKeys.collectAsState()
+    val resumeIndex = remember(filteredEpisodes, recentKeys, searchQuery) {
+        if (searchQuery.isNotBlank()) -1 else {
+            val positions = filteredEpisodes.indices.associateBy { PodcastResumeStore.episodeKey(filteredEpisodes[it].url) }
+            recentKeys.firstNotNullOfOrNull { key -> positions[key]?.takeIf {
+                (PodcastResumeStore.observeEpisode(key).value?.positionMs ?: 0L) > 0L
+            } } ?: -1
+        }
+    }
+    // Only the presentation changes. The queue, chapter jumps and selected index keep the user's sort.
+    val displayOrder = remember(filteredEpisodes.size, visibleCount, resumeIndex) {
+        episodeDisplayOrder(filteredEpisodes.size, visibleCount, resumeIndex)
     }
     val listState = rememberLazyListState()
     val collapsedTitle = com.music.spotui.ui.components.rememberCollectionTitleState(listState, "podcast_header")
@@ -270,6 +286,17 @@ fun ShowScreen(navController: NavController, showId: String, showName: String = 
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val podimo = remember(resolvedPublisher, displayShowTitle, episodes.firstOrNull()?.singer) {
+                        Regex("(?i)\\bpodimo\\b").containsMatchIn(
+                            resolvedPublisher + " " + displayShowTitle + " " + episodes.firstOrNull()?.singer.orEmpty())
+                    }
+                    if (podimo) {
+                        Spacer(Modifier.height(6.dp))
+                        androidx.compose.foundation.Image(
+                            androidx.compose.ui.res.painterResource(com.music.spotui.R.drawable.podimo_brand),
+                            "Podimo", Modifier.size(26.dp).clip(RoundedCornerShape(6.dp))
+                        )
+                    }
                     if (resolvedPublisher.isNotBlank()) {
                         Spacer(Modifier.height(4.dp))
                         Text(
@@ -419,27 +446,6 @@ fun ShowScreen(navController: NavController, showId: String, showName: String = 
                 }
             }
 
-            if (episodes.isNotEmpty()) {
-                // Sort Action Bar
-                item {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp, 4.dp, 20.dp, 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${filteredEpisodes.size} ${uiLocalized("episodes")}",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                    }
-                }
-            }
-
             if (filteredEpisodes.isEmpty() && searchQuery.isNotBlank()) {
                 item {
                     Column(
@@ -458,8 +464,29 @@ fun ShowScreen(navController: NavController, showId: String, showName: String = 
                 }
             } else {
                 // Render batch of displayed episodes
-                items(displayedEpisodes.size, key = { i -> displayedEpisodes[i].url }) { i ->
-                    val ep = displayedEpisodes[i]
+                items(displayOrder.size, key = { index -> filteredEpisodes[displayOrder[index]].url }) { index ->
+                    val i = displayOrder[index]
+                    val ep = filteredEpisodes[i]
+                    val featured = i == resumeIndex
+                    if (featured || index == (if (resumeIndex >= 0) 1 else 0)) {
+                        Text(if (featured) "Continuar escuchando" else "Todos los episodios",
+                            color = Color.White, fontWeight = FontWeight.Bold, fontSize = 21.sp,
+                            modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp))
+                    }
+                    val active = ep.id == vm.currentSongId.value
+                    val playEpisode: () -> Unit = {
+                        if (active && SongPlayer.isPrepared()) {
+                            playerViewModel.setPlaying(!vm.currentSongPlayingState.value)
+                        } else {
+                            vm.updateQueue(filteredEpisodes)
+                            vm.updateSongState(ep.coverUri, ep.title, ep.singer, true, ep.id, i, ep.album)
+                            com.music.spotui.ui.notification.PodcastCover.preserve(context, ep)
+                            PodcastResumeStore.observeEpisode(ep.url).value?.positionMs?.takeIf { it > 0L }?.let {
+                                SongPlayer.setRestorePoint(ep.url, it)
+                            }
+                            SongPlayer.playSong(ep.url, context, "song/" + ep.id)
+                        }
+                    }
                     val chapters = remember(ep.description) { parsePodcastChapters(ep.description) }
                     // No renderizar descripciones erróneamente almacenadas como fecha.
                     val releaseDate = remember(ep.releaseDate) {
@@ -484,129 +511,17 @@ fun ShowScreen(navController: NavController, showId: String, showName: String = 
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
                                     onLongClick = { menuSong = ep },
-                                    onClick = {
-                                        vm.updateQueue(filteredEpisodes)
-                                        vm.updateSongState(ep.coverUri, ep.title, ep.singer, true, ep.id, i, ep.album)
-                                        com.music.spotui.ui.notification.PodcastCover.preserve(context, ep)
-                                        SongPlayer.playSong(ep.url, context, "song/${ep.id}")
-                                    },
+                                    onClick = playEpisode,
                                 )
-                                .padding(16.dp, 12.dp),
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.Top,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                // Episode Thumbnail
-                                com.music.spotui.ui.components.EpisodeArtwork(
-                                    episode = ep,
-                                    modifier = Modifier.size(56.dp),
-                                    imageOverride = com.music.spotui.ui.notification.PodcastCover.preferredUri(context, ep)
-                                        .ifBlank { show?.coverUri.orEmpty() }
-                                )
-
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .padding(start = 12.dp)
-                                ) {
-                                    // Title
-                                    Text(
-                                        text = ep.title,
-                                        color = if (ep.id == vm.currentSongId.value) Color(0xFF1ED760) else Color.White,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-
-                                    Spacer(modifier = Modifier.height(4.dp))
-
-                                    // Compact podcast preview: always sanitized and visually capped.
-                                    val previewText = remember(ep.description) { buildEpisodePreview(ep.description) }
-                                    if (previewText.isNotBlank()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(38.dp)
-                                                .clipToBounds(),
-                                            contentAlignment = Alignment.TopStart
-                                        ) {
-                                            Text(
-                                                text = previewText,
-                                                color = Color(0xFFB3B3B3),
-                                                fontSize = 13.sp,
-                                                lineHeight = 18.sp,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                    }
-
-                                    // Meta Row: Duration Badge & Quick Play
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                                            if (releaseDate.isNotBlank()) {
-                                                Text(
-                                                    text = releaseDate,
-                                                    color = Color(0xFFB3B3B3),
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.widthIn(max = 120.dp)
-                                                )
-                                                Text(uiLocalized(" • "), color = Color(0xFFB3B3B3), fontSize = 12.sp)
-                                            }
-                                            if (ep.durationMs > 0) {
-                                                Surface(
-                                                    color = Color(0xFF2A2A30),
-                                                    shape = RoundedCornerShape(12.dp)
-                                                ) {
-                                                    Text(
-                                                        text = formatDuration(ep.durationMs),
-                                                        color = Color.White,
-                                                        fontSize = 11.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                                    )
-                                                }
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                            }
-                                        }
-
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                        com.music.spotui.ui.components.EpisodeDownloadButton(ep)
-                                        // Play Episode Circle Button
-                                        Box(
-                                            modifier = Modifier
-                                                .size(32.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0xFF2A2A30))
-                                                .clickable {
-                                                    vm.updateQueue(filteredEpisodes)
-                                                    vm.updateSongState(ep.coverUri, ep.title, ep.singer, true, ep.id, i, ep.album)
-                                                    com.music.spotui.ui.notification.PodcastCover.preserve(context, ep)
-                                        SongPlayer.playSong(ep.url, context, "song/${ep.id}")
-                                                },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.PlayArrow,
-                                                contentDescription = uiLocalized("Reproducir episodio"),
-                                                tint = Color.White,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                        }
-                                    }
-                                }
-                            }
+                            ShowEpisodeContent(
+                                episode = ep, showName = displayShowTitle, cover = show?.coverUri.orEmpty(),
+                                featured = featured, active = active, playing = active && vm.currentSongPlayingState.value,
+                                date = releaseDate, duration = formatDuration(ep.durationMs),
+                                onAdd = { playerViewModel.addToQueue(ep) }, onOptions = { menuSong = ep },
+                                onPlay = playEpisode,
+                            )
 
                             // Chapters: compact horizontal chips to avoid giant episode cards.
                             if (chapters.isNotEmpty()) {
@@ -707,13 +622,13 @@ fun ShowScreen(navController: NavController, showId: String, showName: String = 
                             }
 
                             Spacer(modifier = Modifier.height(12.dp))
-                            HorizontalDivider(color = Color(0xFF222222))
+                            if (!featured) HorizontalDivider(color = Color(0xFF282828))
                         }
                     }
                 }
 
                 // Spotify Green "Cargar más" Button
-                if (filteredEpisodes.size > visibleCount) {
+                if (filteredEpisodes.size > displayOrder.size) {
                     item {
                         Column(
                             modifier = Modifier

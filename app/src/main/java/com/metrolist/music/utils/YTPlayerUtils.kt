@@ -317,12 +317,18 @@ object YTPlayerUtils {
     private val rejectedMediaUrls = com.music.spotui.util.ExpiringLruCache<String, Unit>(32, 90_000L)
 
     private val renewingVideos = com.music.spotui.util.ExpiringLruCache<String, Unit>(16, 90_000L)
-    internal fun rejectPlaybackUrl(url: String, videoId: String? = null) {
+    // The same expired URL may fail concurrently in the player and a cache writer.
+    private val invalidatedUrls = com.music.spotui.util.ExpiringLruCache<Pair<String, String>, Unit>(32, 90_000L)
+    @Synchronized internal fun rejectPlaybackUrl(url: String, videoId: String? = null): Boolean {
+        val key = url to videoId.orEmpty()
+        if (invalidatedUrls.get(key) != null) return false
+        invalidatedUrls.put(key, Unit)
         rejectedMediaUrls.put(url, Unit)
         if (!videoId.isNullOrBlank()) {
             renewingVideos.put(videoId, Unit)
             invalidateRecording(videoId)
         }
+        return true
     }
 
     internal fun wasRejected(url: String): Boolean = rejectedMediaUrls.get(url) != null

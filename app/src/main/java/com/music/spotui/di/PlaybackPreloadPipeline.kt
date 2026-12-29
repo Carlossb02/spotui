@@ -8,6 +8,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** A ready/cancelled middle slot must not let later slots bypass an earlier one. */
 internal class PreloadTurn {
+    companion object {
+        fun cooldown(durationMs: Long?) = durationMs?.takeIf { it > 0 }?.coerceAtMost(30_000L) ?: 30_000L
+    }
+    val started = CompletableDeferred<Long>()
+    fun markStarted() { started.complete(System.nanoTime() / 1_000_000L) }
+
     val resolved = CompletableDeferred<Unit>()
     val released = CompletableDeferred<Unit>()
     private val approachingEnd = CompletableDeferred<Unit>()
@@ -26,6 +32,7 @@ internal class PreloadTurn {
     }
 
     fun finish() {
+        markStarted()
         resolved.complete(Unit)
         released.complete(Unit)
     }

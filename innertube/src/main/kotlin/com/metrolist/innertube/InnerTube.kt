@@ -22,6 +22,8 @@ import kotlinx.serialization.json.Json
 import java.net.Proxy
 import java.io.IOException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.util.*
 import kotlin.io.encoding.Base64
 import timber.log.Timber
@@ -42,6 +44,47 @@ class InnerTube {
     @Synchronized private fun musicTransport(): HttpClient =
         musicClient ?: createClient(okhttp3.ConnectionPool(2, 2, java.util.concurrent.TimeUnit.MINUTES))
             .also { musicClient = it }
+
+    private val playerAttempts = java.util.concurrent.atomic.AtomicLong()
+    private val searchAttempts = java.util.concurrent.atomic.AtomicLong()
+    private val rotations = java.util.concurrent.atomic.AtomicLong()
+    internal fun transportReport() = "Intentos HTTP · búsqueda: " + searchAttempts.get() +
+        " · player: " + playerAttempts.get() + " · renovaciones de player: " + rotations.get()
+
+    private var playerClient: HttpClient? = null
+    private var lastRotation: Long? = null
+    @Synchronized private fun playerTransport(): HttpClient =
+        playerClient ?: createClient(okhttp3.ConnectionPool(2, 2, java.util.concurrent.TimeUnit.MINUTES))
+            .also { playerClient = it }
+
+    @Synchronized internal fun renewPlayerTransport(force: Boolean = false) {
+        val now = System.nanoTime()
+        if (!force && lastRotation?.let { now - it < 5_000_000_000L } == true) return
+        val old = playerClient ?: return
+        playerClient = null
+        rotations.incrementAndGet()
+        lastRotation = now
+        old.close()
+    }
+
+    // Only the request that failed on the live generation may retire it.
+    // A concurrent preload failing later must not close its replacement.
+    private suspend fun <T> onTransport(player: Boolean, request: suspend (HttpClient) -> T): T {
+        val used = if (player) playerTransport() else musicTransport()
+        try {
+            if (player) playerAttempts.incrementAndGet() else searchAttempts.incrementAndGet()
+            return request(used)
+        } catch (failure: IOException) {
+            currentCoroutineContext().ensureActive()
+            if (failure !is java.net.UnknownHostException && failure !is javax.net.ssl.SSLException) {
+                synchronized(this) {
+                    if (player && used === playerClient) renewPlayerTransport()
+                    if (!player && used === musicClient) renewMusicTransport()
+                }
+            }
+            throw failure
+        }
+    }
 
     internal fun renewMusicTransport() {
         val old = synchronized(this) {
@@ -72,6 +115,7 @@ class InnerTube {
             httpClient.close()
             httpClient = createClient()
             renewMusicTransport()
+            renewPlayerTransport(force = true)
         }
     
     var proxyAuth: String? = null
@@ -205,7 +249,7 @@ class InnerTube {
     }
 
     internal suspend fun musicSearch(client: YouTubeClient, query: String, params: String) =
-        withRetry { searchRequest(musicTransport(), client, query, params, null) }
+        withRetry(maxAttempts = 2) { onTransport(player = false) { searchRequest(it, client, query, params, null) } }
 
     suspend fun search(
         client: YouTubeClient,
@@ -249,33 +293,35 @@ class InnerTube {
         signatureTimestamp: Int?,
         poToken: String? = null,
     ) = withRetry {
-        httpClient.post("player") {
-            ytClient(client, setLogin = true)
-            setBody(
-                PlayerBody(
-                    context = client.toContext(locale, visitorData, dataSyncId).let {
-                        if (client.isEmbedded) {
-                            it.copy(
-                                thirdParty = Context.ThirdParty(
-                                    embedUrl = "https://www.youtube.com/watch?v=${videoId}"
+        onTransport(player = true) { transport ->
+            transport.post("player") {
+                ytClient(client, setLogin = true)
+                setBody(
+                    PlayerBody(
+                        context = client.toContext(locale, visitorData, dataSyncId).let {
+                            if (client.isEmbedded) {
+                                it.copy(
+                                    thirdParty = Context.ThirdParty(
+                                        embedUrl = "https://www.youtube.com/watch?v=${videoId}"
+                                    )
+                                )
+                            } else it
+                        },
+                        videoId = videoId,
+                        playlistId = playlistId,
+                        playbackContext = if (client.useSignatureTimestamp && signatureTimestamp != null) {
+                            PlayerBody.PlaybackContext(
+                                PlayerBody.PlaybackContext.ContentPlaybackContext(
+                                    signatureTimestamp
                                 )
                             )
-                        } else it
-                    },
-                    videoId = videoId,
-                    playlistId = playlistId,
-                    playbackContext = if (client.useSignatureTimestamp && signatureTimestamp != null) {
-                        PlayerBody.PlaybackContext(
-                            PlayerBody.PlaybackContext.ContentPlaybackContext(
-                                signatureTimestamp
-                            )
-                        )
-                    } else null,
-                    serviceIntegrityDimensions = if (client.useWebPoTokens && poToken != null) {
-                        PlayerBody.ServiceIntegrityDimensions(poToken)
-                    } else null,
+                        } else null,
+                        serviceIntegrityDimensions = if (client.useWebPoTokens && poToken != null) {
+                            PlayerBody.ServiceIntegrityDimensions(poToken)
+                        } else null,
+                    )
                 )
-            )
+            }
         }
     }
 

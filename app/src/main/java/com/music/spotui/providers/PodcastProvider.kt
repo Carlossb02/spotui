@@ -192,7 +192,8 @@ object PodcastProvider {
         suspend fun search(q: String, filter: YouTube.SearchFilter): List<PodcastModel> {
             val items = catalogSearch(q, filter).orEmpty()
             return items.mapNotNull { item ->
-                val show = itemToShow(item) ?: return@mapNotNull null
+                val show = (if (item is EpisodeItem) episodeParent(item) else itemToShow(item))
+                    ?: return@mapNotNull null
                 val realId = show.id.removePrefix(YOUTUBE_PODCAST_PREFIX)
                 if (realId.isBlank() || realId.equals(query, ignoreCase = true)) return@mapNotNull null
                 val score = podcastNameScore(query, show.name)
@@ -203,7 +204,7 @@ object PodcastProvider {
 
         val attempts = listOf(
             query to YouTube.SearchFilter.FILTER_PODCAST,
-            query to YouTube.SearchFilter(""),
+            query to YouTube.SearchFilter.FILTER_EPISODE,
             "$query podcast" to YouTube.SearchFilter.FILTER_PODCAST
         )
         for ((text, filter) in attempts) {
@@ -214,6 +215,7 @@ object PodcastProvider {
                 val detail = withTimeoutOrNull(2_500L) { getShow(candidate.id, candidate.name) }
                 if (detail != null && detail.coverUri.startsWith("http")) return detail
             }
+            candidates.firstOrNull()?.let { return it }
         }
         return null
     }
@@ -287,7 +289,21 @@ object PodcastProvider {
     // Petición directa a YouTube Music (no depende del parser de innertube)
     // ------------------------------------------------------------------
 
-    private fun browseRaw(browseId: String, params: String? = null): JSONObject? {
+    // Header and episodes request the very same document when a show opens.
+    private val browseCache = com.music.spotui.util.ExpiringLruCache<String, JSONObject>(4, 15_000L)
+    private val browseSlots = Array(3) { kotlinx.coroutines.sync.Mutex() }
+    private suspend fun browseRaw(id: String, refresh: Boolean = false): JSONObject? {
+        val slot = browseSlots[(id.hashCode() and Int.MAX_VALUE) % browseSlots.size]
+        slot.lock()
+        try {
+            if (!refresh) browseCache.get(id)?.let { return it }
+            return requestBrowse(id)?.also { browseCache.put(id, it) }
+        } finally {
+            slot.unlock()
+        }
+    }
+
+    private fun requestBrowse(browseId: String, params: String? = null): JSONObject? {
         val body = JSONObject()
             .put(
                 "context",
@@ -695,11 +711,15 @@ object PodcastProvider {
         val matched = shows.orEmpty().any { item ->
             itemToShow(item)?.let { PodcastDiscoveryPolicy.relevantShow(query, it.name) } == true
         }
-        val more = if (shows != null && !matched) {
+        val episodeHits = episodes.await()
+        val parentMatched = episodeHits.filterIsInstance<EpisodeItem>().any {
+            episodeParent(it)?.let { parent -> PodcastDiscoveryPolicy.relevantShow(query, parent.name) } == true
+        }
+        val more = if (shows != null && !matched && !parentMatched) {
             withTimeoutOrNull(1100L) { search(YouTube.SearchFilter("")) }.orEmpty()
                 .filter { itemToShow(it) != null }
         } else emptyList()
-        listOf(shows.orEmpty() + more, episodes.await())
+        listOf(shows.orEmpty() + more, episodeHits)
     }
 
     suspend fun searchPodcasts(
@@ -765,20 +785,10 @@ object PodcastProvider {
             Log.e(TAG, "getShow direct browse failed for $showId", e)
         }
 
-        try {
-            val page = YouTube.podcast(browseId).getOrNull()
-            if (page != null && page.podcast.title.isNotBlank() && page.podcast.title != "Podcast") {
-                return@withContext PodcastModel(
-                    id = "$YOUTUBE_PODCAST_PREFIX${page.podcast.id}",
-                    name = page.podcast.title,
-                    publisher = page.podcast.author?.name.orEmpty(),
-                    coverUri = page.podcast.thumbnail.orEmpty()
-                )
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to load podcast via innertube: $showId", e)
+        if (showName.isNotBlank() && showName != "Podcast") {
+            catalogSearch(showName, YouTube.SearchFilter.FILTER_PODCAST).orEmpty()
+                .mapNotNull { itemToShow(it) }.firstOrNull { podcastBrowseId(it.id) == browseId }
+                ?.let { return@withContext it }
         }
 
         if (showName.isNotBlank() && showName != "Podcast") {
@@ -834,7 +844,7 @@ object PodcastProvider {
                             author = com.metrolist.innertube.models.Artist(video.publisher.ifBlank { show.publisher }, null),
                             duration = video.seconds.toInt(), publishDateText = video.date,
                             thumbnail = "https://i.ytimg.com/vi/${video.id}/hqdefault.jpg",
-                        ), show.name)
+                        ), show.name).copy(description = video.description)
                     }
                     if (additions.isNotEmpty()) {
                         episodes.putAll(additions)
@@ -873,7 +883,7 @@ object PodcastProvider {
         var resolvedName = showName
 
         try {
-            val root = browseRaw(browseId)
+            val root = browseRaw(browseId, forceRefresh)
             if (root != null) {
                 val headerShow = parseShowFromBrowse(root, showId, showName)
                 if (headerShow != null && headerShow.name.isNotBlank()) {
@@ -921,11 +931,39 @@ object PodcastProvider {
         }
 
         try {
-            val page = YouTube.podcast(browseId).getOrNull()
-            if (page != null && page.episodes.isNotEmpty()) {
-                resolvedName = page.podcast.title.ifBlank { showName }
-                val eps = page.episodes.map { episodeToSong(it, resolvedName) }
+            // MPSP identifies the show's actual playlist. Never search for an opaque ID as text.
+            val playlist = browseId.removePrefix(PODCAST_BROWSE_PREFIX)
+            val found = linkedMapOf<String, SongsModel>()
+            if (browseId.startsWith(PODCAST_BROWSE_PREFIX) && playlist.matches(Regex("PL[a-zA-Z0-9_-]{10,60}"))) {
+                try {
+                    YouTubeVideoSearch.sourcePages(null, playlist, false, if (publishedSince == null) 5 else 2)
+                    .collect { videos ->
+                        for (video in videos) {
+                            if (publishedSince != null && (com.music.spotui.data.publicationTime(video.date, now)
+                                    ?: now) < publishedSince) continue
+                            found[video.id] = episodeToSong(EpisodeItem(
+                                id = video.id, title = video.title,
+                                author = com.metrolist.innertube.models.Artist(video.publisher, null),
+                                duration = video.seconds.toInt(), publishDateText = video.date,
+                                thumbnail = "https://i.ytimg.com/vi/" + video.id + "/hqdefault.jpg",
+                            ), resolvedName).copy(description = video.description)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.w(TAG, "Incomplete podcast playlist", failure)
+                }
+            }
+            if (found.isEmpty() && resolvedName.isNotBlank()) {
+                catalogSearch(resolvedName, YouTube.SearchFilter.FILTER_EPISODE).orEmpty()
+                    .filterIsInstance<EpisodeItem>().filter { it.podcast?.id == browseId }
+                    .forEach { found[it.id] = episodeToSong(it, resolvedName) }
+            }
+            if (found.isNotEmpty()) {
+                val eps = found.values.toList()
                 rememberEpisodes(showId, resolvedName, eps)
+                if (publishedSince == null) episodeMemoryCache[showId] = System.currentTimeMillis() to eps
                 emit(eps)
                 return@flow
             }
