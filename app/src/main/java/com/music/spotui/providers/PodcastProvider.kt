@@ -629,17 +629,16 @@ object PodcastProvider {
 
             var durationMs = 0
             var releaseDate = ""
-            var description = ""
-
-            val descObj = obj.optJSONObject("description") ?: obj.optJSONObject("subtitle")
-            val descRuns = descObj?.optJSONArray("runs")
-            if (descRuns != null) {
-                val sb = StringBuilder()
-                for (rIdx in 0 until descRuns.length()) {
-                    sb.append(descRuns.optJSONObject(rIdx)?.optString("text").orEmpty())
-                }
-                description = sb.toString().trim()
-            }
+            val description = listOf("description", "descriptionSnippet", "snippet", "descriptionText", "subtitle")
+                .mapNotNull { field ->
+                    val value = obj.opt(field)
+                    when (value) {
+                        is String -> value
+                        is JSONObject -> value.optString("simpleText").ifBlank { value.optString("content") }
+                            .ifBlank { mutableListOf<String>().also { collectTexts(value, it) }.joinToString(" ") }
+                        else -> null
+                    }
+                }.firstOrNull { it.isNotBlank() && it != title && it != showName && !isDateText(it) }.orEmpty()
 
             for (txt in allTexts) {
                 val clean = txt.trim()
@@ -706,12 +705,12 @@ object PodcastProvider {
         query: String,
         search: suspend (YouTube.SearchFilter) -> List<YTItem>?,
     ): List<List<YTItem>> = coroutineScope {
-        val episodes = async { withTimeoutOrNull(3500L) { search(YouTube.SearchFilter.FILTER_EPISODE) }.orEmpty() }
         val shows = withTimeoutOrNull(2400L) { search(YouTube.SearchFilter.FILTER_PODCAST) }
         val matched = shows.orEmpty().any { item ->
             itemToShow(item)?.let { PodcastDiscoveryPolicy.relevantShow(query, it.name) } == true
         }
-        val episodeHits = episodes.await()
+        val episodeHits = if (matched || shows == null) emptyList() else
+            withTimeoutOrNull(1500L) { search(YouTube.SearchFilter.FILTER_EPISODE) }.orEmpty()
         val parentMatched = episodeHits.filterIsInstance<EpisodeItem>().any {
             episodeParent(it)?.let { parent -> PodcastDiscoveryPolicy.relevantShow(query, parent.name) } == true
         }
@@ -742,7 +741,6 @@ object PodcastProvider {
                 for (item in items) {
                     if (item is EpisodeItem) {
                         val parent = episodeParent(item) ?: continue
-                        episodes.add(episodeToSong(item))
                         if (PodcastDiscoveryPolicy.relevantShow(query, parent.name)) shows.add(parent)
                     } else itemToShow(item)?.let(shows::add)
                 }

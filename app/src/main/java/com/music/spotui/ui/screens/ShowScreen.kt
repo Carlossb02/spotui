@@ -119,7 +119,22 @@ fun ShowScreen(navController: NavController, showId: String, showName: String = 
         SubscribedPodcastPref.isPodcastSubscribed(context, show?.id ?: showId)
     }
     val visibleCount by vm.visibleCount.collectAsState()
-    val episodes = (episodesState as? Response.Success)?.data.orEmpty()
+    val rows = (episodesState as? Response.Success)?.data.orEmpty()
+    val missingSummary = rows.take(15).any { it.description.isBlank() || it.description == it.title }
+    var summaries by remember(showId) { mutableStateOf(emptyMap<String, String>()) }
+    LaunchedEffect(showId, missingSummary) {
+        if (missingSummary) {
+            kotlinx.coroutines.delay(750L)
+            summaries = com.music.spotui.providers.PodcastDescriptions.load(showId)
+        }
+    }
+    val episodes = remember(rows, summaries) {
+        if (summaries.isEmpty()) rows else rows.map { row ->
+            val summary = summaries[row.url.removePrefix("yt_ep:").substringBefore('|')]
+            if (!summary.isNullOrBlank() && (row.description.isBlank() || row.description == row.title))
+                row.copy(description = summary) else row
+        }
+    }
     val displayShowTitle = show?.name?.takeIf { it.isNotBlank() && it != "Podcast" }
         ?: showName.takeIf { it.isNotBlank() && it != "Podcast" }
         ?: episodes.firstOrNull()?.album?.takeIf { it.isNotBlank() && it != "Podcast" }
@@ -261,51 +276,32 @@ fun ShowScreen(navController: NavController, showId: String, showName: String = 
                         ?: episodes.firstOrNull()?.singer?.takeIf { it.isNotBlank() }
                         ?: ""
 
-                    GlideImage(
-                        model = show?.let {
-                            com.music.spotui.ui.notification.PodcastCover.preferredShowUri(
-                                context, it.id, resolvedCover.orEmpty()
-                            )
-                        } ?: resolvedCover,
-                        contentScale = ContentScale.Crop,
-                        failure = placeholder(R.drawable.placeholder),
-                        modifier = Modifier
-                            .size(com.music.spotui.ui.components.collectionCoverSize())
-                            .shadow(16.dp, RoundedCornerShape(18.dp)).clip(RoundedCornerShape(18.dp)),
-                        contentDescription = null,
-                    )
-                    Spacer(Modifier.height(16.dp))
-
-                    // Show Title
-                    Text(
-                        text = resolvedTitle,
-                        modifier = Modifier.fillMaxWidth().then(collapsedTitle.titleModifier),
-                        color = Color.White,
-                        fontSize = 32.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val podimo = remember(resolvedPublisher, displayShowTitle, episodes.firstOrNull()?.singer) {
-                        Regex("(?i)\\bpodimo\\b").containsMatchIn(
-                            resolvedPublisher + " " + displayShowTitle + " " + episodes.firstOrNull()?.singer.orEmpty())
-                    }
-                    if (podimo) {
-                        Spacer(Modifier.height(6.dp))
-                        androidx.compose.foundation.Image(
-                            androidx.compose.ui.res.painterResource(com.music.spotui.R.drawable.podimo_brand),
-                            "Podimo", Modifier.size(26.dp).clip(RoundedCornerShape(6.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        GlideImage(
+                            model = show?.let { com.music.spotui.ui.notification.PodcastCover.preferredShowUri(
+                                context, it.id, resolvedCover.orEmpty()) } ?: resolvedCover,
+                            contentScale = ContentScale.Crop,
+                            failure = placeholder(R.drawable.placeholder),
+                            modifier = Modifier.size(78.dp).clip(RoundedCornerShape(8.dp)),
+                            contentDescription = null,
                         )
-                    }
-                    if (resolvedPublisher.isNotBlank()) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "${uiLocalized("By")} $resolvedPublisher",
-                            modifier = Modifier.fillMaxWidth(),
-                            color = Color(0xFFB3B3B3),
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(resolvedTitle, modifier = Modifier.then(collapsedTitle.titleModifier),
+                                color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (listOf(resolvedPublisher, displayShowTitle, episodes.firstOrNull()?.singer.orEmpty())
+                                        .any { it.contains("Podimo", ignoreCase = true) }) {
+                                    androidx.compose.foundation.Image(
+                                        androidx.compose.ui.res.painterResource(R.drawable.podimo_brand),
+                                        "Podimo", Modifier.size(18.dp).clip(RoundedCornerShape(4.dp)))
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text(resolvedPublisher, color = Color(0xFFB3B3B3), fontSize = 14.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
                     }
 
                     Spacer(Modifier.height(18.dp))

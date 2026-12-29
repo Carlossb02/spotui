@@ -158,7 +158,7 @@ fun SumUpSearchScreen(
     }
 
     var recents by remember {
-        mutableStateOf(com.music.spotui.data.preferences.getRecentItems(context))
+        mutableStateOf(com.music.spotui.data.preferences.getRecentItems(context).filterNot { isSearchEpisode(it.songUrl, it.spotifyTrackId) })
     }
 
     var menuSong by remember { mutableStateOf<SongsModel?>(null) }
@@ -172,7 +172,7 @@ fun SumUpSearchScreen(
     }
     val recordRecent: (com.music.spotui.data.preferences.RecentItem) -> Unit = { item ->
         com.music.spotui.data.preferences.addRecentItem(context, item)
-        recents = com.music.spotui.data.preferences.getRecentItems(context)
+        recents = com.music.spotui.data.preferences.getRecentItems(context).filterNot { isSearchEpisode(it.songUrl, it.spotifyTrackId) }
     }
     var selectedCategory by rememberSaveable { mutableStateOf("All") }
     val includePodcasts = selectedCategory == "All" || selectedCategory == "Podcasts"
@@ -186,7 +186,7 @@ fun SumUpSearchScreen(
     val searchedList = remember(mixed) { mixed.mapNotNull { (it as? SearchRow.Song)?.song } }
     val filteredMixed = remember(mixed, selectedCategory) {
         when (selectedCategory) {
-            "Podcasts" -> mixed.filter { it is SearchRow.Show || it is SearchRow.Episode }
+            "Podcasts" -> mixed.filter { it is SearchRow.Show }
             "Songs" -> mixed.filter { it is SearchRow.Song }
             "Artists" -> mixed.filter { it is SearchRow.Artist }
             "Albums" -> mixed.filter { it is SearchRow.Album }
@@ -322,7 +322,7 @@ fun SumUpSearchScreen(
                             },
                             onRemove = {
                                 com.music.spotui.data.preferences.removeRecentItem(context, item)
-                                recents = com.music.spotui.data.preferences.getRecentItems(context)
+                                recents = com.music.spotui.data.preferences.getRecentItems(context).filterNot { isSearchEpisode(it.songUrl, it.spotifyTrackId) }
                             },
                             onLongClick = {
                                 if (item.type == "song") {
@@ -395,18 +395,6 @@ fun SumUpSearchScreen(
                             navController.navigate(showRoute(row.show.id, row.show.name))
                         }
 
-                        is SearchRow.Episode -> SearchSongRow(
-                            song = row.episode,
-                            songList = results.episodes,
-                            searchViewModel = searchViewModel,
-                            onPlayed = {
-                                recordRecent(row.episode.toRecentItem())
-                            },
-                            onLongClick = {
-                                menuSong = row.episode
-                            },
-                        )
-
                         is SearchRow.Song -> SearchSongRow(
                             song = row.song,
                             lyricMatch = row.song.spotifyTrackId in results.lyricIds,
@@ -474,9 +462,13 @@ fun SumUpSearchScreen(
 }
 
 /** Search categories share one similarity ranking, not separate blocks by content type. */
+internal fun isSearchEpisode(url: String, id: String) = listOf(url, id).any {
+    com.music.spotui.data.preferences.PodcastResumeStore.isEpisode(it) ||
+        it.startsWith("spotify:episode:") || it.contains("open.spotify.com/episode/")
+}
+
 sealed class SearchRow {
     data class Show(val show: com.music.spotui.data.entity.PodcastModel) : SearchRow()
-    data class Episode(val episode: SongsModel) : SearchRow()
     data class Song(val song: SongsModel) : SearchRow()
     data class Artist(val artist: com.music.spotui.data.entity.ArtistsModel) : SearchRow()
     data class Album(val album: com.music.spotui.data.entity.AlbumsModel) : SearchRow()
@@ -510,11 +502,10 @@ internal fun mixSearchResults(results: SearchResults, rawQuery: String): List<Se
     val query = normalized(rawQuery)
     val scored = buildList {
         results.artists.forEach { add(SearchRow.Artist(it)) }
-        results.songs.forEach { add(SearchRow.Song(it)) }
+        results.songs.filterNot { isSearchEpisode(it.url, it.spotifyTrackId) }.forEach { add(SearchRow.Song(it)) }
         results.albums.forEach { add(SearchRow.Album(it)) }
         results.playlists.forEach { add(SearchRow.Playlist(it)) }
         results.shows.forEach { add(SearchRow.Show(it)) }
-        results.episodes.forEach { add(SearchRow.Episode(it)) }
     }
 
     val positions = mutableMapOf<Class<*>, Int>()
@@ -527,7 +518,6 @@ internal fun mixSearchResults(results: SearchResults, rawQuery: String): List<Se
             is SearchRow.Album -> Triple(row.album.spotifyAlbumId, row.album.name, row.album.artists)
             is SearchRow.Playlist -> Triple(row.playlist.spotifyId, row.playlist.name, "")
             is SearchRow.Show -> Triple(row.show.id, row.show.name, row.show.publisher)
-            is SearchRow.Episode -> Triple(row.episode.spotifyTrackId, row.episode.title, row.episode.singer)
         }
         val top = results.topIds.indexOf(id.substringAfterLast(":"))
         val score = maxOf(searchSimilarity(query, name, 0),

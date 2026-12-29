@@ -41,7 +41,7 @@ fun EpisodeDownloadButton(episode: SongsModel, modifier: Modifier = Modifier) {
     val removeLabel = uiLocalized("Eliminar descarga")
     val errorLabel = uiLocalized("No se pudo eliminar la descarga")
     val green = Color(0xFF1ED760)
-    Box(modifier, contentAlignment = Alignment.Center) {
+    Box(modifier.size(42.dp), contentAlignment = Alignment.Center) {
         IconButton(enabled = !removing, onClick = {
             when {
                 entry != null -> SongPlayer.cancelDownload(episode.url)
@@ -57,8 +57,8 @@ fun EpisodeDownloadButton(episode: SongsModel, modifier: Modifier = Modifier) {
                     CollectionDownloadRing(fraction, Modifier.fillMaxSize())
                     Icon(Icons.Default.Close, cancelLabel, tint = green, modifier = Modifier.size(15.dp))
                 }
-                downloaded -> CollectionDownloadGlyph(downloadedLabel, complete = true)
-                else -> CollectionDownloadGlyph(downloadLabel, complete = false)
+                downloaded -> CollectionDownloadGlyph(downloadedLabel, complete = true, diameter = 21.dp)
+                else -> CollectionDownloadGlyph(downloadLabel, complete = false, diameter = 21.dp)
             }
         }
         DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {

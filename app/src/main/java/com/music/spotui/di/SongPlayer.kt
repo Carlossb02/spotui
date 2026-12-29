@@ -3704,11 +3704,10 @@ object SongPlayer {
     private val searchBroker = MusicSearchBroker<SongItem>(scope)
     private val searchRecovery = MusicSearchRecovery()
     private val rawYtSearch = BoundedMusicSearch(concurrency = 2, timeoutMs = 6_000L)
-    private val searchTransport = SearchTransportRenewal()
     @Volatile private var lastSearchOutcome = "Sin consultas"
 
     internal suspend fun renewMusicSearch() {
-        searchTransport.rotate(null) { YouTube.renewMusicSearch(clearResults = true) }
+        YouTube.renewMusicSearch(clearResults = true)
         searchBroker.clear()
         queueSearchRounds.clear()
         // The normal application warm-up can be waiting for this same playback
@@ -3722,7 +3721,7 @@ object SongPlayer {
 
     private fun retireStalledSearch(observed: Long) {
         if (searchRecovery.remainingMs() > 0) return
-        if (searchTransport.rotate(observed) { YouTube.renewMusicSearch(clearResults = false) })
+        if (YouTube.retireSearch(observed))
             recordAudioIncident("Conexión de búsqueda renovada tras fallo de red")
     }
 
@@ -3766,7 +3765,7 @@ object SongPlayer {
                 }) {
                     searchCalls.incrementAndGet()
                     if (variant) variantCalls.incrementAndGet()
-                    val generation = searchTransport.generation
+                    val generation = YouTube.musicGeneration
                     sentOn = generation
                     val response = YouTube.search(q, filter, musicPlayback = true)
                     currentCoroutineContext().ensureActive()
@@ -5604,7 +5603,7 @@ object SongPlayer {
                 " · espaciadas: " + searchRecovery.pacedCount)
             if (searchRecovery.lastResponse.isNotEmpty()) appendLine("Última incidencia: " +
                 searchRecovery.lastResponse + " · espera restante: " + searchRecovery.remainingMs() + " ms")
-            appendLine("YouTube Music · WEB_REMIX · renovaciones: " + searchTransport.generation +
+            appendLine("YouTube Music · WEB_REMIX · renovaciones: " + YouTube.musicGeneration +
                 " · última búsqueda: " + lastSearchOutcome)
             appendLine("Consultas de variantes: " + variantCalls.get() +
                 " · enlaces sincronizados: " + (if (com.music.spotui.data.preferences.useSongLinks(context)) "sí" else "no"))
