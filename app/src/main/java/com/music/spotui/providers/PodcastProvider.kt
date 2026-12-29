@@ -844,7 +844,7 @@ object PodcastProvider {
                             author = com.metrolist.innertube.models.Artist(video.publisher.ifBlank { show.publisher }, null),
                             duration = video.seconds.toInt(), publishDateText = video.date,
                             thumbnail = "https://i.ytimg.com/vi/${video.id}/hqdefault.jpg",
-                        ), show.name)
+                        ), show.name).copy(description = video.description)
                     }
                     if (additions.isNotEmpty()) {
                         episodes.putAll(additions)
@@ -946,7 +946,7 @@ object PodcastProvider {
                                 author = com.metrolist.innertube.models.Artist(video.publisher, null),
                                 duration = video.seconds.toInt(), publishDateText = video.date,
                                 thumbnail = "https://i.ytimg.com/vi/" + video.id + "/hqdefault.jpg",
-                            ), resolvedName)
+                            ), resolvedName).copy(description = video.description)
                         }
                     }
                 } catch (cancelled: CancellationException) {

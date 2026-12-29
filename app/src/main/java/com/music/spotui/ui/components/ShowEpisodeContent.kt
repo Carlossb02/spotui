@@ -2,6 +2,7 @@ package com.music.spotui.ui.components
 
 import android.content.Intent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,8 +61,17 @@ internal fun ShowEpisodeContent(
             }
         }
         val preview = remember(episode.description) { buildEpisodePreview(episode.description) }
-        if (preview.isNotBlank() && preview != episode.title)
-            Text(preview, color = muted, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (preview.isNotBlank() && preview != episode.title) {
+            var expanded by remember(episode.url) { mutableStateOf(false) }
+            val full = remember(episode.description) {
+                android.text.Html.fromHtml(episode.description.replace("\n", "<br>"),
+                    android.text.Html.FROM_HTML_MODE_COMPACT).toString().trim()
+            }
+            Text(if (expanded) full else preview, color = muted, fontSize = 14.sp, lineHeight = 20.sp,
+                maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Ocultar descripción"
+                    else "Leer descripción") { expanded = !expanded })
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(listOf(date, duration).filter { it.isNotBlank() }.joinToString(" · "), color = muted, fontSize = 13.sp,
                 modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)

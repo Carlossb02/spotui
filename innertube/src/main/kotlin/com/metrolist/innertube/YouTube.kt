@@ -94,6 +94,8 @@ object YouTube {
             }
         }
 
+    fun transportReport() = innerTube.transportReport()
+
     fun renewPlayerTransport() = innerTube.renewPlayerTransport()
 
     fun renewMusicSearch(clearResults: Boolean) {

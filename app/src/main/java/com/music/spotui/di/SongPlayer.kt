@@ -2046,8 +2046,8 @@ object SongPlayer {
         if (queuedAudio.get(song)?.url == url) queuedAudio.remove(song)
         val videoId = if (song.startsWith("yt_local:")) song.removePrefix("yt_local:")
             else StreamSelections.get(context, song)?.videoId
-        YTPlayerUtils.rejectPlaybackUrl(url, videoId)
-        if (song == currentRequest) YouTube.renewPlayerTransport()
+        val firstRejection = YTPlayerUtils.rejectPlaybackUrl(url, videoId)
+        if (firstRejection && song == currentRequest) YouTube.renewPlayerTransport()
         if (streamCache.remove(song, url) || !streamCache.containsKey(song)) {
             if (!videoId.isNullOrBlank()) renewing.put(song, videoId)
             preparedPlayback.remove(song)
@@ -5598,6 +5598,7 @@ object SongPlayer {
         return buildString {
             appendLine("$currentSource · $currentQuality")
             appendLine("Buffered: ${snapshot.second/1000}s · active preloads: ${prefetchInFlight.size}")
+            appendLine(YouTube.transportReport())
             appendLine("Búsquedas de música · peticiones: " + searchCalls.get() +
                 " · reutilizadas: " + searchBroker.reused.get() + " · rechazos: " + searchRecovery.failureCount +
                 " · espaciadas: " + searchRecovery.pacedCount)

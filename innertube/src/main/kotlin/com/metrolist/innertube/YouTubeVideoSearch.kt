@@ -15,7 +15,7 @@ import org.schabi.newpipe.extractor.stream.StreamType
 
 /** Loads the video pages of a public YouTube channel or playlist. */
 object YouTubeVideoSearch {
-    data class Video(val id: String, val title: String, val publisher: String, val seconds: Long, val date: String)
+    data class Video(val id: String, val title: String, val publisher: String, val seconds: Long, val date: String, val description: String = "")
 
     fun sourcePages(channelId: String?, playlistId: String?, streams: Boolean, maxPages: Int) = flow {
         val service = runInterruptible(Dispatchers.IO) {
@@ -54,6 +54,6 @@ object YouTubeVideoSearch {
                 val id = runCatching { service.streamLHFactory.getId(item.url) }.getOrNull() ?: return@mapNotNull null
                 Video(id, item.name, item.uploaderName.orEmpty(), item.duration,
                     item.uploadDate?.offsetDateTime()?.toLocalDate()?.toString()
-                        ?: item.textualUploadDate.orEmpty())
+                        ?: item.textualUploadDate.orEmpty(), item.shortDescription.orEmpty())
             }.toList()
 }
