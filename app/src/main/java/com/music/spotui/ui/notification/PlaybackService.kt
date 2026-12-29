@@ -483,7 +483,11 @@ class PlaybackService : MediaLibraryService() {
             if (songUrl.isNotBlank() && !renewing) {
                 SongPlayer.invalidateResolvedStream(songUrl)
             }
-            val message = if (isPodcastEpisode) "No se puede cargar este episodio; vuelve a intentarlo" else null
+            val message = when {
+                isPodcastEpisode -> "No se puede cargar este episodio; vuelve a intentarlo"
+                renewing -> "YouTube rechazó el enlace de audio (HTTP " + http + "). Pulsa reproducir para renovarlo."
+                else -> null
+            }
             SongPlayer.finishFailedPlayback(songUrl, message)
         }
     }

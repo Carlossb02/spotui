@@ -2356,7 +2356,7 @@ object SongPlayer {
                     if (sourceCache[song] == "Alternative YouTube" && qualityTierCache[song] == expectedTier &&
                         (streamExpiresAt[song] ?: 0L) > System.currentTimeMillis() + 30_000L &&
                         StreamSelections.get(appContext, song)?.videoId == alt.value) {
-                        streamCache[song]?.let { cached ->
+                        streamCache[song]?.takeUnless(YTPlayerUtils::wasRejected)?.let { cached ->
                             if (forPlayback) {
                                 currentSource = "Alternative YouTube"
                                 currentQuality = qualityCache[song].orEmpty()
@@ -2372,7 +2372,7 @@ object SongPlayer {
                         logResolution("Resolving user alternative YouTube link...")
                     }
                     val playback = resolveYtPlayback("https://www.youtube.com/watch?v=${alt.value}", quality.audioQuality, appContext, forPlayback = forPlayback) ?: run {
-                        if (sharedOverride != null && isNetworkAvailable(appContext)) {
+                        if (sharedOverride != null && renewing.get(song) != alt.value && isNetworkAvailable(appContext)) {
                             failedDriveOverrides[song] = alt.value
                             forgetDriveLink(song, driveLinkKey(song), sharedOverride)
                             return doResolveStreamUrl(song, appContext, forPlayback, metadataLookup,
@@ -2433,7 +2433,7 @@ object SongPlayer {
         expectedTier = matchTier()
         if (!fresh) {
             preparedPlayback.get(song, preparedMatchInput(song, expectedTier), System.currentTimeMillis())?.let { url ->
-                if (streamCache[song] == url && sourceCache[song] == "YouTube") {
+                if (!YTPlayerUtils.wasRejected(url) && streamCache[song] == url && sourceCache[song] == "YouTube") {
                     if (forPlayback) {
                         currentSource = "YouTube"
                         currentQuality = qualityCache[song].orEmpty()
@@ -2466,6 +2466,7 @@ object SongPlayer {
                 qualityTierCache.remove(song)
             }
             suspend fun canOpenCached(url: String): Boolean {
+                if (YTPlayerUtils.wasRejected(url)) return false
                 if (forPlayback || preview || isNextMusic(song) || !networkAvailable) return true
                 val key = com.music.spotui.audio.LosslessCacheKeyFactory.buildCacheKey(flacSpotifyId, url)
                 return runCatching {
@@ -4621,7 +4622,9 @@ object SongPlayer {
         }
         try {
             val savedVideo = savedLink?.videoId
-            val renewal = if (fresh || savedVideo != null) null else renewing.get(query)
+            // The same tap already selected this recording. A rejected CDN signature
+            // is not a new play, even in search-each-time mode.
+            val renewal = if (savedVideo != null) null else renewing.get(query)
             if (renewal != null && StreamSelections.get(appContext, query)?.videoId == renewal) {
                 tryIds(listOf(renewal))?.let { return commitChoice(it, "Automatic", expectedDurationMs(query)) }
             }

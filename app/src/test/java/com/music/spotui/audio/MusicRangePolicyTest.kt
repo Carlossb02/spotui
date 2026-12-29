@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicRangePolicyTest {
+    @Test fun renewalNeedsRealAudioBytesAndSuccessStatus() {
+        for (code in listOf(400, 401, 403, 405, 410, 429, 503, -1))
+            assertFalse(MusicRangePolicy.confirmedOpen(code, 1024))
+        for (code in listOf(200, 206)) {
+            assertFalse(MusicRangePolicy.confirmedOpen(code, -1))
+            assertFalse(MusicRangePolicy.confirmedOpen(code, 0))
+            assertTrue(MusicRangePolicy.confirmedOpen(code, 512))
+        }
+    }
+
     @Test fun explicitRangeOnlyForUnboundedStart() {
         assertEquals("bytes=0-4095", MusicRangePolicy.initialHeader(0, -1, 4096, false))
         assertEquals("bytes=0-", MusicRangePolicy.initialHeader(0, -1, null, false))

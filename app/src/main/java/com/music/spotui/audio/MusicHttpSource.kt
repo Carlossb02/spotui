@@ -97,6 +97,7 @@ internal class MusicHttpSource(
         return source.read(buffer, offset, length).also { if (it > 0) received += it }
     }
 
+    internal fun responseCode(): Int = source.responseCode
     override fun getUri(): Uri? = source.uri
     override fun getResponseHeaders(): Map<String, List<String>> = source.responseHeaders
     override fun close() {
