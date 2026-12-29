@@ -99,7 +99,7 @@ object YouTube {
         if (clearResults) sessionRevision.incrementAndGet()
     }
 
-    suspend fun search(query: String, filter: SearchFilter, musicPlayback: Boolean = false): Result<SearchResult> = runCatching {
+    suspend fun search(query: String, filter: SearchFilter, musicPlayback: Boolean = false, podcastCatalog: Boolean = false): Result<SearchResult> = runCatching {
         val http = try {
             if (musicPlayback) innerTube.musicSearch(WEB_REMIX, query, filter.value)
             else innerTube.search(WEB_REMIX, query, filter.value)
@@ -130,7 +130,9 @@ object YouTube {
 
         val items = mutableListOf<com.metrolist.innertube.models.YTItem>()
         for (sec in contents) {
-            sec.musicShelfRenderer?.contents?.getItems()?.mapNotNull { SearchPage.toYTItem(it) }?.let { items.addAll(it) }
+            val podcasts = podcastCatalog || filter == SearchFilter.FILTER_PODCAST || filter == SearchFilter.FILTER_EPISODE
+            if (podcasts) items.addAll(SearchPage.podcastCards(sec))
+            sec.musicShelfRenderer?.contents?.getItems()?.mapNotNull { SearchPage.toYTItem(it, podcasts) }?.let { items.addAll(it) }
         }
 
         SearchResult(

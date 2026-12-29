@@ -192,7 +192,7 @@ object PodcastProvider {
     /** Discover a playable show using YouTube Music only. */
     private suspend fun resolveCuratedPodcast(query: String): PodcastModel? {
         suspend fun search(q: String, filter: YouTube.SearchFilter): List<PodcastModel> {
-            val items = YouTube.search(q, filter)
+            val items = YouTube.search(q, filter, podcastCatalog = true)
                 .onFailure { Log.w(TAG, "YouTube podcast search failed for '$q'", it) }
                 .getOrNull()?.items.orEmpty()
             return items.mapNotNull { item ->
@@ -268,7 +268,7 @@ object PodcastProvider {
         val publisher = when (item) {
             is PodcastItem -> item.author?.name
             is PlaylistItem -> {
-                if (!id.startsWith(PODCAST_BROWSE_PREFIX)) return null
+                if (!id.startsWith(PODCAST_BROWSE_PREFIX) && !(item.isPodcast && id.startsWith("PL"))) return null
                 item.author?.name
             }
             else -> return null
@@ -678,6 +678,24 @@ object PodcastProvider {
     // API pública
     // ------------------------------------------------------------------
 
+    // Never use general search results as episodes or infer shows from names.
+    // Ask for the mixed results only if the show-specific page missed the query.
+    internal suspend fun catalogPages(
+        query: String,
+        search: suspend (YouTube.SearchFilter) -> List<YTItem>?,
+    ): List<List<YTItem>> = coroutineScope {
+        val episodes = async { withTimeoutOrNull(3500L) { search(YouTube.SearchFilter.FILTER_EPISODE) }.orEmpty() }
+        val shows = withTimeoutOrNull(2400L) { search(YouTube.SearchFilter.FILTER_PODCAST) }
+        val matched = shows.orEmpty().any { item ->
+            itemToShow(item)?.let { PodcastDiscoveryPolicy.relevantShow(query, it.name) } == true
+        }
+        val more = if (shows != null && !matched) {
+            withTimeoutOrNull(1100L) { search(YouTube.SearchFilter("")) }.orEmpty()
+                .filter { itemToShow(it) != null }
+        } else emptyList()
+        listOf(shows.orEmpty() + more, episodes.await())
+    }
+
     suspend fun searchPodcasts(
         query: String
     ): Pair<List<PodcastModel>, List<SongsModel>> =
@@ -691,20 +709,8 @@ object PodcastProvider {
             val shows = mutableListOf<PodcastModel>()
             val episodes = mutableListOf<SongsModel>()
 
-            val filters = listOf(
-                YouTube.SearchFilter.FILTER_PODCAST,
-                YouTube.SearchFilter.FILTER_EPISODE
-            )
-
-            val pages = coroutineScope {
-                filters.map { filter -> async {
-                    // A slow episode lookup must not discard the completed show results.
-                    withTimeoutOrNull(3_500L) {
-                        YouTube.search(query, filter)
-                            .onFailure { Log.e(TAG, "Podcast search failed", it) }
-                            .getOrNull()?.items
-                    }.orEmpty()
-                } }.awaitAll()
+            val pages = catalogPages(query) { filter ->
+                YouTube.search(query, filter, podcastCatalog = true).getOrNull()?.items
             }
             for (items in pages) {
                 for (item in items) {
