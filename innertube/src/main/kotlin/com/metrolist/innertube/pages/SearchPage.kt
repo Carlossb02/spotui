@@ -21,7 +21,39 @@ data class SearchResult(
 )
 
 object SearchPage {
-    fun toYTItem(renderer: MusicResponsiveListItemRenderer): YTItem? {
+    /** Only consume a card's own show link. Albums, channels and ordinary playlists stay out. */
+    fun podcastCard(
+        endpoint: com.metrolist.innertube.models.BrowseEndpoint?,
+        title: String?,
+        publisher: String?,
+        image: String?,
+    ): PodcastItem? {
+        val link = endpoint ?: return null
+        if (!link.isPodcastEndpoint && !link.browseId.startsWith("MPSP")) return null
+        if (title.isNullOrBlank()) return null
+        return PodcastItem(link.browseId, title, publisher?.let { Artist(it, null) }, null, image, null, null)
+    }
+
+    fun podcastCards(section: com.metrolist.innertube.models.SectionListRenderer.Content): List<YTItem> = buildList {
+        section.musicCardShelfRenderer?.let { card ->
+            podcastCard(card.onTap.browseEndpoint, card.title.runs?.firstOrNull()?.text,
+                card.subtitle.runs?.lastOrNull()?.text, card.thumbnail.musicThumbnailRenderer?.getThumbnailUrl())
+                ?.let { add(it) }
+            card.contents.orEmpty().mapNotNull { it.musicResponsiveListItemRenderer }
+                .mapNotNullTo(this) { toYTItem(it, podcastCatalog = true) }
+        }
+        val carousel = section.musicCarouselShelfRenderer?.contents.orEmpty()
+        carousel.mapNotNull { it.musicResponsiveListItemRenderer }
+            .mapNotNullTo(this) { toYTItem(it, podcastCatalog = true) }
+        val cards = carousel.mapNotNull { it.musicTwoRowItemRenderer } +
+            section.gridRenderer?.items.orEmpty().mapNotNull { it.musicTwoRowItemRenderer }
+        cards.mapNotNullTo(this) { card ->
+            podcastCard(card.navigationEndpoint.browseEndpoint, card.title.runs?.firstOrNull()?.text,
+                card.subtitle?.runs?.lastOrNull()?.text, card.thumbnailRenderer.musicThumbnailRenderer?.getThumbnailUrl())
+        }
+    }
+
+    fun toYTItem(renderer: MusicResponsiveListItemRenderer, podcastCatalog: Boolean = false): YTItem? {
         val secondaryLine =
             renderer.flexColumns
                 .getOrNull(1)
@@ -30,10 +62,17 @@ object SearchPage {
                 ?.runs
                 ?.splitBySeparator()
                 .orEmpty()
+        if (podcastCatalog && renderer.isPodcast) {
+            return podcastCard(renderer.navigationEndpoint?.browseEndpoint,
+                renderer.flexColumns.firstOrNull()?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.firstOrNull()?.text,
+                secondaryLine.firstOrNull()?.firstOrNull()?.text, renderer.thumbnail?.musicThumbnailRenderer?.getThumbnailUrl())
+        }
         return when {
             // CRITICAL: Check isEpisode BEFORE isSong — both can match isSong (watchEndpoint or
             // null navigationEndpoint), so episodes must be identified first.
-            renderer.isEpisode -> {
+            renderer.isEpisode || (podcastCatalog && secondaryLine.flatten().any {
+                it.navigationEndpoint?.browseEndpoint?.browseId?.startsWith("MPSP") == true
+            }) -> {
                 val libraryTokens = PageHelper.extractLibraryTokensFromMenuItems(renderer.menu?.menuRenderer?.items)
 
                 // The subtitle line structure differs between filtered and unfiltered search:
@@ -44,23 +83,18 @@ object SearchPage {
                 //
                 // Strategy: locate the podcast section by its PODCAST_SHOW_DETAIL_PAGE link;
                 // the date is in the section immediately before it.
-                val podcastSectionIndex = secondaryLine.indexOfFirst { section ->
-                    section.any { run ->
-                        run.navigationEndpoint?.browseEndpoint
-                            ?.browseEndpointContextSupportedConfigs
-                            ?.browseEndpointContextMusicConfig
-                            ?.pageType == MUSIC_PAGE_TYPE_PODCAST_SHOW_DETAIL_PAGE
+                fun linksShow(run: com.metrolist.innertube.models.Run): Boolean {
+                    val link = run.navigationEndpoint?.browseEndpoint ?: return false
+                    return link.isPodcastEndpoint || (podcastCatalog && link.browseId.startsWith("MPSP"))
+                }
+                val podcastSectionIndex = secondaryLine.indexOfFirst { it.any(::linksShow) }
+                val podcast = secondaryLine.getOrNull(podcastSectionIndex)?.let { section ->
+                    val run = if (podcastCatalog) section.firstOrNull(::linksShow) else section.firstOrNull()
+                    run?.let {
+                        val id = it.navigationEndpoint?.browseEndpoint?.browseId ?: return null
+                        Album(name = it.text, id = if (podcastCatalog && id.startsWith("PL")) "MPSP" + id else id)
                     }
                 }
-
-                val podcast = if (podcastSectionIndex >= 0) {
-                    secondaryLine[podcastSectionIndex].firstOrNull()?.let { run ->
-                        Album(
-                            name = run.text,
-                            id = run.navigationEndpoint?.browseEndpoint?.browseId ?: return null,
-                        )
-                    }
-                } else null
 
                 val publishDateText = if (podcastSectionIndex > 0)
                     secondaryLine.getOrNull(podcastSectionIndex - 1)?.firstOrNull()?.text
