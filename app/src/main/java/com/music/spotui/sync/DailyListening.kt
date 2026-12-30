@@ -30,7 +30,7 @@ internal object DailyListening {
         return days
     }
 
-    @Synchronized fun add(context: Context, end: Long, elapsed: Long, podcast: Boolean, epoch: Long) {
+    @Synchronized fun add(context: Context, end: Long, elapsed: Long, podcast: Boolean, epoch: Long, stopped: Boolean) {
         if (epoch != historyClearGeneration.get() || elapsed <= 0L) return
         val storage = prefs(context)
         val edit = storage.edit()
@@ -42,7 +42,7 @@ internal object DailyListening {
         edit.apply()
         // Piggyback on normal history sync. Long sessions need an occasional wake of their own.
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastWake >= 300_000L) {
+        if (now - lastWake >= 300_000L || stopped && (lastWake == 0L || now - lastWake >= 15_000L)) {
             lastWake = now
             GoogleDeviceSync.requestSync()
         }

@@ -17,7 +17,7 @@ internal object ListeningRecorder {
     private var pendingEpoch = 0L
     private var lastContext: Context? = null
     private val timerWrites = Channel<() -> Unit>(Channel.UNLIMITED)
-    private fun flush() {
+    private fun flush(stopped: Boolean = false) {
         val ctx = lastContext ?: return
         val ms = pending
         val generation = pendingEpoch
@@ -25,7 +25,7 @@ internal object ListeningRecorder {
         if (ms <= 0L) return
         val end = System.currentTimeMillis()
         pending = 0L
-        timerWrites.trySend { com.music.spotui.sync.DailyListening.add(ctx, end, ms, podcast, generation) }
+        timerWrites.trySend { com.music.spotui.sync.DailyListening.add(ctx, end, ms, podcast, generation, stopped) }
     }
     private val lock = Any()
     private var session: QualifiedListeningSession? = null
@@ -78,7 +78,7 @@ internal object ListeningRecorder {
         }
         lastContext = context.applicationContext
         pending += clock.sample(now, playing && session != null)
-        if (!playing || pending >= 10_000L) flush()
+        if (!playing || pending >= 10_000L) flush(stopped = !playing)
         session?.sample(now, playing, durationMs)?.let {
             writes.trySend(Write(context.applicationContext, it, epoch))
         }
