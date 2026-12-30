@@ -23,15 +23,6 @@ It connects to your real Spotify account and mirrors the Spotify experience.
   <img src="https://github.com/user-attachments/assets/a64f54b3-f69c-4073-970d-d189d5ed5da5" width="32%" alt="Screenshot_2026-07-13-20-43-45-056_com music spotui" />
 </p>
 
-## Actualizaciones durante el cambio a Spotidroid
-
-Gradle genera `Spotidroid_v<versión>.apk`. El actualizador consulta primero `Carlossb02/spotidroid` y usa `Carlossb02/spotui` como respaldo.
-
-Para preparar un APK, pasa el APK compilado y el último APK publicado a `scripts/Stage-UpdateApk.ps1`. El script comprueba el paquete, la firma y que el código de versión haya aumentado antes de copiar el archivo como `Spotidroid_v<versión>.apk`.
-
-```powershell
-./scripts/Stage-UpdateApk.ps1 -Apk ./nuevo.apk -PreviousApk ./publicado.apk -Destination .
-```
 
 ## Credits
 
