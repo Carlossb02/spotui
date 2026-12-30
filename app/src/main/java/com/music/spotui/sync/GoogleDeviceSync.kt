@@ -369,7 +369,7 @@ object GoogleDeviceSync {
         @Volatile private var rulesBlocked=false
 
         private val tracking by lazy { state.optJSONObject("historyTracking") ?: JSONObject() }
-        private val history by lazy { CloudHistory(context,assets,actor,tracking) }
+        private val history by lazy { CloudHistory(context,assets,actor,tracking,uid) }
         private fun restoreDocuments() {
             legacyRead=state.optBoolean("legacyRead")
             clock=state.optLong("clock")

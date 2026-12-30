@@ -1,6 +1,16 @@
 package com.music.spotui.ui.screens
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -90,14 +100,18 @@ internal fun DriveSongLinksScreen(navController: NavController) {
         }
     }
 
-    Scaffold(topBar = {
-        TopAppBar(title = { Text("Enlaces de YouTube") }, navigationIcon = {
+    val green = Color(0xFF1ED760)
+    val muted = Color(0xFFB3B3B3)
+    val surface = Color(0xFF121212)
+    val manual = remember(links) { links.values.count { it.manual } }
+    Scaffold(containerColor = surface, contentColor = Color.White, topBar = {
+        TopAppBar(colors = TopAppBarDefaults.topAppBarColors(containerColor = surface, titleContentColor = Color.White, navigationIconContentColor = Color.White), title = { Text("Enlaces guardados", fontWeight = FontWeight.Bold, fontSize = 19.sp) }, navigationIcon = {
             IconButton(onClick = { navController.popBackStack() }) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver")
             }
         }, actions = {
             TextButton(onClick = SharedSongLinks::requestSync, enabled = owner.isNotBlank() && !view.syncing) {
-                Text("Sincronizar")
+                Icon(Icons.Default.Sync, "Sincronizar", tint = green)
             }
         })
     }) { padding ->
@@ -110,7 +124,19 @@ internal fun DriveSongLinksScreen(navController: NavController) {
                 Text("Vincula tu cuenta de Google para gestionar los enlaces.")
                 return@Column
             }
+            Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)
+                .background(Color(0xFF20352C), RoundedCornerShape(18.dp)).padding(18.dp)) {
+                Text("Google Drive", color = green, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text(links.size.toString() + if (links.size == 1) " enlace" else " enlaces",
+                    fontSize = 28.sp, fontWeight = FontWeight.Black)
+                Text(if (view.syncing) "Sincronizando…" else
+                    (links.size - manual).toString() + " automáticos  ·  " + manual + " manuales", color = muted)
+            }
             OutlinedTextField(
+                leadingIcon = { Icon(Icons.Default.Search, null, tint = muted) },
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = green, unfocusedBorderColor = Color(0xFF333333),
+                    focusedTextColor = Color.White, unfocusedTextColor = Color.White, unfocusedLabelColor = muted, focusedLabelColor = green),
                 value = search, onValueChange = { search = it }, singleLine = true,
                 label = { Text("Buscar canción, artista o enlace") }, modifier = Modifier.fillMaxWidth(),
             )
@@ -132,28 +158,33 @@ internal fun DriveSongLinksScreen(navController: NavController) {
                 }
             }
             if (rows.isEmpty()) Text(if (links.isEmpty()) "Todavía no hay enlaces guardados." else "Sin resultados.")
-            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(bottom = 160.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 items(rows, key = { it.key }) { (key, row) ->
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = key in selected, onCheckedChange = {
+                    Row(Modifier.fillMaxWidth().background(if (key in selected) Color(0xFF19372A) else Color(0xFF1E1E1E),
+                        RoundedCornerShape(14.dp)).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(colors = CheckboxDefaults.colors(checkedColor = green, uncheckedColor = muted), checked = key in selected, onCheckedChange = {
                             selected = if (it) selected + key else selected - key
                         })
                         Column(Modifier.weight(1f)) {
-                            Text(row.title.ifBlank { "Canción" }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(row.artist, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                            Text(row.title.ifBlank { "Canción" }, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(row.artist, color = muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val seconds = row.durationMs / 1000
+                            val length = if (seconds > 0) "%d:%02d  ·  ".format(seconds / 60, seconds % 60) else ""
+
                             row.youtubeUrl?.let { url ->
-                                Text(url, style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary,
+                                Text(length + (if (row.manual) "Manual" else "Automático"), color = muted, fontSize = 12.sp)
+                                Text("youtu.be/" + row.videoId + " ↗", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
+                                    color = green,
                                     modifier = Modifier.clickable {
                                         runCatching { uriHandler.openUri(url) }.onFailure { localError = "No se pudo abrir el enlace." }
                                     })
                             }
                         }
-                        TextButton(onClick = {
+                        IconButton(onClick = {
                             link = row.youtubeUrl.orEmpty()
                             editing = key
-                        }, enabled = !saving) { Text("Editar") }
-                        TextButton(onClick = { deleting = setOf(key) }, enabled = !saving) { Text("Eliminar") }
+                        }, enabled = !saving) { Icon(Icons.Default.Edit, "Editar", tint = muted, modifier = Modifier.size(20.dp)) }
+                        IconButton(onClick = { deleting = setOf(key) }, enabled = !saving) { Icon(Icons.Default.DeleteOutline, "Eliminar", tint = muted, modifier = Modifier.size(21.dp)) }
                     }
                 }
             }

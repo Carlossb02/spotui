@@ -20,7 +20,8 @@ internal data class WrappedStory(
     val audio: SongsModel? = null, val trend: List<Int> = emptyList()
 )
 
-internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private val zone: ZoneId = ZoneId.systemDefault()) {
+internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private val zone: ZoneId = ZoneId.systemDefault(), private val trackedMs: Long = 0L) {
+    private val minutes get() = if (year >= 2027) trackedMs / 60_000L else stats.musicMinutes
     private fun month(entry: HistoryEntry) = Instant.ofEpochMilli(entry.ts).atZone(zone).month
     private val stats = ListeningHistoryStats(entries.filter {
         it.playCount > 0 && Instant.ofEpochMilli(it.ts).atZone(zone).year == year
@@ -138,8 +139,10 @@ internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private
         }
         val ordered = genres.entries.sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
         add(WrappedStory("TU AÑO EN MÚSICA", "Wrapped\n$year", "Toca los lados para avanzar o volver. Mantén pulsado para pausar.", audio = pick(songs.take(10).reversed())))
-        if (stats.musicMinutes > 0) add(WrappedStory("TIEMPO DE ESCUCHA", "%,d".format(Locale.forLanguageTag("es-ES"), stats.musicMinutes),
-            "Minutos estimados a partir de las reproducciones con duración conocida.", audio = pick(songs.filter { it.latest.durationMs > 0 }.sortedByDescending { it.latest.durationMs * it.plays }.take(10))))
+        if (minutes > 0) add(WrappedStory("TIEMPO DE ESCUCHA", "%,d".format(Locale.forLanguageTag("es-ES"), minutes),
+            if (year >= 2027) "Minutos de música escuchados este año, sin pausas ni pódcasts." else "Minutos estimados a partir de las reproducciones con duración conocida.", audio = pick(songs.filter { it.latest.durationMs > 0 }.sortedByDescending { it.latest.durationMs * it.plays }.take(10))))
+        else if (year >= 2027) add(WrappedStory("TU ACTIVIDAD", stats.musicPlays.toString(),
+            "Reproducciones de música registradas este año.", audio = pick(songs.take(10))))
         val peak = months.maxBy { it.value }
         add(WrappedStory("TU MES MÁS MUSICAL", peak.key.label(),
             "${peak.value} de tus ${stats.musicPlays} reproducciones fueron en ${peak.key.label().lowercase()}.",
@@ -223,7 +226,7 @@ internal class AnnualWrapped(entries: List<HistoryEntry>, val year: Int, private
             image = artists.firstOrNull()?.let { profile(it)?.image }?.ifBlank { null } ?: first.latest.image,
             topSongs = songs.take(5).map { it.name }, topArtists = artists.take(5).map { it.name },
             audio = pick(songs.take(5)), rows = listOfNotNull(
-            if (stats.musicMinutes > 0) WrappedRow("Minutos estimados", stats.musicMinutes.toString()) else null,
+            if (minutes > 0) WrappedRow(if (year >= 2027) "Minutos escuchados" else "Minutos estimados", minutes.toString()) else null,
             WrappedRow("Canción", first.name, first.latest.image),
             artists.firstOrNull()?.let { WrappedRow("Artista", it.name, profile(it)?.image.orEmpty()) },
             ordered.firstOrNull()?.let { WrappedRow("Género", it.key) },

@@ -144,9 +144,21 @@ internal object SharedSongLinks {
         if (!SongLinkEdit.videoIdPattern.matches(videoId)) return
         enqueue(owner) { current, at ->
             val old = current.edits[track.key]
+            if (old?.videoId == videoId && old.durationMs == 0L && track.durationMs > 0L && (!manual || old.manual)) {
+                // Filling metadata must not outrank a concurrent manual edit or a deletion.
+                return@enqueue SongLinkReplica(edits = mapOf(track.key to old.copy(durationMs = track.durationMs)))
+            }
             if (old?.videoId != null && (!manual && old != replaceFailed || old.videoId == videoId && old.manual == manual)) return@enqueue null
             SongLinkReplica(edits = mapOf(track.key to SongLinkEdit(videoId, track.title,
-                track.artist, manual, at, actor)))
+                track.artist, manual, at, actor, track.durationMs.takeIf { it > 0 } ?: old?.durationMs ?: 0L)))
+        }
+    }
+
+    fun fillDuration(owner: String, key: String, expected: SongLinkEdit, duration: Long) {
+        if (duration <= 0L || expected.videoId == null || expected.durationMs > 0) return
+        enqueue(owner) { current, _ ->
+            if (current.edits[key] != expected) return@enqueue null
+            SongLinkReplica(edits = mapOf(key to expected.copy(durationMs = duration)))
         }
     }
 
