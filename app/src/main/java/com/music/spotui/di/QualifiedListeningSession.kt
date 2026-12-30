@@ -7,6 +7,8 @@ import com.music.spotui.data.preferences.HistoryEntry
 internal class QualifiedListeningSession(
     private val song: SongsModel, private val startedAt: Long, private val eventId: String,
 ) {
+    val podcast = com.music.spotui.data.preferences.isHistoryEpisodeSource(song.url) ||
+        com.music.spotui.data.preferences.isHistoryEpisodeSource(song.spotifyTrackId)
     private var lastAt: Long? = null
     private var wasPlaying = false
     private var listenedMs = 0L
@@ -20,7 +22,6 @@ internal class QualifiedListeningSession(
         if (listenedMs < 30_000L || (emittedDuration >= 0L && (duration <= 0L || emittedDuration == duration))) return null
         emittedDuration = duration
         return HistoryEntry(startedAt, song.id, song.title, song.singer, song.album, song.coverUri, song.url,
-            duration, song.spotifyTrackId, qualified = true, eventId = eventId, mediaType = if (com.music.spotui.data.preferences.isHistoryEpisodeSource(song.url) ||
-                com.music.spotui.data.preferences.isHistoryEpisodeSource(song.spotifyTrackId)) "podcast" else "music",explicit=song.explicit)
+            duration, song.spotifyTrackId, qualified = true, eventId = eventId, mediaType = if (podcast) "podcast" else "music",explicit=song.explicit)
     }
 }

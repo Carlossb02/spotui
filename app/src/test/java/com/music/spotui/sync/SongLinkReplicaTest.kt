@@ -4,6 +4,37 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SongLinkReplicaTest {
+    @Test fun dailyTotalsExcludeOwnSyncedCopyAndRespectRemoteClear() {
+        val obj = org.json.JSONObject().put("elapsed", org.json.JSONObject()
+            .put("01mphone", 60000L).put("01mtablet", 32000L).put("01ptablet", 12000L))
+        val offsets = DailyListening.offsetsForMonth("2027-01", obj, "phone")
+        assertEquals(32000L, offsets["2027-01-01m"])
+        assertEquals(12000L, offsets["2027-01-01p"])
+        obj.put("reset", org.json.JSONObject().put("01mphone", 60000L).put("01mtablet", 32000L))
+        val reset = DailyListening.offsetsForMonth("2027-01", obj, "phone")
+        assertEquals(5000L, 65000L + reset.getValue("2027-01-01m"))
+    }
+
+    @Test fun durationSurvivesOlderReplicasWithoutDefeatingDeletes() {
+        val timed = SongLinkReplica(edits = mapOf("spotify:one" to first.copy(durationMs = 181123)))
+        assertEquals(timed, SongLinkReplica.parse(timed.json()))
+        assertEquals(timed, automatic.merge(timed))
+        assertEquals(timed, timed.merge(automatic))
+        assertTrue(timed.merge(SongLinkReplica(clearedAt = 11)).edits.isEmpty())
+        assertFalse(timed.json().toString().contains("cover"))
+    }
+
+    @Test fun timeUsesAudibleIntervalsAndLocalMidnight() {
+        val clock = com.music.spotui.di.AudibleClock()
+        assertEquals(0L, clock.sample(0, true))
+        assertEquals(2400L, clock.sample(2400, false))
+        assertEquals(0L, clock.sample(7200, true))
+        assertEquals(1600L, clock.sample(8800, false))
+        val zone = java.time.ZoneId.of("Europe/Madrid")
+        val end = java.time.LocalDate.of(2027, 1, 1).atStartOfDay(zone).toInstant().toEpochMilli() + 1500
+        assertEquals(listOf(2500L, 1500L), DailyListening.split(end, 4000, zone).values.toList())
+    }
+
     private val first = SongLinkEdit("abcdefghijk", "Song", "Artist", false, 10, "tablet")
     private val automatic = SongLinkReplica(edits = mapOf("spotify:one" to first))
 

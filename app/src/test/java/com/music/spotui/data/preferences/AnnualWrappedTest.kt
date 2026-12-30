@@ -11,6 +11,13 @@ class AnnualWrappedTest {
         url = "query", spotifyTrackId = "one", durationMs = 180000, playCount = plays
     )
 
+    @Test fun measuredMinutesReplaceTrackDurationsFrom2027() {
+        val pages = AnnualWrapped(listOf(entry("2027-01-03", 18)), 2027, zone, 125000L).stories(emptyList())
+        assertEquals("2", pages.single { it.title == "TIEMPO DE ESCUCHA" }.headline)
+        assertFalse(AnnualWrapped(listOf(entry("2027-01-03")), 2027, zone).stories(emptyList())
+            .any { it.title == "TIEMPO DE ESCUCHA" })
+    }
+
     @Test fun decemberOnlyEveryYear() {
         for (year in 2026..2029) {
             assertNull(wrappedYear(LocalDate.of(year, 11, 30)))

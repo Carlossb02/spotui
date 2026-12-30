@@ -785,7 +785,7 @@ object SongPlayer {
         )
         if (key != null && !refreshLink && !clearAltStream && alternative?.isYouTube == true) {
             SharedSongLinks.get(key)?.let { ignoredDriveLinks[song.url] = it }
-            SharedSongLinks.record(SongLinkTrack(key, song.title, song.singer), alternative.value, manual = true)
+            SharedSongLinks.record(SongLinkTrack(key, song.title, song.singer, song.durationMs.toLong()), alternative.value, manual = true)
         } else {
             forgetDriveLink(song.url, key)
         }
@@ -1077,7 +1077,10 @@ object SongPlayer {
 
         if (!isRecovery) {
             ListeningRecorder.sample(appContext, player?.isPlaying == true, player?.duration ?: 0L)
-            matchTrack?.let { ListeningRecorder.begin(it) }
+            if (matchTrack != null) ListeningRecorder.begin(matchTrack)
+            else ListeningRecorder.begin(com.music.spotui.data.entity.SongsModel(
+                id = 0, title = "", singer = "", album = "", coverUri = "", url = song
+            ))
         }
         playWhenResolved = true
         playbackResolving = true // do this BEFORE pausing the outgoing player
@@ -4797,8 +4800,13 @@ object SongPlayer {
         if (!manual && !com.music.spotui.data.preferences.useSongLinks(ctx)) return
         val failed = ignoredDriveLinks[query]
         val saved = SharedSongLinks.get(key)
-        if (!currentSource.startsWith("YouTube") && !manual || saved != null && saved != failed) return
-        val track = SongLinkTrack(key, title, artist)
+        val duration = expectedDurationMs(query) ?: player?.duration?.takeIf { it > 0 } ?: 0L
+        val track = SongLinkTrack(key, title, artist, duration)
+        if (saved != null && saved != failed) {
+            SharedSongLinks.fillDuration(owner, key, saved, duration)
+            return
+        }
+        if (!currentSource.startsWith("YouTube") && !manual) return
         scope.launch {
             StreamSelections.get(ctx, query)?.videoId?.let {
                 SharedSongLinks.record(track, it, manual = manual, owner = owner, replaceFailed = failed)

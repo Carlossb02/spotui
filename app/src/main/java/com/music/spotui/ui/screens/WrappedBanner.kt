@@ -71,7 +71,8 @@ internal fun WrappedHub(season: Int, nav: androidx.navigation.NavController) {
     val dismiss = { chapter = null }
     val recap by produceState<AnnualWrapped?>(null, season) {
         value = withContext(Dispatchers.IO) {
-            AnnualWrapped(getListeningHistory(context, year = season, limit = Int.MAX_VALUE), season)
+            AnnualWrapped(getListeningHistory(context, year = season, limit = Int.MAX_VALUE), season,
+                trackedMs = com.music.spotui.sync.DailyListening.read(context, season).sumOf { it.music })
         }
     }
     val data = recap

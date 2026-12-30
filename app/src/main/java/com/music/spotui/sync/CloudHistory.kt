@@ -8,7 +8,8 @@ import java.time.YearMonth
 import java.time.ZoneId
 
 /** One monotonic counter per device/recording/month, never one cloud event per play. */
-internal class CloudHistory(private val context:Context,private val assets:DriveAssets,private val actor:String,private val tracking:JSONObject) {
+internal class CloudHistory(private val context:Context,private val assets:DriveAssets,private val actor:String,private val tracking:JSONObject, private val uid:String) {
+    private var dailyVersion = -1L
     private var nativeVersion=-1L
     private var projectedTrees:Map<String,SyncTree>?=null
     private var projectedIdentities=-1
@@ -22,6 +23,11 @@ internal class CloudHistory(private val context:Context,private val assets:Drive
         return "history:"+SyncTree.digest("$period:$identity:${e.qualified}")
     }
     fun scan(docs:Map<String,SyncTree>,put:(String,Any,Boolean)->Unit) {
+        val daily = DailyListening.revision.value
+        if (daily != dailyVersion) {
+            DailyListening.scan(context, docs, put)
+            dailyVersion = daily
+        }
         val version=deviceListeningHistoryVersion.value
         if(version==nativeVersion)return
         val native=getDeviceListeningHistory(context,limit=Int.MAX_VALUE)
@@ -67,7 +73,7 @@ internal class CloudHistory(private val context:Context,private val assets:Drive
         }.getOrNull() } }.toSet()
         docs.filterKeys { it.startsWith("history:") && (all || it in wanted) }.forEach { (k,tree)->
             val value=tree.value() as? JSONObject?:return@forEach
-            val counts=value.optJSONObject("counts")?:return@forEach
+            val counts=value.optJSONObject("counts") ?: value.optJSONObject("elapsed") ?: return@forEach
             val reset=value.optJSONObject("reset")?:JSONObject().also { value.put("reset",it) }
             counts.keys().forEach { reset.put(it,maxOf(reset.optLong(it),counts.optLong(it))) };put(k,value,true)
         }
@@ -78,6 +84,7 @@ internal class CloudHistory(private val context:Context,private val assets:Drive
         val previous=projectedTrees
         if(!force && previous!=null && previous.size==current.size &&
             current.all { (key,tree)->previous[key] === tree } && projectedIdentities==assets.identityVersion())return projectedEntries
+        DailyListening.project(context, current, uid)
         val entries=current.values.mapNotNull { tree->
         val p=tree.value() as? JSONObject?:return@mapNotNull null
         val counts=p.optJSONObject("counts")?:return@mapNotNull null;val reset=p.optJSONObject("reset")?:JSONObject()

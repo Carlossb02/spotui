@@ -135,7 +135,13 @@ fun getListeningHistory(context: Context, year: Int? = null, month: Int? = null,
     val knownEpisodes = PodcastResumeStore.entries.value.flatMap { listOf(it.episode.url, it.episode.spotifyTrackId) }.toMutableSet()
     context.getSharedPreferences("spotui_episode_show_map_v1", Context.MODE_PRIVATE).all.keys
         .forEach { knownEpisodes += "yt_ep:$it" }
-    return repairLegacyPodcastHistory(rows, knownEpisodes)
+    return repairLegacyPodcastHistory(rows, knownEpisodes).map { entry ->
+        if (entry.durationMs > 0 || entry.isPodcast()) entry else {
+            val links = com.music.spotui.sync.SharedSongLinks
+            val duration = links.get(links.key(entry.url, entry.historySpotifyId()))?.durationMs ?: 0L
+            if (duration > 0) entry.copy(durationMs = duration) else entry
+        }
+    }
 }
 internal fun notifySyncedHistoryChanged() { _listeningHistoryVersion.update { it + 1L } }
 internal fun storeQualifiedListening(context: Context, entry: HistoryEntry, expectedClearGeneration: Long) = synchronized(historyLock) {
@@ -165,6 +171,7 @@ fun removeListeningHistory(context: Context, entry: HistoryEntry) = synchronized
 fun clearListeningHistory(context: Context) = synchronized(historyLock) {
     com.music.spotui.sync.CloudHistory.requestDelete(context)
     historyClearGeneration.incrementAndGet()
+    com.music.spotui.sync.DailyListening.clear(context)
     directory(context).listFiles().orEmpty().forEach { check(!it.exists() || it.delete()) { "Could not clear listening history" } }
     context.getSharedPreferences("ListeningHistory", Context.MODE_PRIVATE).edit().remove("entries").apply()
     deviceHistoryChanged()

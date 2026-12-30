@@ -122,7 +122,7 @@ internal data class SyncTree(val fields: Map<String,SyncValue> = emptyMap()) {
                 // A removed subtree is one tombstone. Keep its children so a genuine
                 // later re-add restores the complete item, including its stable id.
                 if(value==null && path.isNotEmpty() && !after.containsKey(path.substringBeforeLast('/',"")))return@forEach
-                val mode=if(history && (path.startsWith("/counts/") || path.startsWith("/reset/") || path=="/ts"))"max"
+                val mode=if(history && (path.startsWith("/elapsed/") || path.startsWith("/counts/") || path.startsWith("/reset/") || path=="/ts"))"max"
                     else if(name in setOf("title","artist","singer","author","album","cover","coverUri","image","durationMs"))"fill" else "latest"
                 out[path]=SyncValue(value?:"null",stamp,value==null,mode)
                 if(value!=null) { var parent=path;while(parent.isNotEmpty()){parent=parent.substringBeforeLast('/',"");after[parent]?.let { out[parent]=SyncValue(it,stamp) }} }

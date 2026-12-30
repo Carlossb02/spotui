@@ -5,6 +5,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MusicSearchRecoveryTest {
+    @Test fun burstKeepsEveryQueryAndOnlyPacesExcessStarts() = runBlocking {
+        var clock = 0L
+        val guard = MusicSearchRecovery { clock }
+        val results = (1..8).map { q -> guard.search(pause = { clock += it }) { listOf(q) }.single() }
+        assertEquals((1..8).toList(), results)
+        assertEquals(700L, clock)
+    }
+
     @Test fun sustainedBackgroundTrafficSlowsDownWithoutHoldingTheFirstTap() = runBlocking {
         var clock = 0L
         val guard = MusicSearchRecovery { clock }

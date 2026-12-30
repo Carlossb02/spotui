@@ -79,9 +79,17 @@ fun HistoryScreen(navController: NavController) {
             RecapData(getListeningHistory(context, request.first, request.second, Int.MAX_VALUE), listeningHistoryMonths(context))
         }
     }
+    val timeRevision by com.music.spotui.sync.DailyListening.revision.collectAsState()
+    val days by produceState(emptyList<com.music.spotui.sync.ListeningDay>(), timeRevision, revision) {
+        value = withContext(Dispatchers.IO) { com.music.spotui.sync.DailyListening.read(context) }
+    }
+    val months = remember(days, data.months) { (data.months + days.map { java.time.YearMonth.from(it.date) }).distinct() }
+    val activeDays = remember(days, period, year, month) {
+        days.filter { period == RecapPeriod.ALL || it.date.year == year && (period == RecapPeriod.YEAR || it.date.monthValue == month) }
+    }
     val history = data.history
     val stats = data.stats
-    val years = remember(data.months, today.year) { (data.months.map { it.year } + today.year).distinct().sortedDescending() }
+    val years = remember(months, today.year) { (months.map { it.year } + today.year).distinct().sortedDescending() }
     val storageError = uiLocalized("No se pudo actualizar el historial")
     fun editHistory(work: () -> Unit) {
         scope.launch {
@@ -122,7 +130,7 @@ fun HistoryScreen(navController: NavController) {
                 Row(Modifier.fillMaxWidth().padding(12.dp, 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { navController.navigateUp() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, uiLocalized("Volver"), tint = Color.White) }
                     Text(uiLocalized("Historial de escucha"), color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                    if (history.isNotEmpty()) IconButton(onClick = { showClearDialog = true }) { Icon(Icons.Default.DeleteOutline, uiLocalized("Borrar historial"), tint = MutedText) }
+                    if (history.isNotEmpty() || days.isNotEmpty()) IconButton(onClick = { showClearDialog = true }) { Icon(Icons.Default.DeleteOutline, uiLocalized("Borrar historial"), tint = MutedText) }
                 }
             }
             item(key = "period") {
@@ -141,7 +149,7 @@ fun HistoryScreen(navController: NavController) {
                             years.forEach { availableYear ->
                                 HorizontalDivider(color = Color(0xFF363636))
                                 DropdownMenuItem(text = { Text(availableYear.toString(), fontWeight = FontWeight.Bold, color = if (period == RecapPeriod.YEAR && year == availableYear) SpotifyGreen else Color.White) }, onClick = { year = availableYear; period = RecapPeriod.YEAR; periodMenu = false })
-                                (data.months + java.time.YearMonth.of(today.year, today.monthValue)).distinct().filter { it.year == availableYear }.sortedDescending().forEach { available ->
+                                (months + java.time.YearMonth.of(today.year, today.monthValue)).distinct().filter { it.year == availableYear }.sortedDescending().forEach { available ->
                                     DropdownMenuItem(text = { Text(available.format(java.time.format.DateTimeFormatter.ofPattern("LLLL yyyy", java.util.Locale.getDefault())), color = if (period == RecapPeriod.MONTH && year == available.year && month == available.monthValue) SpotifyGreen else Color.White) }, onClick = {
                                         year = available.year; month = available.monthValue; period = RecapPeriod.MONTH; periodMenu = false
                                     })
@@ -163,21 +171,13 @@ fun HistoryScreen(navController: NavController) {
                 }
             }
             item(key = "recap") {
-                AnimatedContent(targetState = kind, label = "history_recap") { selectedKind -> HistoryRecap(stats, selectedKind) }
+                AnimatedContent(targetState = kind, label = "history_recap") { selectedKind -> HistoryRecap(stats, selectedKind, activeDays) }
             }
             if (history.isNotEmpty()) {
                 item(key = "totals") {
                     Row(Modifier.fillMaxWidth().padding(20.dp, 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         HistoryCountCard(uiLocalized("Música"), stats.musicPlays, Color(0xFF242424), Modifier.weight(1f)) { kind = HistoryKind.MUSIC }
                         HistoryCountCard(uiLocalized("Podcasts"), stats.podcastPlays, Color(0xFF242424), Modifier.weight(1f)) { kind = HistoryKind.PODCASTS }
-                    }
-                }
-                if (kind != HistoryKind.PODCASTS) item(key = "minutes") {
-                    Column(Modifier.fillMaxWidth().padding(20.dp, 8.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xFF242424)).padding(22.dp)) {
-                        Icon(Icons.Default.Headphones, null, tint = Color(0xFFD7F769), modifier = Modifier.size(28.dp))
-                        Text(java.text.NumberFormat.getIntegerInstance().format(stats.musicMinutes), color = Color.White, fontSize = 44.sp, fontWeight = FontWeight.Black)
-                        Text(uiLocalized("Minutos de música"), color = Color.White, fontWeight = FontWeight.Bold)
-
                     }
                 }
                 if (kind != HistoryKind.PODCASTS && stats.tracks.isNotEmpty()) item(key = "video_recap") {
@@ -251,24 +251,55 @@ fun HistoryScreen(navController: NavController) {
 
 
 @Composable
-private fun HistoryRecap(stats: ListeningHistoryStats, kind: HistoryKind) {
-    val transition = rememberInfiniteTransition(label = "recap_shapes")
-    val rotation by transition.animateFloat(initialValue = -15f, targetValue = 18f, animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing), RepeatMode.Reverse), label = "recap_rotation")
-    val selected = stats.filtered(kind)
-    val count by animateIntAsState(selected.sumOf { it.playCount }, tween(650), label = "recap_count")
-    val accent = SpotifyGreen
-    Box(Modifier.fillMaxWidth().padding(20.dp, 12.dp).clip(RoundedCornerShape(24.dp)).background(Brush.verticalGradient(listOf(Color(0xFF15392A), Color(0xFF1A1A1A))))) {
-        Canvas(Modifier.matchParentSize().graphicsLayer { rotationZ = rotation; scaleX = 1.25f; scaleY = 1.25f }) {
-            drawCircle(accent.copy(alpha = 0.22f), size.width * 0.55f, Offset(size.width * 0.95f, size.height * 0.1f))
-            drawCircle(SpotifyGreen.copy(alpha = 0.10f), size.width * 0.34f, Offset(size.width * 0.8f, size.height * 1.2f))
-        }
-        Column(Modifier.fillMaxWidth().padding(24.dp)) {
-            Text(uiLocalized("TU ACTIVIDAD"), color = accent, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 2.sp)
-            Spacer(Modifier.height(18.dp))
-            Text(uiLocalized(when(kind) { HistoryKind.ALL -> "Tu historial"; HistoryKind.MUSIC -> "Tu música"; HistoryKind.PODCASTS -> "Tus podcasts" }), color = Color.White, fontSize = 32.sp, lineHeight = 36.sp, fontWeight = FontWeight.Black)
-            Spacer(Modifier.height(22.dp))
-            Text("$count", color = accent, fontSize = 48.sp, fontWeight = FontWeight.Black)
-            Text(uiLocalized("Reproducciones"), color = Color.White, fontSize = 13.sp)
+private fun HistoryRecap(stats: ListeningHistoryStats, kind: HistoryKind, days: List<com.music.spotui.sync.ListeningDay>) {
+    val podcast = kind == HistoryKind.PODCASTS
+    val accent = if (podcast) Color(0xFF91C4FF) else SpotifyGreen
+    val values = remember(days, podcast) {
+        days.map { it.date to if (podcast) it.podcasts else it.music }.filter { it.second > 0L }
+    }
+    val total = values.sumOf { it.second }
+    val peak = values.maxOfOrNull { it.second } ?: 1L
+    val date = java.time.format.DateTimeFormatter.ofPattern("EEE d MMM yyyy", java.util.Locale.forLanguageTag("es"))
+    fun time(ms: Long): String {
+        val sec = ms / 1000
+        return if (sec >= 3600) "%d h %02d min %02d s".format(sec / 3600, sec / 60 % 60, sec % 60)
+            else "%d min %02d s".format(sec / 60, sec % 60)
+    }
+    var expanded by remember(kind, values.firstOrNull()?.first) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(20.dp, 10.dp).clip(RoundedCornerShape(20.dp))
+        .background(Brush.verticalGradient(listOf(if (podcast) Color(0xFF192D47) else Color(0xFF143627), Color(0xFF1E1E1E))))
+        .padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(if (podcast) "PÓDCASTS" else "MÚSICA", color = accent, fontSize = 12.sp, letterSpacing = 2.sp, fontWeight = FontWeight.Bold)
+        Text(time(total), color = Color.White, fontWeight = FontWeight.Black, fontSize = 29.sp)
+        if (values.isNotEmpty()) {
+            Text("Tiempo registrado · " + values.size + (if (values.size == 1) " día activo" else " días activos"),
+                color = MutedText, fontSize = 13.sp)
+            Text("Media por día activo  ·  " + time(total / values.size), color = Color.White, fontSize = 14.sp)
+            HorizontalDivider(color = Color.White.copy(alpha = .12f))
+            Text("Actividad diaria", color = Color.White, fontWeight = FontWeight.Bold)
+            val shown = if (expanded) values else values.take(5)
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
+                items(shown, key = { it.first.toEpochDay() }) { (day, ms) ->
+                    Column(Modifier.padding(vertical = 6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(day.format(date), color = MutedText, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            Text(time(ms), color = Color.White, fontSize = 13.sp)
+                        }
+                        Spacer(Modifier.height(5.dp))
+                        Box(Modifier.fillMaxWidth().height(5.dp).background(Color(0xFF393939), RoundedCornerShape(8.dp))) {
+                            Box(Modifier.fillMaxWidth(ms.toFloat() / peak).fillMaxHeight().background(accent, RoundedCornerShape(8.dp)))
+                        }
+                    }
+                }
+            }
+            if (values.size > 5) TextButton(onClick = { expanded = !expanded }) {
+                Text(if (expanded) "Ver menos" else "Ver todos los días", color = accent)
+            }
+        } else Text("Sin tiempo registrado en este periodo.", color = MutedText)
+        if (!podcast && stats.musicMinutes > 0) {
+            Text("Duración acumulada de las canciones completas · " + stats.musicMinutes + " min",
+                color = MutedText, fontSize = 12.sp)
+            Text("Incluye reproducciones anteriores al contador y no descuenta los saltos.", color = MutedText, fontSize = 11.sp)
         }
     }
 }
@@ -373,6 +404,8 @@ private fun HistoryRow(
             Text(entry.title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
             if(entry.explicit)com.music.spotui.ui.components.ExplicitBadge()
+            if (entry.durationMs > 0) Text("%d:%02d".format(entry.durationMs / 60000, entry.durationMs / 1000 % 60),
+                color = MutedText, fontSize = 12.sp)
             Text(
                 "${entry.playCount} ${uiLocalized("reproducciones")} • ${if (entry.isPodcast()) "Podcast • " else ""}${entry.singer} • ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(entry.ts))}",
                 color = Color.Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,

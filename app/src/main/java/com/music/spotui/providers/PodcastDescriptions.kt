@@ -26,6 +26,8 @@ internal object PodcastDescriptions {
         val key = feedKey(src?.channelId, playlist) ?: return@withContext emptyMap()
         gate.withLock {
             cache.get(key)?.let { return@withLock it }
+            // Cosmetic metadata never competes with a foreground lookup or recovery probe.
+            if (com.music.spotui.di.SongPlayer.deferCatalogSearch()) return@withLock emptyMap()
             val connection = URL("https://www.youtube.com/feeds/videos.xml?" + key).openConnection() as HttpURLConnection
             try {
                 connection.connectTimeout = 2500

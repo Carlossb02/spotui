@@ -152,7 +152,7 @@ fun GoogleAccountSettings(onOpenDetails: (() -> Unit)? = null, onOpenLinks: (() 
                 SelectionContainer { Text("UID: ${status.uid}", color = secondary, style = MaterialTheme.typography.bodySmall) }
             }
             if (onOpenLinks != null && status.uid.isNotBlank()) {
-                TextButton(onClick = onOpenLinks) { Text("Gestionar enlaces de YouTube", color = green) }
+                TextButton(onClick = onOpenLinks) { Text("Enlaces guardados", color = green) }
             }
             if (onOpenDetails != null) {
                 TextButton(onClick = onOpenDetails) { Text("Ver sincronización", color = green) }

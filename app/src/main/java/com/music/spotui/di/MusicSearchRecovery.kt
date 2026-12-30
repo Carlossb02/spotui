@@ -67,7 +67,9 @@ internal class MusicSearchRecovery(
                 while (recentStarts.isNotEmpty() && time - recentStarts.first !in 0L until 4000L)
                     recentStarts.removeFirst()
                 val cautious = time < cautiousUntil
-                val due = maxOf(if (priority) 0L else nextBackground,
+                // Slow only bursts of primary requests. Variants still run in original order.
+                val burstDue = if (recentStarts.size >= 6) recentStarts.last() + 350L else 0L
+                val due = maxOf(burstDue, if (priority) 0L else nextBackground,
                     if (variant) nextVariant else 0L,
                     if (cautious) nextAfterRefusal else 0L)
                 if (due <= time) {
