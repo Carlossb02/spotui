@@ -48,6 +48,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -595,6 +596,13 @@ class PlaybackService : MediaLibraryService() {
             .setSessionActivity(sessionActivity)
             .build()
         scheduleMediaNotificationRefresh()
+        serviceScope.launch {
+            com.music.spotui.data.preferences.SubscribedPodcastPref.revision.drop(1).collect {
+                mediaSession?.notifyChildrenChanged(NODE_PODCASTS, Int.MAX_VALUE, null)
+                mediaSession?.notifyChildrenChanged(NODE_HOME, Int.MAX_VALUE, null)
+                mediaSession?.notifyChildrenChanged(NODE_LIBRARY, Int.MAX_VALUE, null)
+            }
+        }
 
         // The session must see a buffering/play-intent event while the current
         // stream URL is being resolved. Otherwise Media3 may demote the service
@@ -1527,7 +1535,9 @@ class PlaybackService : MediaLibraryService() {
                     else {
                         // Return the first YouTube page quickly. Do not wait for all
                         // podcast continuations while the driver is browsing.
-                        val stored = storedTracks("podcast:" + show.id)
+                        val stored = carSection({ android.util.Log.w("SpotidroidAuto", "Episode cache unavailable", it) }) {
+                            storedTracks("podcast:" + show.id)
+                        }
                         val recent = runCatching { com.music.spotui.data.api.FollowingReleaseFeed
                             .cachedEpisodes(applicationContext, listOf(show.id)) }.getOrDefault(emptyList())
                         val cached = (recent + stored).distinctBy { it.url }
@@ -1681,15 +1691,37 @@ class PlaybackService : MediaLibraryService() {
         }.also { playlistRefresh = it }
     }
 
+    private var offlineRead: kotlinx.coroutines.Deferred<Unit>? = null
+    private var offlineAccount: String? = null
+
+    @Synchronized private fun readOfflineOnce(account: String): kotlinx.coroutines.Deferred<Unit> {
+        offlineRead?.takeIf { account == offlineAccount }?.let { return it }
+        offlineAccount = account
+        return carBrowseScope.async {
+            val offline = carSection({ android.util.Log.w("SpotidroidAuto", "Offline library unavailable", it) }) {
+                repository.storedCarLibrary().filter(::isBrowsePlaylist)
+            }
+            if (offline.isNotEmpty()) serviceScope.launch {
+                if (SpotifySession.spDc(applicationContext) != account) return@launch
+                mediaSession?.notifyChildrenChanged(NODE_PLAYLISTS, offline.size, null)
+                mediaSession?.notifyChildrenChanged(NODE_HOME, Int.MAX_VALUE, null)
+                mediaSession?.notifyChildrenChanged(NODE_LIBRARY, Int.MAX_VALUE, null)
+            }
+        }.also { offlineRead = it }
+    }
+
     private suspend fun autoPlaylists(waitForRemote: Boolean): List<com.music.spotui.data.entity.LibraryEntry> {
         val account = SpotifySession.spDc(applicationContext)
         LibraryCatalogCache.read(applicationContext)
         val local = repository.cachedLibraryEntries().orEmpty().filter(::isBrowsePlaylist)
         val refresh = account.takeIf { it.isNotBlank() }?.let { refreshPlaylists(it) }
-        if (waitForRemote && local.isEmpty()) {
-            val offline = repository.storedCarLibrary().filter(::isBrowsePlaylist)
-            if (offline.isNotEmpty() || refresh == null) return offline
-            kotlinx.coroutines.withTimeoutOrNull(4500L) { refresh.await() }
+        if (local.isEmpty()) {
+            val offline = readOfflineOnce(account)
+            if (!waitForRemote) return local
+            kotlinx.coroutines.withTimeoutOrNull(4500L) {
+                offline.await()
+                if (repository.cachedLibraryEntries().orEmpty().none(::isBrowsePlaylist)) refresh?.await()
+            }
             return repository.cachedLibraryEntries().orEmpty().filter(::isBrowsePlaylist)
         }
         return local
@@ -1699,9 +1731,13 @@ class PlaybackService : MediaLibraryService() {
         com.music.spotui.data.api.LibraryContentMemory.read(applicationContext, key).orEmpty()
 
     private suspend fun landingCollections(limit: Int): List<MediaItem> {
-        val shows = com.music.spotui.data.preferences.SubscribedPodcastPref
-            .getSubscribedPodcasts(applicationContext).filter { it.id.isNotBlank() }.take(limit)
-        val playlists = autoPlaylists(waitForRemote = false).take(limit)
+        val shows = carSection({ android.util.Log.w("SpotidroidAuto", "Shows unavailable", it) }) {
+            com.music.spotui.data.preferences.SubscribedPodcastPref
+                .getSubscribedPodcasts(applicationContext).filter { it.id.isNotBlank() }.take(limit)
+        }
+        val playlists = carSection({ android.util.Log.w("SpotidroidAuto", "Playlists unavailable", it) }) {
+            autoPlaylists(waitForRemote = false).take(limit)
+        }
         return buildList {
             repeat(limit) { index ->
                 playlists.getOrNull(index)?.let {

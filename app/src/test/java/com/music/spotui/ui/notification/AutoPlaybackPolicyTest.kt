@@ -33,6 +33,19 @@ class AutoPlaybackPolicyTest {
         assertEquals(null, restoredBrowseIndex(listOf(8), 0, 7))
     }
 
+    @Test fun failedSourceDoesNotDiscardOtherCarSections() = kotlinx.coroutines.runBlocking {
+        val cached = carSection<String>({}) { error("missing cache") }
+        val shows = carSection({ throw it }) { listOf("show") }
+        assertEquals(listOf("resume", "show"), listOf("resume") + cached + shows)
+    }
+
+    @Test(expected = kotlinx.coroutines.CancellationException::class)
+    fun cancelledBrowseIsNotReportedAsAnEmptyLibrary() {
+        kotlinx.coroutines.runBlocking {
+            carSection<String>({ throw AssertionError(it) }) { throw kotlinx.coroutines.CancellationException() }
+        }
+    }
+
     @Test fun browsingIsNotAPlaybackCommand() {
         ManualPlaybackRun.close()
         try {

@@ -19,3 +19,14 @@ internal fun restoredBrowseIndex(ids: List<Int>, index: Int, id: Int): Int? {
 
 internal fun autoResumePoint(saved: Pair<SongsModel, Long>?, queue: List<SongsModel>, cursor: Int): Pair<SongsModel, Long>? =
     saved ?: queue.getOrNull(cursor)?.let { it to 0L }
+
+// A failed source must not hide the rest of the car's home screen.
+internal suspend fun <T> carSection(onFailure: (Exception) -> Unit, load: suspend () -> List<T>): List<T> =
+    try {
+        load()
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        onFailure(failure)
+        emptyList()
+    }
