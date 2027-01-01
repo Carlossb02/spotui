@@ -505,9 +505,11 @@ object SongPlayer {
     private val alternativeKeyRegistry = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     fun registerLossless(pairs: List<Pair<String, String>>) {
-        pairs.forEach { (query, spotifyId) ->
-            if (query.isNotBlank() && spotifyId.isNotBlank()) trackIdRegistry[query] = spotifyId
-        }
+        pairs.forEach { (query, spotifyId) -> registerLossless(query, spotifyId) }
+    }
+
+    private fun registerLossless(query: String, spotifyId: String) {
+        if (query.isNotBlank() && spotifyId.isNotBlank()) trackIdRegistry[query] = spotifyId
     }
 
     fun registerIsrc(spotifyTrackId: String, isrc: String) {
@@ -517,29 +519,35 @@ object SongPlayer {
     }
 
     fun registerAlternativeKeys(pairs: List<Pair<String, String>>) {
-        pairs.forEach { (query, key) ->
-            if (query.isNotBlank() && key.isNotBlank()) alternativeKeyRegistry[query] = key
-        }
+        pairs.forEach { (query, key) -> registerAlternativeKeys(query, key) }
+    }
+
+    private fun registerAlternativeKeys(query: String, key: String) {
+        if (query.isNotBlank() && key.isNotBlank()) alternativeKeyRegistry[query] = key
     }
 
     private val explicitRegistry = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
 
     fun registerExplicit(pairs: List<Pair<String, Boolean>>) {
-        pairs.forEach { (query, explicit) ->
-            // Persisted queues from older builds lost contentRating. They must not
-            // overwrite an edition that was just verified against Spotify.
-            if (query.isNotBlank() && !hasRecentVerifiedMetadata(query)) explicitRegistry[query] = explicit
-        }
+        pairs.forEach { (query, explicit) -> registerExplicit(query, explicit) }
+    }
+
+    private fun registerExplicit(query: String, explicit: Boolean) {
+        // Persisted queues from older builds lost contentRating. They must not
+        // overwrite an edition that was just verified against Spotify.
+        if (query.isNotBlank() && !hasRecentVerifiedMetadata(query)) explicitRegistry[query] = explicit
     }
 
     private val durationRegistry = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     fun registerDuration(pairs: List<Pair<String, Int>>) {
-        pairs.forEach { (query, ms) ->
-            if (query.isNotBlank() && ms > 0) {
-                durationRegistry[query] = ms
-                approxDurationQueries.remove(query)
-            }
+        pairs.forEach { (query, ms) -> registerDuration(query, ms) }
+    }
+
+    private fun registerDuration(query: String, ms: Int) {
+        if (query.isNotBlank() && ms > 0) {
+            durationRegistry[query] = ms
+            approxDurationQueries.remove(query)
         }
     }
 
@@ -558,14 +566,16 @@ object SongPlayer {
     private fun matchCacheVersion(query: String): String = if (query in editedMatchQueries) "edited-v1" else ""
 
     fun registerMetadata(pairs: List<Pair<String, TrackMatchMetadata>>) {
-        pairs.forEach { (query, meta) ->
-            if (query.isNotBlank() && meta.title.isNotBlank()) {
-                val input = trackIdRegistry[query] to meta
-                val previous = registeredMetadataInputs.put(query, input)
-                // Registering unchanged local rows must not undo an exact-ID
-                // repair and trigger another network lookup on every skip.
-                if (previous != input || !hasRecentVerifiedMetadata(query)) metadataRegistry[query] = meta
-            }
+        pairs.forEach { (query, meta) -> registerMetadata(query, meta) }
+    }
+
+    private fun registerMetadata(query: String, meta: TrackMatchMetadata) {
+        if (query.isNotBlank() && meta.title.isNotBlank()) {
+            val input = trackIdRegistry[query] to meta
+            val previous = registeredMetadataInputs.put(query, input)
+            // Registering unchanged local rows must not undo an exact-ID
+            // repair and trigger another network lookup on every skip.
+            if (previous != input || !hasRecentVerifiedMetadata(query)) metadataRegistry[query] = meta
         }
     }
 
@@ -1435,11 +1445,13 @@ object SongPlayer {
                 }
             }
         }
-        registerLossless(songs.map { it.url to it.spotifyTrackId })
-        registerAlternativeKeys(songs.map { it.url to com.music.spotui.data.preferences.alternativeStreamKey(it) })
-        registerExplicit(songs.map { it.url to it.explicit })
-        registerDuration(songs.filter { it.durationMs > 0 }.map { it.url to it.durationMs })
-        registerMetadata(songs.map { it.url to TrackMatchMetadata(it.title, it.singer, it.album) })
+        // Keep the original pass order (duplicate queries may have different IDs).
+        // Avoid allocating five lists of pairs and a filtered copy of a large queue.
+        songs.forEach { registerLossless(it.url, it.spotifyTrackId) }
+        songs.forEach { registerAlternativeKeys(it.url, com.music.spotui.data.preferences.alternativeStreamKey(it)) }
+        songs.forEach { registerExplicit(it.url, it.explicit) }
+        songs.forEach { registerDuration(it.url, it.durationMs) }
+        songs.forEach { registerMetadata(it.url, TrackMatchMetadata(it.title, it.singer, it.album)) }
     }
 
     // Called under preloadLock. Jobs wait for one another only on the IO dispatcher.

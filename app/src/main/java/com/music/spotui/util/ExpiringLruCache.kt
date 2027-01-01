@@ -21,6 +21,10 @@ internal class ExpiringLruCache<K, V>(
 
     @Synchronized fun remove(key: K) { entries.remove(key) }
 
+    @Synchronized fun removeMatching(matches: (K) -> Boolean) {
+        entries.keys.removeAll(matches)
+    }
+
     @Synchronized fun clear() { entries.clear() }
 
     @Synchronized fun put(key: K, value: V) {

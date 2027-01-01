@@ -14,9 +14,13 @@ internal object LyricsMatcher {
     private val versions = Regex("""\b(live|remix|acoustic|instrumental|karaoke|cover|demo|radio|edit|sped|slowed|clean|explicit|rerecorded|re-recorded)\b""", RegexOption.IGNORE_CASE)
     private val credits = Regex(""",|\s+(?:feat\.?|ft\.?|with|&)\s+""", RegexOption.IGNORE_CASE)
 
+    private val combiningMarks = Regex("\\p{M}+")
+    private val nonLettersOrDigits = Regex("[^\\p{L}\\p{N}]+")
+    private val spaces = Regex("\\s+")
+
     fun normalize(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}+"), "").lowercase(Locale.ROOT)
-        .replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim().replace(Regex("\\s+"), " ")
+        .replace(combiningMarks, "").lowercase(Locale.ROOT)
+        .replace(nonLettersOrDigits, " ").trim().replace(spaces, " ")
 
     fun searchTitle(value: String): String = value.replace(noise, "").trim()
 
