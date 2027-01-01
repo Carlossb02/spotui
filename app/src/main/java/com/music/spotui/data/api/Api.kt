@@ -1017,6 +1017,14 @@ class Api @Inject constructor(
      */
     @Volatile private var offlineLibrary = emptyList<com.music.spotui.data.preferences.OfflineCollection>()
 
+    // Called on the browser IO scope when there is no UI to populate offlineLibrary.
+    internal fun storedCarLibrary(): List<com.music.spotui.data.entity.LibraryEntry> {
+        val catalog = LibraryCatalogCache.read(context)
+        val offline = com.music.spotui.data.preferences.OfflineCollectionsPref.getOfflineCollections(context)
+        offlineLibrary = offline
+        return liveLibrary(catalog, offline)
+    }
+
     fun cachedLibraryEntries(): List<com.music.spotui.data.entity.LibraryEntry>? =
         liveLibrary(LibraryCatalogCache.peek(context).orEmpty(), offlineLibrary)
 

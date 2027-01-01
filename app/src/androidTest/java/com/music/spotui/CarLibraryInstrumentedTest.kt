@@ -29,7 +29,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class CarLibraryInstrumentedTest {
     @Test
-    fun legacyBrowserLoadsPlaylistsAndFollowedShowsWithReadableArtwork() {
+    fun coldLegacyBrowserResumesWithoutOpeningPhoneAndLoadsListsAndShows() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val cover = File(context.filesDir, "downloads/car_fixture_cover.jpg")
@@ -50,12 +50,15 @@ class CarLibraryInstrumentedTest {
         val show = PodcastModel("MPRE_AUTO_TEST", "Pódcast de prueba", "Autor", Uri.fromFile(cover).toString())
         val subscriptions = SubscribedPodcastPref.getSubscribedPodcasts(context)
         SubscribedPodcastPref.saveSubscribedPodcasts(context, subscriptions + show)
+        // Run in a fresh test process. No Activity or phone initialization.
+        com.music.spotui.data.preferences.saveLastPlayback(context, song)
+        com.music.spotui.data.preferences.saveLastQueue(context, listOf(song))
         val connected = CompletableFuture<Unit>()
         lateinit var browser: MediaBrowser
         var controller: MediaController? = null
         try {
             instrumentation.runOnMainSync {
-                ManualPlaybackRun.show()
+                ManualPlaybackRun.close()
                 browser = MediaBrowser(context, ComponentName(context, PlaybackService::class.java),
                     object : MediaBrowser.ConnectionCallback() {
                         override fun onConnected() { connected.complete(Unit) }
@@ -86,6 +89,10 @@ class CarLibraryInstrumentedTest {
             assertTrue(tabs.all { it.isBrowsable && it.description.iconUri != null })
             assertTrue(tabs.any { it.mediaId == "playlists" })
             assertTrue(tabs.any { it.mediaId == "auto_podcasts" })
+            assertEquals(song.title, children("auto_home").first().description.title.toString())
+            assertTrue(children("auto_library").any { it.mediaId == "playlist/" + playlist.id })
+            assertTrue(children("auto_library").any { it.description.title.toString() == show.name })
+            assertTrue(!ManualPlaybackRun.opened && !ManualPlaybackRun.visible)
             val list = children("playlists").first { it.mediaId == "playlist/${playlist.id}" }
             val track = children(requireNotNull(list.mediaId)).single()
             assertTrue(track.isPlayable)
@@ -100,6 +107,8 @@ class CarLibraryInstrumentedTest {
 
             instrumentation.runOnMainSync {
                 controller = MediaController(context, browser.sessionToken).also {
+                    assertEquals(song.title, it.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE))
+                    assertTrue(it.playbackState?.state != android.media.session.PlaybackState.STATE_PLAYING)
                     it.transportControls.playFromMediaId(requireNotNull(track.mediaId), null)
                 }
             }

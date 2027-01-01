@@ -19,6 +19,20 @@ class AutoPlaybackPolicyTest {
         assertEquals(queue to 2, resumeQueue(episode, queue, 2))
     }
 
+    @Test fun coldResumeKeepsSavedPositionAndOnlyFallsBackToAValidCursor() {
+        assertEquals(episode to 12345L, autoResumePoint(episode to 12345L, listOf(music), 0))
+        assertEquals(music to 0L, autoResumePoint(null, listOf(music), 0))
+        assertEquals(null, autoResumePoint(null, listOf(music), -1))
+        assertEquals(null, autoResumePoint(null, emptyList(), 0))
+    }
+
+    @Test fun retainedCarSelectionSurvivesReorderButNotRemovalOrAmbiguity() {
+        assertEquals(1, restoredBrowseIndex(listOf(8, 7), 0, 7))
+        assertEquals(2, restoredBrowseIndex(listOf(7, 8, 7), 2, 7))
+        assertEquals(null, restoredBrowseIndex(listOf(7, 8, 7), 1, 7))
+        assertEquals(null, restoredBrowseIndex(listOf(8), 0, 7))
+    }
+
     @Test fun browsingIsNotAPlaybackCommand() {
         ManualPlaybackRun.close()
         try {

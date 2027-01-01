@@ -9,3 +9,13 @@ internal fun resumeQueue(saved: SongsModel, queue: List<SongsModel>, cursor: Int
         ?: queue.indexOfFirst { it.url == saved.url }
     return if (index >= 0) queue to index else (listOf(saved) + queue) to 0
 }
+
+// Auto can retain a browse ID across process death. Never substitute the song
+// now occupying its old position if the playlist has since been reordered.
+internal fun restoredBrowseIndex(ids: List<Int>, index: Int, id: Int): Int? {
+    if (ids.getOrNull(index) == id) return index
+    return ids.indices.singleOrNull { ids[it] == id }
+}
+
+internal fun autoResumePoint(saved: Pair<SongsModel, Long>?, queue: List<SongsModel>, cursor: Int): Pair<SongsModel, Long>? =
+    saved ?: queue.getOrNull(cursor)?.let { it to 0L }

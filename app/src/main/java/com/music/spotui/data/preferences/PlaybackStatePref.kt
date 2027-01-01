@@ -191,3 +191,6 @@ fun loadOriginalQueueIndices(context: Context): List<Int> =
 fun saveLastQueueCursor(context: Context, cursor: Int) {
     context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().putLong("queue_cursor", cursor.toLong()).apply()
 }
+
+internal fun savedPlaybackCursor(context: Context): Int =
+    context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getLong("queue_cursor", -1L).toInt()
