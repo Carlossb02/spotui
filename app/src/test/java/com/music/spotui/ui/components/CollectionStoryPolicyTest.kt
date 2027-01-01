@@ -8,6 +8,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CollectionStoryPolicyTest {
+    @Test fun onlyFailedMusicMediaGetsAnOpeningClipOnTheFinalRetry() {
+        assertTrue(!useOpeningClip(0, false, true))
+        assertTrue(!useOpeningClip(1, false, true))
+        assertTrue(!useOpeningClip(2, false, false))
+        assertTrue(!useOpeningClip(2, true, true))
+        assertTrue(useOpeningClip(2, false, true))
+    }
+
     @Test fun stalledAndCancelledSharedLookupsAllowTheNextStoryToPlay() = runBlocking {
         assertEquals(null, resolveStoryContent(50) { awaitCancellation() })
         assertEquals(null, resolveStoryContent(1000) { throw CancellationException("preload stopped") })

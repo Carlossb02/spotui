@@ -196,6 +196,7 @@ private fun CollectionStoryPager(
     var failure by remember(page) { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var restore by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var failedMedia by remember(page) { mutableStateOf(false) }
     var audioAttempt by remember(page) { mutableIntStateOf(0) }
     val active = clips[page % clips.size]
     val canPlayPreview = foreground && !pager.isScrollInProgress && !paused && menu == null && savedIn == null && !artistMenu
@@ -281,6 +282,7 @@ private fun CollectionStoryPager(
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
             override fun onPlayerError(error: PlaybackException) {
                 if (restoreStoryAudio()) return
+                failedMedia = true
                 val query = playingQuery
                 if (query != null) audioCache.get(query)?.let { durationCache.remove(it) }
                 if (query != null && error.isDeniedStoryAudio()) {
@@ -360,8 +362,13 @@ private fun CollectionStoryPager(
             val videoFactory = videoId?.let { mediaFactory(video = true) }
             fun source(url: String) = factory.createMediaSource(MediaItem.fromUri(url))
             // Music can open directly at the clip, without preparing the full stream first.
-            val knownDuration = if (videoId == null && audioAttempt == 0) song.durationMs.toLong().takeIf { it > 0 } else null
-            var seekable = true
+            val opening = useOpeningClip(audioAttempt, podcast != null || PodcastResumeStore.isEpisode(song.url), failedMedia)
+            val knownDuration = when {
+                opening -> STORY_DURATION_MS
+                videoId == null && audioAttempt == 0 -> song.durationMs.toLong().takeIf { it > 0 }
+                else -> null
+            }
+            var seekable = !opening
             val actualDuration = durationCache.get(audio) ?: knownDuration ?: run {
                 player.setMediaSource(source(audio))
                 player.prepare()
@@ -375,6 +382,7 @@ private fun CollectionStoryPager(
                 }?.also { if (seekable) durationCache.put(audio, it) }
             }
             if (actualDuration == null) {
+                failedMedia = true
                 preview?.cancel()
                 player.stop()
                 failure = true
@@ -422,6 +430,7 @@ private fun CollectionStoryPager(
                 false
             } ?: true
             if (stalled && !restoreStoryAudio()) {
+                failedMedia = true
                 player.stop()
                 audioCache.get(song.url)?.let { durationCache.remove(it) }
                 audioCache.remove(song.url)
@@ -460,7 +469,7 @@ private fun CollectionStoryPager(
             }
         }
         // Never wait for Canvas or the podcast video before preparing music.
-        // If a speculative second lookup missed, promote it to a full lookup now.
+        // Leave failed speculative lookups for the visible page.
         val pending = lookups[next.url]
         val resolved = audioCache.get(next.url) ?: pending?.await()
         var url = resolved ?: return@LaunchedEffect

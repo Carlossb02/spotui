@@ -828,6 +828,8 @@ object SongPlayer {
         invalidateResolvedStream(songUrl,preserveMedia=activeEdit)
         streamResolutions.cancel(songUrl)
         streamResolutions.cancel("fresh:$songUrl")
+        streamResolutions.cancel(storySelections.workKey(songUrl, fresh = false, preview = true))
+        streamResolutions.cancel(storySelections.workKey(songUrl, fresh = true, preview = true))
         // The exact query can be a Spotify synthetic search URI rather than a
         // Spotify ID. Map that URI to the same key the UI used to save the override.
         if (songId != null && songId != 0) {
@@ -2050,6 +2052,7 @@ object SongPlayer {
         return data.streamUrl
     }
 
+    private val storySelections = StorySelections()
     private val streamResolutions = com.music.spotui.util.SharedWork<String, String?>(scope)
 
     // Only retire the rejected CDN signature. Never reset a choice, override, or Drive link.
@@ -2127,7 +2130,7 @@ object SongPlayer {
             queueLookup -> queueSearchRounds.preload(song)
             else -> java.util.concurrent.ConcurrentHashMap()
         }
-        val workKey = if (fresh) "fresh:$song" else song
+        val workKey = storySelections.workKey(song, fresh, preview)
         val startedAtMs = android.os.SystemClock.elapsedRealtime()
         suspend fun resolve(): String? = withResolutionPreparation(
             prepare = { ensureSpotifyMatchMetadata(song, appContext) },
@@ -2247,7 +2250,7 @@ object SongPlayer {
     private val visibleStories = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
     private suspend fun storyStream(key: String, context: Context, active: Boolean): String? {
-        if (!active) return resolveStreamUrl(key, context)
+        if (!active) return resolveStreamUrl(key, context, preview = true)
         visibleStories.compute(key) { _, count -> (count ?: 0) + 1 }
         searchBroker.playbackChanged()
         return try {
@@ -2265,6 +2268,11 @@ object SongPlayer {
             if (rejectedUrl != null) rejectSignedAudio(url, rejectedUrl, context)
             return resolveStreamUrl(url, context, preview = activePreview)
         }
+        // A preview failure only invalidates that transport URL. Never take the
+        // main player's last selected ID as the identity of a different preview.
+        if (rejectedUrl != null && uriIsYoutubeAudio(rejectedUrl)) {
+            YTPlayerUtils.rejectPlaybackUrl(rejectedUrl, storySelections.videoForRejectedUrl(rejectedUrl))
+        }
         val interactive = activePreview
         val alternative =
             com.music.spotui.data.preferences.getAlternativeStream(
@@ -2273,10 +2281,8 @@ object SongPlayer {
         if (alternative?.isLocal == true) return alternative.value
         if (alternative?.isYouTube == true) {
             val key = "yt_local:" + alternative.value
-            if (rejectedUrl != null) rejectSignedAudio(key, rejectedUrl, context)
             return storyStream(key, context, interactive)
         }
-        if (rejectedUrl != null) rejectSignedAudio(url, rejectedUrl, context)
         registerTracksForResolution(listOf(song), context)
         return storyStream(url, context, interactive)
     }
@@ -2313,12 +2319,13 @@ object SongPlayer {
             if (!originalVideo.matches(Regex("[A-Za-z0-9_-]{11}"))) return null
             val shared = driveLink(song)
             val videoId = shared?.videoId ?: originalVideo
-            val selected = resolveYtPlayback("https://www.youtube.com/watch?v=$videoId", quality.audioQuality, appContext, forPlayback)
+            val selected = resolveYtPlayback("https://www.youtube.com/watch?v=$videoId", quality.audioQuality, appContext, forPlayback, preview = preview)
             val playback = if (selected == null && videoId != originalVideo) {
-                if (isNetworkAvailable(appContext)) forgetDriveLink(song, driveLinkKey(song), shared)
-                resolveYtPlayback("https://www.youtube.com/watch?v=$originalVideo", quality.audioQuality, appContext, forPlayback)
+                if (!preview && isNetworkAvailable(appContext)) forgetDriveLink(song, driveLinkKey(song), shared)
+                resolveYtPlayback("https://www.youtube.com/watch?v=$originalVideo", quality.audioQuality, appContext, forPlayback, preview = preview)
             } else selected
             playback ?: return null
+            if (preview) return playback.streamUrl
             StreamSelections.resolved(appContext, song, if (selected == null) originalVideo else videoId)
             rememberYouTubeGain(appContext, song, playback.streamUrl,
                 playback.audioConfig?.loudnessDb ?: playback.format.loudnessDb,
@@ -2376,7 +2383,7 @@ object SongPlayer {
                         boundState?.updateResolveDetailNote(note)
                         updateResolveStatus(false)
                     }
-                    StreamSelections.local(appContext,song)
+                    if (!preview) StreamSelections.local(appContext,song)
                     alt.value
                 }
                 alt.isYouTube -> {
@@ -2398,8 +2405,8 @@ object SongPlayer {
                         currentQuality = ""
                         logResolution("Resolving user alternative YouTube link...")
                     }
-                    val playback = resolveYtPlayback("https://www.youtube.com/watch?v=${alt.value}", quality.audioQuality, appContext, forPlayback = forPlayback) ?: run {
-                        if (sharedOverride != null && renewing.get(song) != alt.value && isNetworkAvailable(appContext)) {
+                    val playback = resolveYtPlayback("https://www.youtube.com/watch?v=${alt.value}", quality.audioQuality, appContext, forPlayback = forPlayback, preview = preview) ?: run {
+                        if (!preview && sharedOverride != null && renewing.get(song) != alt.value && isNetworkAvailable(appContext)) {
                             failedDriveOverrides[song] = alt.value
                             forgetDriveLink(song, driveLinkKey(song), sharedOverride)
                             return doResolveStreamUrl(song, appContext, forPlayback, metadataLookup,
@@ -2408,6 +2415,7 @@ object SongPlayer {
                         if (forPlayback) updateResolveStatus(false)
                         return null
                     }
+                    if (preview) return playback.streamUrl
                     StreamSelections.resolved(appContext,song,alt.value,"Manual")
                     playback.format.contentLength?.let {resolvedLengths[song]=it}
                     val codec = playback.format.mimeType
@@ -2484,7 +2492,7 @@ object SongPlayer {
             // Without this guard, the player could try a stale URL, hit 403 and spend
             // much longer recovering than a fresh resolution would take.
             val expiration = streamExpiresAt[song]
-            if (expiration != null && expiration <= System.currentTimeMillis() + 30_000L) {
+            if (!preview && expiration != null && expiration <= System.currentTimeMillis() + 30_000L) {
                 streamCache.remove(song)
                 streamExpiresAt.remove(song)
                 streamValidatedAt.remove(song)
@@ -2500,7 +2508,7 @@ object SongPlayer {
                     mediaCache(appContext).getCachedBytes(key, 0, 100_000L) > 0
                 }.getOrDefault(false) || streamStillValid(song, url)
             }
-            streamCache[song]?.let { url ->
+            if (!preview) streamCache[song]?.let { url ->
                 if (qualityTierCache[song] == expectedTier && sourceCache[song] == "YouTube") {
                     if (canOpenCached(url)) {
                         if (forPlayback) {
@@ -2535,6 +2543,7 @@ object SongPlayer {
                     expectedTier = if (networkAvailable || song in editedMatchQueries) expectedTier else null)
             }?.let { (url, source, cachedQuality) ->
                 if (canOpenCached(url)) {
+                    if (preview) return url
                     streamCache[song] = url
                     sourceCache[song] = source
                     qualityCache[song] = cachedQuality
@@ -2548,7 +2557,7 @@ object SongPlayer {
                         updateResolveStatus(false)
                     }
                     return url
-                } else {
+                } else if (!preview) {
                     com.music.spotui.data.preferences.clearCachedStream(appContext, song)
                 }
             }
@@ -2594,6 +2603,7 @@ object SongPlayer {
             }
             return null
         }
+        if (preview) return playback.streamUrl
         expectedTier = matchTier()
         val codec = playback.format.mimeType
             .substringAfter("codecs=\"", "").substringBefore('"').substringBefore('.')
@@ -4368,7 +4378,7 @@ object SongPlayer {
         fun cacheAndReturn(ids: List<String>): List<String> {
             // A partial response may be usable now, but must not freeze a degraded
             // candidate list in the persistent cache after a refused search.
-            if (bypassCache || fresh || startedRestricted || startingFailures != searchRecovery.failureCount) return ids
+            if (previewSearch || bypassCache || fresh || startedRestricted || startingFailures != searchRecovery.failureCount) return ids
             synchronized(resolutionCacheLock) {
                 if (resolutionCacheGeneration == epoch) {
                     videoCandidatesCache[cacheKey] = ids
@@ -4572,11 +4582,13 @@ object SongPlayer {
             mode: String,
             referenceDurationMs: Long? = null,
         ): YTPlayerUtils.PlaybackData {
-            renewing.remove(query)
-            resolved.second.format.contentLength?.let { resolvedLengths[query] = it }
-            StreamSelections.resolved(appContext, query, resolved.first, mode,
-                referenceDurationMs = referenceDurationMs,
-                streamDurationMs = referenceDurationMs?.let { streamDurationMs(resolved.second) })
+            storySelections.resolved(preview, resolved.second.streamUrl, resolved.first) {
+                renewing.remove(query)
+                resolved.second.format.contentLength?.let { resolvedLengths[query] = it }
+                StreamSelections.resolved(appContext, query, resolved.first, mode,
+                    referenceDurationMs = referenceDurationMs,
+                    streamDurationMs = referenceDurationMs?.let { streamDurationMs(resolved.second) })
+            }
             return resolved.second
         }
         // An explicit YouTube URL (including watch URLs with list/index parameters) is a
@@ -4657,7 +4669,7 @@ object SongPlayer {
             if (savedVideo != null) {
                 tryIds(listOf(savedVideo))?.let { return commitChoice(it, "Google Drive", expectedDurationMs(query)) }
                 // A failed extraction alone does not establish that the saved recording is wrong.
-                if (savedVideo in rejectedRecordings) forgetDriveLink(query, driveLinkKey(query), savedLink)
+                if (!preview && savedVideo in rejectedRecordings) forgetDriveLink(query, driveLinkKey(query), savedLink)
             }
             // If search is unavailable, the last matched recording can still yield fresh audio.
             // Never revive an old override, edited identity, rejected ID, or incompatible edition.
