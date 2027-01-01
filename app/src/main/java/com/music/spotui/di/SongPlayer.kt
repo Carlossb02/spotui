@@ -2486,7 +2486,7 @@ object SongPlayer {
                 }.getOrDefault(false) || streamStillValid(song, url)
             }
             streamCache[song]?.let { url ->
-                if (qualityTierCache[song] == expectedTier || (qualityTierCache[song] == null && song !in editedMatchQueries)) {
+                if (qualityTierCache[song] == expectedTier && sourceCache[song] == "YouTube") {
                     if (canOpenCached(url)) {
                         if (forPlayback) {
                             currentSource = sourceCache[song] ?: "YouTube"

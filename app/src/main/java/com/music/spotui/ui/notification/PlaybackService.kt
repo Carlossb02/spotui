@@ -1410,23 +1410,23 @@ class PlaybackService : MediaLibraryService() {
                 )
 
                 parentId == "auto_resume" -> listOfNotNull(resumeItem())
-                parentId == NODE_HOME -> listOfNotNull(
+                parentId == NODE_HOME -> landingCollections(4) + listOfNotNull(
                     resumeItem(),
                     folder(NODE_RECENTS, "Escuchado recientemente"),
                     folder(NODE_PINNED, "Fijados"),
-                    folder(NODE_LIKED, "Canciones que te gustan"),
+                    folder(NODE_LIKED, "Canciones que te gustan", icon = R.drawable.collection_heart_saved),
                     folder(NODE_PLAYLISTS, "Tus playlists"),
-                    folder(NODE_DOWNLOADS, "Descargas"),
+                    folder(NODE_DOWNLOADS, "Descargas", icon = R.drawable.collection_download),
                     folder(NODE_PODCASTS, "Podcasts", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
                 )
 
-                parentId == NODE_LIBRARY -> listOf(
-                    folder(NODE_LIKED, "Canciones que te gustan"),
-                    folder(NODE_PLAYLISTS, "Playlists"),
-                    folder(NODE_ALBUMS, "Álbumes", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ALBUMS),
-                    folder(NODE_ARTISTS, "Artistas", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ARTISTS),
-                    folder(NODE_PODCASTS, "Podcasts que sigues", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
-                    folder(NODE_DOWNLOADS, "Descargas"),
+                parentId == NODE_LIBRARY -> landingCollections(12) + listOf(
+                    folder(NODE_LIKED, "Canciones que te gustan", icon = R.drawable.collection_heart_saved),
+                    folder(NODE_PLAYLISTS, "Playlists", icon = R.drawable.collection_sort_track),
+                    folder(NODE_ALBUMS, "Álbumes", icon = R.drawable.collection_sort_album, mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ALBUMS),
+                    folder(NODE_ARTISTS, "Artistas", icon = R.drawable.collection_sort_artist, mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ARTISTS),
+                    folder(NODE_PODCASTS, "Podcasts que sigues", icon = R.drawable.ic_auto_podcast, mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
+                    folder(NODE_DOWNLOADS, "Descargas", icon = R.drawable.collection_download),
                     folder(NODE_LOCAL, "Archivos locales"),
                     folder(NODE_SONGS, "Todas las canciones")
                 )
@@ -1461,8 +1461,8 @@ class PlaybackService : MediaLibraryService() {
                 parentId == NODE_PODCASTS -> {
                     val shows = com.music.spotui.data.preferences.SubscribedPodcastPref
                         .getSubscribedPodcasts(applicationContext)
-                        .filter { it.id.isNotBlank() && !it.id.startsWith("itunes:") }
-                    val recent = recentEpisodes()
+                        .filter { it.id.isNotBlank() }
+                    val recent = runCatching { recentEpisodes() }.getOrDefault(emptyList())
                     val shortcut = if (recent.isEmpty()) emptyList() else listOf(
                         folder("auto_episodes", "Últimos episodios", recent.first().coverUri)
                     )
@@ -1488,6 +1488,7 @@ class PlaybackService : MediaLibraryService() {
                         // podcast continuations while the driver is browsing.
                         val cached = com.music.spotui.data.api.FollowingReleaseFeed
                             .cachedEpisodes(applicationContext, listOf(show.id))
+                            .ifEmpty { storedTracks("podcast:" + show.id) }
                         val episodes = try {
                             kotlinx.coroutines.withTimeoutOrNull(if (cached.isEmpty()) 7_000L else 1_500L) {
                                 com.music.spotui.providers.PodcastProvider
@@ -1600,6 +1601,31 @@ class PlaybackService : MediaLibraryService() {
     } catch (e: Exception) {
         android.util.Log.e("PlaybackService", "Error retrieving children for $parentId", e)
         emptyList()
+    }
+
+    private fun storedTracks(key: String) =
+        com.music.spotui.data.api.LibraryContentMemory.read(applicationContext, key).orEmpty()
+
+    private suspend fun landingCollections(limit: Int): List<MediaItem> {
+        val shows = com.music.spotui.data.preferences.SubscribedPodcastPref
+            .getSubscribedPodcasts(applicationContext).filter { it.id.isNotBlank() }.take(limit)
+        val entries = kotlinx.coroutines.withTimeoutOrNull(1800L) {
+            libraryEntries(::isBrowsePlaylist)
+        }.orEmpty().ifEmpty { repository.cachedLibraryEntries().orEmpty() }
+        val playlists = entries.filter(::isBrowsePlaylist).take(limit)
+        return buildList {
+            repeat(limit) { index ->
+                playlists.getOrNull(index)?.let {
+                    add(folder("playlist/" + it.spotifyId, it.name, it.coverUri,
+                        mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST, subtitle = it.subtitle))
+                }
+                shows.getOrNull(index)?.let {
+                    add(folder("podcast/" + android.net.Uri.encode(it.id), it.name,
+                        PodcastCover.preferredShowUri(applicationContext, it.id, it.coverUri),
+                        mediaType = MediaMetadata.MEDIA_TYPE_PODCAST, subtitle = it.publisher))
+                }
+            }
+        }
     }
 
     private fun isBrowsePlaylist(entry: com.music.spotui.data.entity.LibraryEntry): Boolean =
