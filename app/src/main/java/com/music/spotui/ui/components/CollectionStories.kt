@@ -181,6 +181,7 @@ private fun CollectionStoryPager(
     var muted by remember { mutableStateOf(restoredIndex >= 0 && resumeMuted) }
     var artistMenu by remember { mutableStateOf(false) }
     var paused by remember(pager.settledPage) { mutableStateOf(restoredIndex >= 0 && pager.settledPage == initialPage && resumePaused) }
+    var resolvedPage by remember { mutableStateOf<Int?>(null) }
     var preparedPage by remember { mutableStateOf<Int?>(null) }
     var menu by remember { mutableStateOf<SongsModel?>(null) }
     var savedIn by remember { mutableStateOf<SongsModel?>(null) }
@@ -318,6 +319,7 @@ private fun CollectionStoryPager(
         }
     }
     LaunchedEffect(page, audioAttempt) {
+        resolvedPage = null
         preparedPage = null
         player.playWhenReady = false
         val warm = slot.url == active.url && audioAttempt == 0 && player.playerError == null &&
@@ -336,6 +338,7 @@ private fun CollectionStoryPager(
         val videoId = episodeVideoId(song)
         playingQuery = song.url
         if (warm) {
+            lookups.remove(song.url)
             audioFallback = slot.fallback
             hasVideo = audioFallback != null
             slot.fallback = null
@@ -344,12 +347,15 @@ private fun CollectionStoryPager(
             player.playWhenReady = latestCanPlayPreview
         } else {
             val preview = videoId?.let { id -> async { videoFor(id) } }
-            val audio = audioFor(song, activePreview = true)
+            val pending = lookups.remove(song.url)?.takeUnless { it.isCancelled }
+            val audio = pending?.let { resolveStoryContent(STORY_LOOKUP_MS) { it.await() } }
+                ?: audioFor(song, activePreview = true)
             if (audio.isNullOrBlank()) {
                 preview?.cancel()
                 failure = true
                 return@LaunchedEffect
             }
+            resolvedPage = page
             val factory = mediaFactory()
             val videoFactory = videoId?.let { mediaFactory(video = true) }
             fun source(url: String) = factory.createMediaSource(MediaItem.fromUri(url))
@@ -423,10 +429,9 @@ private fun CollectionStoryPager(
             }
         }
     }
-    val allowLookahead = preparedPage == page && !failure
+    val allowLookahead = (resolvedPage == page || preparedPage == page) && !failure
     LaunchedEffect(page, foreground, allowLookahead) {
-        val upcoming = if (foreground && allowLookahead && (podcast != null ||
-            com.music.spotui.data.preferences.useSongLinks(context)))
+        val upcoming = if (foreground && allowLookahead)
             storyLookahead(page, clips.size).map { clips[it] } else emptyList()
         // A swipe must not cancel an in-flight lookup just as the visible player joins it.
         val keep = upcoming.map { it.url } + if (foreground) listOf(active.url) else emptyList()
@@ -440,18 +445,17 @@ private fun CollectionStoryPager(
         spare.stop()
         spare.clearMediaItems()
         val next = upcoming.firstOrNull() ?: return@LaunchedEffect
-        upcoming.forEachIndexed { index, song ->
+        delay(180L) // Skip transient pages during rapid swipes.
+        upcoming.forEach { song ->
             if (visuals[song.url]?.isActive != true) {
                 visuals[song.url] = lookupScope.launch {
-                    if (index > 0) delay(850)
                     launch { canvasFor(song) }
                     launch { episodeVideoId(song)?.let { videoFor(it) } }
                 }
             }
             if (lookups[song.url]?.isActive != true && audioCache.get(song.url) == null) {
                 lookups[song.url] = lookupScope.async {
-                    if (index > 0) delay(300)
-                    audioFor(song, activePreview = index == 0)
+                    audioFor(song, activePreview = true)
                 }
             }
         }
@@ -459,7 +463,7 @@ private fun CollectionStoryPager(
         // If a speculative second lookup missed, promote it to a full lookup now.
         val pending = lookups[next.url]
         val resolved = audioCache.get(next.url) ?: pending?.await()
-        var url = resolved ?: audioFor(next, activePreview = true) ?: return@LaunchedEffect
+        var url = resolved ?: return@LaunchedEffect
         suspend fun prepareAhead(url: String) {
             val factory = mediaFactory()
             fun source() = factory.createMediaSource(MediaItem.fromUri(url))
@@ -496,6 +500,7 @@ private fun CollectionStoryPager(
                     spare.playerError
                 }
                 if (error != null) {
+                    lookups.remove(next.url)
                     ahead.url = null
                     spare.stop()
                     durationCache.remove(url)

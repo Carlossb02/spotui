@@ -10,8 +10,8 @@ import com.music.spotui.lyrics.LyricsMatcher
 import com.music.spotui.lyrics.LyricsText
 import com.music.spotui.lyrics.ExtraLyricsSources
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import com.music.spotui.util.ExpiringLruCache
+import com.music.spotui.util.KeyedMutex
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -24,35 +24,41 @@ object LyricsApi {
     private const val UA = "SpotidroidSpotifyClone (https://github.com/)"
     private class Miss(val at: Long = System.currentTimeMillis())
     private const val MISS_RETRY_MS = 120_000L
-    private val cache = java.util.concurrent.ConcurrentHashMap<String, Any>()
-    private val locks = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
+    private val cache = ExpiringLruCache<String, Any>(128, Long.MAX_VALUE)
+    private val locks = KeyedMutex<String>()
+    private val validId = Regex("[A-Za-z0-9]{22}")
     private val prefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tracks = java.util.concurrent.ConcurrentHashMap<String, SongsModel>()
 
     internal fun registeredSong(id: String): SongsModel? = tracks[id]
 
     fun registerTracks(songs: List<SongsModel>) {
-        songs.filter { it.spotifyTrackId.matches(Regex("[A-Za-z0-9]{22}")) }
-            .forEach { tracks[it.spotifyTrackId] = it }
+        for (song in songs) if (validId.matches(song.spotifyTrackId)) tracks[song.spotifyTrackId] = song
     }
 
     private fun prefix(title: String, artist: String) =
         "lyrics-v4|${LyricsMatcher.normalize(title)}|${LyricsMatcher.normalize(artist)}|"
 
     private fun exactId(title: String, artist: String, album: String, durationSec: Int, trackId: String): String {
-        if (trackId.matches(Regex("[A-Za-z0-9]{22}"))) return trackId
-        val candidates = tracks.values.filter {
-            LyricsMatcher.normalize(it.title) == LyricsMatcher.normalize(title) &&
-                LyricsMatcher.normalize(it.singer) == LyricsMatcher.normalize(artist) &&
-                (album.isBlank() || LyricsMatcher.normalize(it.album) == LyricsMatcher.normalize(album)) &&
-                (durationSec <= 0 || it.durationMs <= 0 || kotlin.math.abs(it.durationMs / 1000 - durationSec) <= 2)
-        }.map { it.spotifyTrackId }.distinct()
-        return candidates.singleOrNull().orEmpty()
+        if (validId.matches(trackId)) return trackId
+        val targetTitle = LyricsMatcher.normalize(title)
+        val targetArtist = LyricsMatcher.normalize(artist)
+        val targetAlbum = LyricsMatcher.normalize(album)
+        var match: String? = null
+        for (song in tracks.values) {
+            if (durationSec > 0 && song.durationMs > 0 && kotlin.math.abs(song.durationMs / 1000 - durationSec) > 2) continue
+            if (LyricsMatcher.normalize(song.title) != targetTitle ||
+                LyricsMatcher.normalize(song.singer) != targetArtist ||
+                (album.isNotBlank() && LyricsMatcher.normalize(song.album) != targetAlbum)) continue
+            if (match != null && match != song.spotifyTrackId) return ""
+            match = song.spotifyTrackId
+        }
+        return match.orEmpty()
     }
 
     fun removeFromCache(title: String, artist: String) {
         val prefix = prefix(title, artist)
-        cache.keys.filter { it.startsWith(prefix) }.forEach { cache.remove(it) }
+        cache.removeMatching { it.startsWith(prefix) }
         LyricsCachePref.removeMatchingPrefix(MyApplication.instance, prefix)
     }
 
@@ -67,13 +73,13 @@ object LyricsApi {
         if (title.isBlank() || artist.isBlank()) return@withContext null
         val id = exactId(title, artist, album, durationSec, trackId)
         val key = prefix(title, artist) + "${LyricsMatcher.normalize(album)}|${durationSec.coerceAtLeast(0)}|$id"
-        locks.getOrPut(key) { Mutex() }.withLock {
-            when (val cached = cache[key]) {
+        locks.withLock(key) {
+            when (val cached = cache.get(key)) {
                 is Lyrics -> return@withLock cached
                 is Miss -> if (!retryMiss && System.currentTimeMillis() - cached.at < MISS_RETRY_MS) return@withLock null
             }
             val ctx = MyApplication.instance
-            LyricsCachePref.get(ctx, key)?.let { cache[key] = it; return@withLock it }
+            LyricsCachePref.get(ctx, key)?.let { cache.put(key, it); return@withLock it }
             val track = LyricsMatcher.Track(title, artist, album, durationSec)
             val result = fromSpotify(id) ?: coroutineScope {
                 val cleaned = LyricsMatcher.searchTitle(title)
@@ -87,7 +93,7 @@ object LyricsApi {
                     ?: searchUrl("$BASE/search?track_name=${enc(cleaned)}", track)?.second
             }
             val resolved = result ?: expandedFallback(track)
-            cache[key] = resolved ?: Miss()
+            cache.put(key, resolved ?: Miss())
             if (resolved != null) LyricsCachePref.put(ctx, key, resolved)
             resolved
         }

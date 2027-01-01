@@ -34,12 +34,9 @@ object PlaybackArtwork {
     private val cache = object : LruCache<String, ByteArray>(10 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
-    private val inflight = ConcurrentHashMap.newKeySet<String>()
-    private val failedAt = ConcurrentHashMap<String, Long>()
-    private val failedSource = ConcurrentHashMap<String, String>()
-    private val loadingSource = ConcurrentHashMap<String, String>()
+    private val failures = com.music.spotui.util.ExpiringLruCache<String, String>(256, RETRY_AFTER_MS)
+    private val requests = ArtworkRequests()
     private val versions = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
-    private val pendingSource = ConcurrentHashMap<String, Pair<String, () -> Unit>>()
     private val executor = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
 
@@ -76,16 +73,18 @@ object PlaybackArtwork {
         val version=versions.getOrPut(id){java.util.concurrent.atomic.AtomicLong()}
         executor.execute {
             synchronized(version) {
-                version.incrementAndGet();cache.remove(id);failedAt.remove(id);failedSource.remove(id)
+                version.incrementAndGet(); cache.remove(id); failures.remove(id)
                 val clean=id.removePrefix("song/").removePrefix("playlist/").removePrefix("album/").removePrefix("artist/").trim()
                 File(File(app.filesDir,"downloads"),"${clean}_cover.jpg").delete()
             }
-            pendingSource[id]=coverUri to onReady
-            ensure(app,id,coverUri,onReady)
+            request(app, id, coverUri, onReady, refresh = true)
         }
     }
 
-    fun ensure(context: Context, id: String, coverUri: String, onReady: () -> Unit = {}) {
+    fun ensure(context: Context, id: String, coverUri: String, onReady: () -> Unit = {}) =
+        request(context, id, coverUri, onReady, refresh = false)
+
+    private fun request(context: Context, id: String, coverUri: String, onReady: () -> Unit, refresh: Boolean) {
         val version=versions.getOrPut(id){java.util.concurrent.atomic.AtomicLong()}
         val expectedVersion=version.get()
         val appContext = context.applicationContext
@@ -94,19 +93,8 @@ object PlaybackArtwork {
         val stored = coverFile.isFile && coverFile.length() > 0L
         if (stored && cache.get(id) != null) return
         if (!stored && coverUri.isBlank()) return
-        val failed = failedAt[id]
-        if (failed != null && System.currentTimeMillis() - failed < RETRY_AFTER_MS &&
-            failedSource[id] == coverUri
-        ) return
-        if (!inflight.add(id)) {
-            // If YouTube supplied a refreshed URL while the old one was failing,
-            // fetch the new source after the in-flight attempt finishes.
-            if (coverUri.isNotBlank() && loadingSource[id] != coverUri) {
-                pendingSource[id] = coverUri to onReady
-            }
-            return
-        }
-        loadingSource[id] = coverUri
+        if (failures.get(id) == coverUri) return
+        if (!requests.begin(id, coverUri, refresh, onReady)) return
         executor.execute {
             try {
                 val bytes = cache.get(id)
@@ -129,22 +117,17 @@ object PlaybackArtwork {
                             }
                         }
                     }
-                    failedAt.remove(id)
-                    failedSource.remove(id)
+                    failures.remove(id)
                     main.post {if(version.get()==expectedVersion)onReady()}
                     }
                 } else {
-                    failedAt[id] = System.currentTimeMillis()
-                    failedSource[id] = coverUri
+                    synchronized(version) { if (version.get() == expectedVersion) failures.put(id, coverUri) }
                 }
             } catch (e: Exception) {
                 android.util.Log.w("PlaybackArtwork", "No se pudo cargar carátula de $id", e)
-                failedAt[id] = System.currentTimeMillis()
-                failedSource[id] = coverUri
+                synchronized(version) { if (version.get() == expectedVersion) failures.put(id, coverUri) }
             } finally {
-                loadingSource.remove(id)
-                inflight.remove(id)
-                pendingSource.remove(id)?.let { (nextUri, callback) ->
+                requests.finish(id)?.let { (nextUri, callback) ->
                     if (nextUri!=coverUri || !coverFile.isFile || coverFile.length() == 0L) {
                         ensure(appContext, id, nextUri, callback)
                     }

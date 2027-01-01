@@ -38,6 +38,7 @@ class AppRepository @Inject constructor(private val api : Api) {
     fun providePodcastFeedFlow(forceRefresh: Boolean = false) =
         com.music.spotui.providers.PodcastProvider.getYouTubePodcastsFeedFlow(forceRefresh)
 
+    internal fun storedCarLibrary() = api.storedCarLibrary()
     fun cachedLibraryEntries() = api.cachedLibraryEntries()
 
     suspend fun provideLibrary(waitForAudioStartup: Boolean = true) = api.getLibrary(waitForAudioStartup)

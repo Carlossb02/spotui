@@ -36,11 +36,11 @@ class CollectionStoryPolicyTest {
         assertEquals(listOf("One" to "", "Two" to ""), songArtistCredits("One, Two", ""))
         assertTrue(songArtistCredits("", "").isEmpty())
     }
-    @Test fun rollingWindowWrapsWithoutPreloadingTheCurrentClip() {
+    @Test fun onlyNextClipIsRequestedEvenAcrossWraparound() {
         assertEquals(emptyList<Int>(), storyLookahead(0, 1))
         assertEquals(listOf(0), storyLookahead(1, 2))
-        assertEquals(listOf(0, 1), storyLookahead(4, 5))
-        assertEquals(listOf(2, 0), storyLookahead(Int.MAX_VALUE, 3))
+        assertEquals(listOf(0), storyLookahead(4, 5))
+        assertEquals(listOf(2), storyLookahead(Int.MAX_VALUE, 3))
     }
 
     @Test

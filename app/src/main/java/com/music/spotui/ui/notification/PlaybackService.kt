@@ -48,9 +48,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import com.music.spotui.data.api.LibraryCatalogCache
+import com.music.spotui.data.api.SpotifySession
+import com.music.spotui.data.api.SpotifySync
 import javax.inject.Inject
 
 /**
@@ -494,12 +499,13 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
-        if (ManualPlaybackRun.opened) initializeSession()
+        // A browser can be the first component that starts the process. Publish
+        // a paused session on the service thread before the first legacy bind.
+        initializeSession()
     }
 
     private fun initializeSession() {
         if (initialized || closing) return
-        initialized = true
         PlaybackLifecycleDiagnostics.reportPreviousExit(this)
         PlaybackLifecycleDiagnostics.record(this, "service_created")
         SongPlayer.ensureCreated(this)
@@ -545,8 +551,10 @@ class PlaybackService : MediaLibraryService() {
         SongPlayer.bindState(currentSongState)
         // Restore once in the session owner. Reopening the UI must never restore over live audio.
         val restoredSong = if (currentSongState.queue.value.isEmpty() && !SongPlayer.isResolvingOrPlaying()) {
-            com.music.spotui.data.preferences.loadLastPlayback(applicationContext)?.let { (savedSong, positionMs) ->
-                val savedQueue = com.music.spotui.data.preferences.loadLastQueue(applicationContext)
+            val savedQueue = com.music.spotui.data.preferences.loadLastQueue(applicationContext)
+            autoResumePoint(com.music.spotui.data.preferences.loadLastPlayback(applicationContext),
+                savedQueue, com.music.spotui.data.preferences.savedPlaybackCursor(applicationContext)
+            )?.let { (savedSong, positionMs) ->
                 val cursor = com.music.spotui.data.preferences.loadLastQueueIndex(applicationContext, savedQueue, savedSong.id)
                 val (restoredQueue, idx) = resumeQueue(savedSong, savedQueue, cursor)
                 currentSongState.updateQueue(restoredQueue, isManualEdit = true)
@@ -570,6 +578,7 @@ class PlaybackService : MediaLibraryService() {
                 base.setMediaItem(item.buildUpon().setUri("spotidroid-resume://item/" + track.song.id).build(), position)
             }
         }
+        initialized = true
         base.addListener(playerListener)
 
         // Tapping the notification opens the app (back on the Now Playing screen).
@@ -587,6 +596,13 @@ class PlaybackService : MediaLibraryService() {
             .setSessionActivity(sessionActivity)
             .build()
         scheduleMediaNotificationRefresh()
+        serviceScope.launch {
+            com.music.spotui.data.preferences.SubscribedPodcastPref.revision.drop(1).collect {
+                mediaSession?.notifyChildrenChanged(NODE_PODCASTS, Int.MAX_VALUE, null)
+                mediaSession?.notifyChildrenChanged(NODE_HOME, Int.MAX_VALUE, null)
+                mediaSession?.notifyChildrenChanged(NODE_LIBRARY, Int.MAX_VALUE, null)
+            }
+        }
 
         // The session must see a buffering/play-intent event while the current
         // stream URL is being resolved. Otherwise Media3 may demote the service
@@ -1260,16 +1276,38 @@ class PlaybackService : MediaLibraryService() {
             LibraryResult.ofItemList(ImmutableList.copyOf(pageItems), params)
         }
 
+        private suspend fun restoreBrowseTrack(id: String): BrowseTrack? {
+            trackById.get(id)?.let { return it }
+            val parts = id.split('/')
+            if (parts.size != 4 || parts.first() != "browse") return null
+            val parent = android.net.Uri.decode(parts[1])
+            val index = parts[2].toIntOrNull() ?: return null
+            val songId = parts[3].toIntOrNull() ?: return null
+            if (parent !in setOf(NODE_LIKED, NODE_DOWNLOADS, NODE_RECENTS, NODE_LOCAL, NODE_SONGS, "auto_episodes") &&
+                !parent.startsWith("playlist/") && !parent.startsWith("podcast/") &&
+                !parent.startsWith("album/") && !parent.startsWith("artist/")) return null
+            val items = childrenOf(parent)
+            val actual = restoredBrowseIndex(items.map { it.mediaId.substringAfterLast('/').toIntOrNull() ?: return null },
+                index, songId) ?: return null
+            return trackById.get(items[actual].mediaId)
+        }
+
         override fun onGetItem(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             mediaId: String,
-        ): ListenableFuture<LibraryResult<MediaItem>> = Futures.immediateFuture(
-            (trackById.get(mediaId) ?: currentBrowseTrack()?.takeIf { mediaId == "song/" + it.song.id })
-                ?.let { LibraryResult.ofItem(playable(it.song, mediaId), null) }
-                ?: folderById.get(mediaId)?.let { LibraryResult.ofItem(it, null) }
-                ?: LibraryResult.ofError(androidx.media3.session.SessionError.ERROR_BAD_VALUE),
-        )
+        ): ListenableFuture<LibraryResult<MediaItem>> = future {
+            val track = currentBrowseTrack()?.takeIf { mediaId == "song/" + it.song.id }
+                ?: restoreBrowseTrack(mediaId)
+            val item = track?.let { playable(it.song, mediaId) } ?: folderById.get(mediaId)
+                ?: when {
+                    mediaId.startsWith("playlist/") -> childrenOf(NODE_PLAYLISTS)
+                    mediaId.startsWith("podcast/") -> childrenOf(NODE_PODCASTS)
+                    else -> childrenOf(ROOT)
+                }.firstOrNull { it.mediaId == mediaId }
+            if (item != null) LibraryResult.ofItem(item, null)
+            else LibraryResult.ofError(androidx.media3.session.SessionError.ERROR_BAD_VALUE)
+        }
 
         // A browsed track was tapped in the car: queue the list it came from and
         // play through our own engine (streams are resolved lazily per track, so
@@ -1286,6 +1324,20 @@ class PlaybackService : MediaLibraryService() {
                 currentBrowseTrack()?.takeIf { item.mediaId == "song/" + it.song.id }
                     ?: trackById.get(item.mediaId)
             }
+            if (selection == null && requested != null && requested.mediaId.startsWith("browse/")) {
+                return future {
+                    val restored = restoreBrowseTrack(requested.mediaId)
+                        ?: throw IllegalArgumentException("Saved item no longer available")
+                    kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+                        applySelection(restored, mediaItems, startIndex, startPositionMs)
+                    }
+                }
+            }
+            return Futures.immediateFuture(applySelection(selection, mediaItems, startIndex, startPositionMs))
+        }
+
+        private fun applySelection(selection: BrowseTrack?, mediaItems: List<MediaItem>,
+            startIndex: Int, startPositionMs: Long): MediaSession.MediaItemsWithStartPosition {
             val resolvedQueue: List<MediaItem>
             val resolvedIndex: Int
             if (selection != null) {
@@ -1310,9 +1362,7 @@ class PlaybackService : MediaLibraryService() {
                 resolvedQueue = mediaItems
                 resolvedIndex = startIndex.coerceAtLeast(0)
             }
-            return Futures.immediateFuture(
-                MediaSession.MediaItemsWithStartPosition(resolvedQueue, resolvedIndex, startPositionMs),
-            )
+            return MediaSession.MediaItemsWithStartPosition(resolvedQueue, resolvedIndex, startPositionMs)
         }
 
         override fun onPlaybackResumption(
@@ -1410,23 +1460,22 @@ class PlaybackService : MediaLibraryService() {
                 )
 
                 parentId == "auto_resume" -> listOfNotNull(resumeItem())
-                parentId == NODE_HOME -> listOfNotNull(
-                    resumeItem(),
+                parentId == NODE_HOME -> listOfNotNull(resumeItem()) + landingCollections(4) + listOf(
                     folder(NODE_RECENTS, "Escuchado recientemente"),
                     folder(NODE_PINNED, "Fijados"),
-                    folder(NODE_LIKED, "Canciones que te gustan"),
+                    folder(NODE_LIKED, "Canciones que te gustan", icon = R.drawable.collection_heart_saved),
                     folder(NODE_PLAYLISTS, "Tus playlists"),
-                    folder(NODE_DOWNLOADS, "Descargas"),
+                    folder(NODE_DOWNLOADS, "Descargas", icon = R.drawable.collection_download),
                     folder(NODE_PODCASTS, "Podcasts", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS)
                 )
 
-                parentId == NODE_LIBRARY -> listOf(
-                    folder(NODE_LIKED, "Canciones que te gustan"),
-                    folder(NODE_PLAYLISTS, "Playlists"),
-                    folder(NODE_ALBUMS, "Álbumes", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ALBUMS),
-                    folder(NODE_ARTISTS, "Artistas", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ARTISTS),
-                    folder(NODE_PODCASTS, "Podcasts que sigues", mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
-                    folder(NODE_DOWNLOADS, "Descargas"),
+                parentId == NODE_LIBRARY -> landingCollections(12) + listOf(
+                    folder(NODE_LIKED, "Canciones que te gustan", icon = R.drawable.collection_heart_saved),
+                    folder(NODE_PLAYLISTS, "Playlists", icon = R.drawable.collection_sort_track),
+                    folder(NODE_ALBUMS, "Álbumes", icon = R.drawable.collection_sort_album, mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ALBUMS),
+                    folder(NODE_ARTISTS, "Artistas", icon = R.drawable.collection_sort_artist, mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_ARTISTS),
+                    folder(NODE_PODCASTS, "Podcasts que sigues", icon = R.drawable.ic_auto_podcast, mediaType = MediaMetadata.MEDIA_TYPE_FOLDER_PODCASTS),
+                    folder(NODE_DOWNLOADS, "Descargas", icon = R.drawable.collection_download),
                     folder(NODE_LOCAL, "Archivos locales"),
                     folder(NODE_SONGS, "Todas las canciones")
                 )
@@ -1461,8 +1510,8 @@ class PlaybackService : MediaLibraryService() {
                 parentId == NODE_PODCASTS -> {
                     val shows = com.music.spotui.data.preferences.SubscribedPodcastPref
                         .getSubscribedPodcasts(applicationContext)
-                        .filter { it.id.isNotBlank() && !it.id.startsWith("itunes:") }
-                    val recent = recentEpisodes()
+                        .filter { it.id.isNotBlank() }
+                    val recent = runCatching { recentEpisodes() }.getOrDefault(emptyList())
                     val shortcut = if (recent.isEmpty()) emptyList() else listOf(
                         folder("auto_episodes", "Últimos episodios", recent.first().coverUri)
                     )
@@ -1486,8 +1535,12 @@ class PlaybackService : MediaLibraryService() {
                     else {
                         // Return the first YouTube page quickly. Do not wait for all
                         // podcast continuations while the driver is browsing.
-                        val cached = com.music.spotui.data.api.FollowingReleaseFeed
-                            .cachedEpisodes(applicationContext, listOf(show.id))
+                        val stored = carSection({ android.util.Log.w("SpotidroidAuto", "Episode cache unavailable", it) }) {
+                            storedTracks("podcast:" + show.id)
+                        }
+                        val recent = runCatching { com.music.spotui.data.api.FollowingReleaseFeed
+                            .cachedEpisodes(applicationContext, listOf(show.id)) }.getOrDefault(emptyList())
+                        val cached = (recent + stored).distinctBy { it.url }
                         val episodes = try {
                             kotlinx.coroutines.withTimeoutOrNull(if (cached.isEmpty()) 7_000L else 1_500L) {
                                 com.music.spotui.providers.PodcastProvider
@@ -1497,7 +1550,7 @@ class PlaybackService : MediaLibraryService() {
                         } catch (cancelled: kotlinx.coroutines.CancellationException) {
                             throw cancelled
                         } catch (_: Exception) { null }
-                        registerTracks(parentId, episodes ?: cached)
+                        registerTracks(parentId, (episodes.orEmpty() + cached).distinctBy { it.url })
                     }
                 }
 
@@ -1525,7 +1578,7 @@ class PlaybackService : MediaLibraryService() {
                 }
 
                 parentId == NODE_PLAYLISTS ->
-                    libraryEntries(::isBrowsePlaylist).filter(::isBrowsePlaylist).map {
+                    autoPlaylists(waitForRemote = true).map {
                         folder(
                             "playlist/${it.spotifyId}",
                             it.name,
@@ -1600,6 +1653,104 @@ class PlaybackService : MediaLibraryService() {
     } catch (e: Exception) {
         android.util.Log.e("PlaybackService", "Error retrieving children for $parentId", e)
         emptyList()
+    }
+
+    private var playlistRefresh: kotlinx.coroutines.Deferred<Boolean>? = null
+    private var refreshAccount: String? = null
+    private var refreshStarted = 0L
+
+    // Independent of the phone ViewModel and album pagination. Share the work
+    // across tab requests; a cancelled browser request must not cancel the refresh.
+    @Synchronized private fun refreshPlaylists(account: String): kotlinx.coroutines.Deferred<Boolean> {
+        val now = android.os.SystemClock.elapsedRealtime()
+        playlistRefresh?.let {
+            if (account == refreshAccount && (it.isActive || now - refreshStarted < 30_000L)) return it
+        }
+        refreshStarted = now
+        refreshAccount = account
+        return carBrowseScope.async {
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(25_000L) {
+                    SpotifySync.allLibraryPlaylists(applicationContext)
+                } ?: return@async false
+                if (SpotifySession.spDc(applicationContext) != account) return@async false
+                val count = repository.cachedLibraryEntries().orEmpty().count(::isBrowsePlaylist)
+                serviceScope.launch {
+                    if (SpotifySession.spDc(applicationContext) != account) return@launch
+                    mediaSession?.notifyChildrenChanged(NODE_PLAYLISTS, count, null)
+                    mediaSession?.notifyChildrenChanged(NODE_HOME, Int.MAX_VALUE, null)
+                    mediaSession?.notifyChildrenChanged(NODE_LIBRARY, Int.MAX_VALUE, null)
+                }
+                true
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                android.util.Log.w("SpotidroidAuto", "Playlist refresh failed", failure)
+                false
+            }
+        }.also { playlistRefresh = it }
+    }
+
+    private var offlineRead: kotlinx.coroutines.Deferred<Unit>? = null
+    private var offlineAccount: String? = null
+
+    @Synchronized private fun readOfflineOnce(account: String): kotlinx.coroutines.Deferred<Unit> {
+        offlineRead?.takeIf { account == offlineAccount }?.let { return it }
+        offlineAccount = account
+        return carBrowseScope.async {
+            val offline = carSection({ android.util.Log.w("SpotidroidAuto", "Offline library unavailable", it) }) {
+                repository.storedCarLibrary().filter(::isBrowsePlaylist)
+            }
+            if (offline.isNotEmpty()) serviceScope.launch {
+                if (SpotifySession.spDc(applicationContext) != account) return@launch
+                mediaSession?.notifyChildrenChanged(NODE_PLAYLISTS, offline.size, null)
+                mediaSession?.notifyChildrenChanged(NODE_HOME, Int.MAX_VALUE, null)
+                mediaSession?.notifyChildrenChanged(NODE_LIBRARY, Int.MAX_VALUE, null)
+            }
+        }.also { offlineRead = it }
+    }
+
+    private suspend fun autoPlaylists(waitForRemote: Boolean): List<com.music.spotui.data.entity.LibraryEntry> {
+        val account = SpotifySession.spDc(applicationContext)
+        LibraryCatalogCache.read(applicationContext)
+        val local = repository.cachedLibraryEntries().orEmpty().filter(::isBrowsePlaylist)
+        val refresh = account.takeIf { it.isNotBlank() }?.let { refreshPlaylists(it) }
+        if (local.isEmpty()) {
+            val offline = readOfflineOnce(account)
+            if (!waitForRemote) return local
+            kotlinx.coroutines.withTimeoutOrNull(4500L) {
+                offline.await()
+                if (repository.cachedLibraryEntries().orEmpty().none(::isBrowsePlaylist)) refresh?.await()
+            }
+            return repository.cachedLibraryEntries().orEmpty().filter(::isBrowsePlaylist)
+        }
+        return local
+    }
+
+    private fun storedTracks(key: String) =
+        com.music.spotui.data.api.LibraryContentMemory.read(applicationContext, key).orEmpty()
+
+    private suspend fun landingCollections(limit: Int): List<MediaItem> {
+        val shows = carSection({ android.util.Log.w("SpotidroidAuto", "Shows unavailable", it) }) {
+            com.music.spotui.data.preferences.SubscribedPodcastPref
+                .getSubscribedPodcasts(applicationContext).filter { it.id.isNotBlank() }.take(limit)
+        }
+        val playlists = carSection({ android.util.Log.w("SpotidroidAuto", "Playlists unavailable", it) }) {
+            autoPlaylists(waitForRemote = false).take(limit)
+        }
+        return buildList {
+            repeat(limit) { index ->
+                playlists.getOrNull(index)?.let {
+                    add(folder("playlist/" + it.spotifyId, it.name, it.coverUri,
+                        mediaType = MediaMetadata.MEDIA_TYPE_PLAYLIST, subtitle = it.subtitle))
+                }
+                shows.getOrNull(index)?.let {
+                    add(folder("podcast/" + android.net.Uri.encode(it.id), it.name,
+                        PodcastCover.preferredShowUri(applicationContext, it.id, it.coverUri),
+                        mediaType = MediaMetadata.MEDIA_TYPE_PODCAST, subtitle = it.publisher))
+                }
+            }
+        }
     }
 
     private fun isBrowsePlaylist(entry: com.music.spotui.data.entity.LibraryEntry): Boolean =
@@ -1840,13 +1991,26 @@ class PlaybackService : MediaLibraryService() {
         com.music.spotui.data.api.FollowingReleaseFeed.stopRefresh()
         currentSongState.updatePlayingState(false)
         PlaybackLifecycleDiagnostics.record(this, "task_removed stopped_by_user")
-        // External controllers can keep a bound service alive. Release the session now.
-        mediaSession?.release()
-        mediaSession = null
+        // stopSelf does not destroy a service still bound by Android Auto.
+        // Keep its browser usable, but discard the decoder source and play intent.
+        startedForPlayback = false
+        syncSessionPlayer()
+        SongPlayer.exoPlayer?.let { base ->
+            base.playWhenReady = false
+            base.clearMediaItems()
+            currentBrowseTrack()?.let { track ->
+                val saved = com.music.spotui.data.preferences.loadLastPlayback(applicationContext)
+                val position = saved?.takeIf { it.first.url == track.song.url }?.second ?: 0L
+                SongPlayer.setRestorePoint(track.song.url, position)
+                base.setMediaItem(playable(track.song).buildUpon()
+                    .setUri("spotidroid-resume://item/" + track.song.id).build(), position)
+            }
+        }
         SpotifyWebPlayer.release()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         ownsPlaybackForeground = false
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(PLAYBACK_NOTIFICATION_ID)
+        closing = false
         stopSelf()
     }
 
