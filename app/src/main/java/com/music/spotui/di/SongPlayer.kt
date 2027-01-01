@@ -101,11 +101,14 @@ object SongPlayer {
                     pausedForTransientFocusLoss = false
                     player?.playWhenReady = true
                 }
-                player?.volume = 1f
+                // During the tail the envelope restores both levels on its next frame.
+                if (fadingOut == null) player?.volume = 1f
             }
             android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (focusDucked) return
                 focusDucked = true
-                player?.volume = 0.2f
+                fadingOut?.let { it.volume *= 0.2f }
+                player?.let { it.volume *= 0.2f }
                 secondaryPlayer?.volume = secondaryPlayer?.volume?.times(0.2f) ?: 0f
             }
             android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
@@ -5703,7 +5706,22 @@ object SongPlayer {
 
     private val crossfadeTriggered = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    // Main thread only. After handoff A has no session or queue responsibilities.
+    private var fadingOut: ExoPlayer? = null
+
+    private fun finishOutgoing(old: ExoPlayer) {
+        if (fadingOut !== old) return
+        fadingOut = null
+        currentPlayerFilter?.enabled = false
+        player?.volume = if (focusDucked) 0.2f else 1f
+        runCatching { old.release() }
+    }
+
     private fun cancelCrossfade(cancelPreparation: Boolean = true) {
+        fadingOut?.let {
+            crossfadeJob?.cancel()
+            finishOutgoing(it)
+        }
         ListeningRecorder.discardIncoming()
         if (cancelPreparation) {
             crossfadePreparationJob?.cancel()
@@ -5825,7 +5843,7 @@ object SongPlayer {
                         WatchPosition(it.isPlaying, it.playWhenReady, it.duration, it.currentPosition, it.playbackState, playbackGeneration.get())
                     }
                 }
-                if (playerSnapshot != null) {
+                if (playerSnapshot != null && playerSnapshot.generation == playbackGeneration.get()) {
                     cachedDurationMs = playerSnapshot.duration
                     cachedPositionMs = playerSnapshot.position
                     if (!playbackResolving && !webPlaybackActive() && loadedQuery == currentRequest &&
@@ -6034,8 +6052,13 @@ object SongPlayer {
         // A main-queue turn avoids reentrancy into MediaSession's Player.Listener,
         // but is not delayed by IO work or an IO thread being throttled.
         mainHandler.post {
-            if (promotionRequested && isCrossfading && pendingCrossfadeSong?.url == song.url) {
-                scope.launch(Dispatchers.Main.immediate) { finalizeCrossfade(song, index) }
+            if (promotionRequested && isCrossfading && secondaryPlayer === incoming && pendingCrossfadeSong?.url == song.url) {
+                // READY can be lost between the listener and this posted callback.
+                // Let the watchdog retry once the same decoder has buffered again.
+                promotionRequested = false
+                if (incoming.playbackState == ExoPlayer.STATE_READY) {
+                    scope.launch(Dispatchers.Main.immediate) { finalizeCrossfade(song, index) }
+                }
             }
         }
         return true
@@ -6047,6 +6070,7 @@ object SongPlayer {
             "oldPlayWhenReady=${player?.playWhenReady}")
         if (!playWhenResolved || pausedForTransientFocusLoss) return
         if (isCrossfading || !crossfadeTriggered.compareAndSet(false, true)) return
+        fadingOut?.let { finishOutgoing(it) }
         val state = boundState ?: run { crossfadeTriggered.set(false); return }
         val q = state.queue.value
         if (q.isEmpty()) { crossfadeTriggered.set(false); return }
@@ -6171,7 +6195,7 @@ object SongPlayer {
                 }
 
                 val effectiveMs = minOf(configuredMs.toLong(), remainingMs).coerceAtLeast(500L).toInt()
-                performCrossfade(effectiveMs, djMode, nextSong, cur + 1)
+                performCrossfade(effectiveMs, djMode, nextSong, cur + 1, comp.player)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 // Manual next/pause/seek canceled the transition: never resurrect it.
                 throw e
@@ -6198,6 +6222,7 @@ object SongPlayer {
         val remaining = if (active.duration > 0L) active.duration - active.currentPosition else Long.MAX_VALUE
         if (!wantsCurrentAudio() || !handlesCurrentPlayerOutcome(state.songUrl.value)) return
         if (active.playbackState == ExoPlayer.STATE_ENDED && confirmedEnd() ||
+            active.playbackState == ExoPlayer.STATE_IDLE && active.playerError != null ||
             active.playbackState == ExoPlayer.STATE_READY && remaining <= 500L) {
             lastAdvanceTimestamp = 0L
             next(ctx)
@@ -6209,7 +6234,13 @@ object SongPlayer {
         djMode: Boolean,
         nextSong: com.music.spotui.data.entity.SongsModel,
         nextIdx: Int,
-    ) {
+        incoming: ExoPlayer,
+    ) = withContext(Dispatchers.Main.immediate) {
+        if (!isCrossfading || secondaryPlayer !== incoming) return@withContext
+        val outgoing = player ?: return@withContext
+        val outgoingFilter = currentPlayerFilter
+        val incomingFilter = secondaryPlayerFilter
+        val handoff = CrossfadeHandoff()
         // Advance using a monotonic clock instead of assuming every delay() fires
         // on schedule; Doze/GC/CPU pressure can stall coroutines between frames.
         val fadeDurationMs = effectiveMs.coerceAtLeast(150)
@@ -6229,48 +6260,68 @@ object SongPlayer {
         }
         crossfadeJob?.cancel()
         ListeningRecorder.beginIncoming(nextSong)
-        val job = scope.launch {
+        val job = scope.launch(Dispatchers.Main, start = CoroutineStart.LAZY) {
             try {
                 val started = SystemClock.elapsedRealtime()
                 while (isActive) {
+                    if (handoff.promoted) {
+                        if (fadingOut !== outgoing || player !== incoming) return@launch
+                        if (!incoming.playWhenReady || outgoing.playbackState == ExoPlayer.STATE_ENDED) break
+                    } else if (secondaryPlayer !== incoming || player !== outgoing || promotionRequested) return@launch
                     val elapsed = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
                     val progress = (elapsed.toFloat() / fadeDurationMs).coerceIn(0f, 1f)
-                    withContext(Dispatchers.Main) {
-                        val focusMultiplier = if (focusDucked) 0.2f else 1f
-                        val (outgoingGain, incomingGain) = com.music.spotui.audio.YouTubeVolume.crossfadeGains(progress, naturalNormalization)
-                        player?.volume = outgoingGain * focusMultiplier
-                        secondaryPlayer?.volume = incomingGain * focusMultiplier
-                        appCtx?.let { ctx -> secondaryPlayer?.let { incoming ->
-                            ListeningRecorder.sampleIncoming(ctx, incoming.isPlaying && incoming.volume > 0f, incoming.duration)
-                        } }
-                        if (djMode) {
-                            val fp = sigmoid(progress)
-                            currentPlayerFilter?.cutoffFrequencyHz = expInterpolate(CF_LPF_START_HZ, CF_LPF_END_HZ, fp)
-                            secondaryPlayerFilter?.cutoffFrequencyHz = expInterpolate(CF_HPF_START_HZ, CF_HPF_END_HZ, fp)
+                    val focusMultiplier = if (focusDucked) 0.2f else 1f
+                    val (outGain, inGain) = com.music.spotui.audio.YouTubeVolume.crossfadeGains(progress, naturalNormalization)
+                    outgoing.volume = outGain * focusMultiplier
+                    incoming.volume = inGain * focusMultiplier
+                    if (djMode) {
+                        val fp = sigmoid(progress)
+                        outgoingFilter?.cutoffFrequencyHz = expInterpolate(CF_LPF_START_HZ, CF_LPF_END_HZ, fp)
+                        incomingFilter?.cutoffFrequencyHz = expInterpolate(CF_HPF_START_HZ, CF_HPF_END_HZ, fp)
+                    }
+                    if (!handoff.promoted) {
+                        appCtx?.let { ListeningRecorder.sampleIncoming(it,
+                            incoming.isPlaying && incoming.volume > 0f, incoming.duration) }
+                        if (handoff.claim(incoming.isPlaying, incoming.volume, wantsCurrentAudio())) {
+                            // Keep the same two decoders and the original fade clock.
+                            finalizeCrossfade(nextSong, nextIdx, keepOutgoing = true)
                         }
                     }
                     if (progress >= 1f) break
-                    kotlinx.coroutines.delay(25L)
+                    delay(25L)
                 }
-                finalizeCrossfade(nextSong, nextIdx)
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
+                if (!handoff.promoted && secondaryPlayer === incoming) finalizeCrossfade(nextSong, nextIdx)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.e(TAG, "Crossfade envelope failed", failure)
+                // Never reselect an already promoted song, or cancel a newer transition.
+                if (secondaryPlayer === incoming) {
+                    if (incoming.playbackState == ExoPlayer.STATE_READY) finalizeCrossfade(nextSong, nextIdx)
+                    else {
+                        cancelCrossfade(cancelPreparation = false)
+                        appCtx?.let { advanceAfterCrossfadeFailure(it, nextSong.url) }
+                    }
+                }
+            } finally {
+                finishOutgoing(outgoing)
             }
         }
         crossfadeJob = job
-        withTimeoutOrNull((effectiveMs + 8000).toLong()) {
-            job.join()
-        } ?: run {
-            Log.w(TAG, "performCrossfade timed out; force finalizing")
-            finalizeCrossfade(nextSong, nextIdx)
+        job.start()
+        if (withTimeoutOrNull((effectiveMs + 8000).toLong()) { job.join() } == null) {
+            job.cancel()
+            finishOutgoing(outgoing)
+            if (secondaryPlayer === incoming) finalizeCrossfade(nextSong, nextIdx)
         }
     }
 
     private suspend fun finalizeCrossfade(
         nextSong: com.music.spotui.data.entity.SongsModel,
         nextIdx: Int,
+        keepOutgoing: Boolean = false,
     ) {
-        withContext(Dispatchers.Main) {
+        withContext(Dispatchers.Main.immediate) {
             if (!isCrossfading || pendingCrossfadeSong?.url != nextSong.url ||
                 pendingCrossfadeIndex != nextIdx) return@withContext
             val incoming = secondaryPlayer ?: return@withContext
@@ -6285,13 +6336,13 @@ object SongPlayer {
             // the transition. Neither ExoPlayer acquires/abandons it on release.
             old?.setHandleAudioBecomingNoisy(false)
             incoming.setHandleAudioBecomingNoisy(true)
-            incoming.volume = if (focusDucked) 0.2f else 1f
-
-            currentPlayerFilter?.enabled = false
-            currentPlayerEqualizer?.enabled = false
-            currentPlayerNormalizer?.enabled = false
-
-            secondaryPlayerFilter?.enabled = false
+            if (!keepOutgoing) {
+                incoming.volume = if (focusDucked) 0.2f else 1f
+                currentPlayerFilter?.enabled = false
+                currentPlayerEqualizer?.enabled = false
+                currentPlayerNormalizer?.enabled = false
+                secondaryPlayerFilter?.enabled = false
+            }
             val ctx = appCtx
             if (ctx != null) {
                 secondaryPlayerEqualizer?.apply {
@@ -6306,6 +6357,16 @@ object SongPlayer {
             }
 
             player = incoming
+            if (keepOutgoing) fadingOut = old
+            playbackGeneration.incrementAndGet()
+            playbackResolving = false
+            retriedEarlyEnd = false
+            currentRequest = nextSong.url
+            loadedQuery = nextSong.url
+            stablePositionQuery = nextSong.url
+            stablePositionMs = incoming.currentPosition
+            cachedPositionMs = incoming.currentPosition
+            cachedDurationMs = incoming.duration
             currentPlayerFilter = secondaryPlayerFilter
             currentPlayerEqualizer = secondaryPlayerEqualizer
             currentPlayerNormalizer = secondaryPlayerNormalizer
@@ -6334,18 +6395,14 @@ object SongPlayer {
             }
 
             onPlayerSwapped?.invoke(old, incoming)
-            runCatching {
+            if (!keepOutgoing) runCatching {
                 old?.pause()
                 old?.stop()
                 old?.release()
             }
-            playbackResolving = false
-            retriedEarlyEnd = false
-            currentRequest = nextSong.url
             queueSearchRounds.remove(nextSong.url)
             temporaryAudio.playing(nextSong.url)
             pruneTemporaryAudio()
-            loadedQuery = nextSong.url
             cancelCurrentFill()
             if (incoming.isPlaying) fillCurrentMusic(incoming)
             val localDownload = appCtx?.let { ctx ->
@@ -6355,7 +6412,6 @@ object SongPlayer {
             currentQuality = if (localDownload != null) java.io.File(localDownload).extension.uppercase() else qualityCache[nextSong.url] ?: currentQuality
             if (incoming.isPlaying) recordPlayedDriveLink(nextSong.url, nextSong.title, nextSong.singer)
             playWhenResolved = true
-            playbackGeneration.incrementAndGet()
             lastEndPrefetchKey = ""
             lastCrossfadeCompletedMs = SystemClock.elapsedRealtime()
             isCrossfading = false
@@ -6367,6 +6423,7 @@ object SongPlayer {
             crossfadeTriggered.set(false)
             // ExoPlayer's WAKE_MODE_LOCAL now owns the continuous playback lock.
             releaseWakeLock("spotui:crossfade")
+            com.music.spotui.sync.CloudPlayback.playbackChanged()
             Log.i("SpotidroidTransition", "finalize complete: newState=${incoming.playbackState} " +
                 "newPlaying=${incoming.isPlaying} newWhenReady=${incoming.playWhenReady} " +
                 "suppression=${incoming.playbackSuppressionReason}")
