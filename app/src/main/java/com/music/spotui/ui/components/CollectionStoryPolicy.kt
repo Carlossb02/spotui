@@ -28,6 +28,11 @@ internal fun collectionStoryItems(songs: List<SongsModel>, random: Random = Rand
 internal fun storyLookahead(page: Int, size: Int): List<Int> =
     if (size < 2) emptyList() else listOf(((page.toLong() + 1) % size).toInt())
 
+// An audio source can be playable but refuse a range request in the middle.
+// Only use an opening clip after both centered attempts failed to prepare.
+internal fun useOpeningClip(attempt: Int, episode: Boolean, failedMedia: Boolean): Boolean =
+    attempt >= 2 && !episode && failedMedia
+
 internal fun storyStartPosition(durationMs: Long): Long =
     ((durationMs - STORY_DURATION_MS) / 2).coerceAtLeast(0L)
 
